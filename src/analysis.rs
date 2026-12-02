@@ -1417,6 +1417,15 @@ pub fn catalog_lookup(name: &str) -> Option<(String, String, i32)> {
     })
 }
 
+/// A catalog instrument that is not installed here: where it would be, its built-in
+/// fallback and its tuning, so a song that names it still plays (on the fallback).
+pub fn catalog_entry(name: &str) -> Option<(String, String, i32)> {
+    CATALOG
+        .iter()
+        .find(|(_, _, short, role, ..)| *short == name && !role.starts_with("DRUMKIT"))
+        .map(|(_, rel, _, _, tune, fallback, _)| (rel.to_string(), fallback.to_string(), *tune))
+}
+
 /// Every catalog name, for suggestions.
 pub fn catalog_names() -> Vec<String> {
     let mut names: Vec<String> = CATALOG.iter().filter(|e| !e.2.is_empty()).map(|e| e.2.to_string()).collect();

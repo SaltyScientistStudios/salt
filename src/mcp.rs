@@ -915,6 +915,16 @@ mod tests {
     }
 
     #[test]
+    fn test_catalog_names_compile_without_the_library() {
+        // Every catalog name is valid wherever the song is compiled: missing samples fall back.
+        for name in ["flute_solo", "finger_bass", "ship_piano", "ship_flute", "violins"] {
+            let source = format!("@salt 1\ninstrument x = {}\nsection a\n  x wC4 |\nend\n", name);
+            let compiled = driver::compile(&source, None, false);
+            assert!(compiled.ok(), "{}: {}", name, compiled.errors.join("\n\n"));
+        }
+    }
+
+    #[test]
     fn test_every_example_compiles() {
         for (genre, _, source) in EXAMPLES {
             // samples off: the examples must work on machines without the libraries

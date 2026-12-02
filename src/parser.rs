@@ -1636,6 +1636,13 @@ impl<'a> Parser<'a> {
                     catalog_tune = tune as f64;
                     path
                 }
+                // A catalog instrument that is not installed here: its fallback plays.
+                None if crate::analysis::catalog_entry(&word).is_some() => {
+                    let (rel, fallback, tune) = crate::analysis::catalog_entry(&word).unwrap_or_default();
+                    catalog_fallback = fallback;
+                    catalog_tune = tune as f64;
+                    rel
+                }
                 None => {
                     let names = crate::analysis::catalog_names();
                     let mut error = Error::new(line as usize, format!("'{}' is not an installed instrument in the catalog", word));
