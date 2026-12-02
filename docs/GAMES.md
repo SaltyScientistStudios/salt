@@ -28,7 +28,7 @@ sound card through cpal):
 
 ```toml
 [dependencies]
-salt-lang = { version = "0.1", default-features = false }
+salt-lang = { version = "1", default-features = false }
 ```
 
 For the other engines, build the native library from this repository with

@@ -44,7 +44,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! salt-lang = { version = "0.1", default-features = false }
+//! salt-lang = { version = "1", default-features = false }
 //! ```
 //!
 //! # Example

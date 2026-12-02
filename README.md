@@ -84,7 +84,7 @@ As a library in a game (the crate is `salt-lang`, the library is `salt`):
 
 ```toml
 [dependencies]
-salt-lang = { version = "0.1", default-features = false }
+salt-lang = { version = "1", default-features = false }
 ```
 
 ```rust
