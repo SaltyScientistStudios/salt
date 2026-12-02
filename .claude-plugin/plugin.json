@@ -1,0 +1,10 @@
+{
+  "name": "salt",
+  "version": "0.1.0",
+  "description": "Write, hear, check and render music with salt, an AI-friendly music language and audio engine for games.",
+  "author": { "name": "Salty Scientist Studios", "url": "https://github.com/SaltyScientistStudios" },
+  "homepage": "https://github.com/SaltyScientistStudios/salt",
+  "repository": "https://github.com/SaltyScientistStudios/salt",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["music", "audio", "game-audio", "composition", "mcp"]
+}

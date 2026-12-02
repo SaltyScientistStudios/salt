@@ -1,0 +1,14 @@
+bpm 120
+time_signature 4/4
+
+section major_scale
+scale CMajor
+synth e1, e2, e3, e4, e5, e6, e7, e8
+end_section
+
+section minor_scale
+scale CMinor
+synth e1, e2, e3, e4, e5, e6, e7, e8
+end_section
+
+play major_scale, minor_scale 

@@ -1,0 +1,131 @@
+# salt for AI agents (MCP server)
+
+`salt-lang mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio.
+It lets an AI coding agent write music in salt, compile it, look at how it sounds, play it on your
+speakers while you listen, and render it to WAV.
+
+Salt suits agents because a song is plain text that compiles with precise errors (line, column,
+the problem underlined and a suggested fix), and because the agent can "hear" through
+`analyze_song`: it reports the arc, the chords that actually sound, clashes, sour notes, the
+melody's shape, tuning and the balance of the mix in words and numbers.
+
+## Install
+
+First install the command line tool (see the [README](../README.md#install)) so `salt-lang` is on
+your PATH:
+
+```bash
+cargo install salt-lang
+```
+
+### Claude Code
+
+Plugin (Claude Code 2.1.275 or later):
+
+```text
+/plugin install salt --marketplace SaltyScientistStudios/salt
+```
+
+On older versions, in two steps:
+
+```text
+/plugin marketplace add SaltyScientistStudios/salt
+/plugin install salt@salt
+```
+
+The plugin adds the MCP server and a skill that teaches the workflow below
+(write, check, analyze, play, render). It runs the `salt-lang` on your PATH.
+
+Or add only the MCP server:
+
+```bash
+claude mcp add --transport stdio salt --scope user -- salt-lang mcp
+```
+
+### OpenAI Codex
+
+```bash
+codex mcp add salt -- salt-lang mcp
+```
+
+or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.salt]
+command = "salt-lang"
+args = ["mcp"]
+```
+
+### Claude Desktop
+
+In `claude_desktop_config.json`:
+
+```json
+{"mcpServers": {"salt": {"command": "salt-lang", "args": ["mcp"]}}}
+```
+
+If the client cannot find `salt-lang`, give the absolute path (`~/.cargo/bin/salt-lang` after
+`cargo install`).
+
+### Other clients
+
+Any MCP client that starts a stdio server works: the command is `salt-lang` with the argument `mcp`.
+`python3 scripts/mcp-call.py <tool> '<json>'` calls one tool over stdio the way a client would,
+for testing the server or for agents that cannot load MCP servers.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `salt_reference` | The language reference, with advice on writing songs that sound good. Read it first. |
+| `song_examples` | Complete example songs to use as templates: game themes (adventure, village, battle) and genres (lofi, rock, orchestral, chiptune, trap, funk, jazz). |
+| `setup_samples` | Which sample libraries are on this machine and in use; choose them, or download the free ones (it asks the user first). |
+| `instrument_catalog` | Recommended sampled instruments that are installed, grouped by role, with measured tuning, a declaration to copy, and `[ships]` on those whose license lets them go inside a game. |
+| `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets), filtered by a query. |
+| `check_song` | Compile without playing: errors with line numbers and suggestions, or the arrangement and length. |
+| `analyze_song` | How the song sounds, for writers who cannot hear it: loudness of each section (the arc), the key and the chords that sound in each bar, semitone clashes, sour melody notes, the melody's range, steps, rests and recurring figures, registers, measured tuning, built-in sounds that listening tests rated grating, and the balance of the mix. |
+| `show_notes` | One section bar by bar: every part's notes by name with beat and length, and the chord. |
+| `mix_levels` | How loud each part is in each section (each rendered alone), and what buries the tune or cannot be heard. |
+| `check_tuning` | How far a sampled instrument is from A440, and the `tune` value that fixes it. |
+| `play_song` | Play a song in the live player, looping. Call it again after each edit: the new version swaps in at the next bar. Returns the player page's URL. |
+| `control_player` | Stop, resume, restart, jump to a section, or set the volume. |
+| `player_status` | Position, section, version, and errors from the latest edit. |
+| `render_song` | Write a WAV. With no song given, renders exactly what is playing; `loop: true` for a seamless game loop. |
+
+Songs can be passed as `source` text, as a `path` to a `.slt` file, or both (the source is
+written to the file, which the player then watches, so you can edit it too). `check_song`, `analyze_song`, `mix_levels`, `play_song` and `render_song` take
+`samples: false` for the samples-free version.
+
+The same checks are on the command line: `salt-lang check`, `analyze`, `levels`, `notes`,
+`tuning` and `catalog`.
+
+## The workflow
+
+1. **Samples, once.** `setup_samples` reports what is installed. The agent asks you which
+   sources to use and whether to download the free libraries (sizes included), and only then
+   chooses or downloads.
+2. **Learn.** `salt_reference`, then `song_examples` for the genre.
+3. **Write and check.** Write the `.slt` file and call `check_song` until there are no errors and
+   no `Arrangement:` notes.
+4. **Listen through the analysis.** `analyze_song` after every significant change; fix the clashes,
+   sour notes, tuning and balance it flags. `show_notes` and `mix_levels` look closer.
+5. **Play.** `play_song` opens the live player at `http://127.0.0.1:7878/` (set `SALT_PORT` for
+   another port): play/stop, a section timeline, the source with an Apply button, and errors. Each
+   edit swaps in at the next bar line; an edit with errors is not applied and the previous version
+   keeps playing.
+6. **Render.** When you are happy, `render_song` with no source exports exactly what is playing.
+
+## Your own instruments in the catalog
+
+Your own instruments (SoundFont presets, sample folders) can join the catalog: list them in
+`~/.config/salt/catalog.json` (beside the config file, see `SALT_CONFIG`) with a role, the measured
+`tune` and a note, and `instrument_catalog` shows the ones whose files exist:
+
+```json
+[{"group": "My SoundFonts", "name": "harp_", "path": "~/Documents/soundfonts/Font.sf2#Harp",
+  "role": "harp: arpeggios", "tune": 13, "fallback": "harp", "note": "soft"}]
+```
+
+A role starting `DRUMKIT` gives a `drumkit` line, one starting `DRUM ` a `sample` line.
+`"avoid": "why"` marks a sound you do not want used (with `"avoid_as": "lead"` to allow it
+outside the melody): the catalog shows it as AVOID and `analyze_song` warns when a song uses it.

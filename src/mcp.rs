@@ -1,0 +1,1005 @@
+//! MCP server over stdio (newline-delimited JSON-RPC 2.0).
+//!
+//! Tools let an assistant write a song, hear it in the live player (which
+//! keeps looping and swaps in edits at the next bar), and export it as a WAV.
+//! Stdout carries only protocol messages; diagnostics go to stderr.
+
+use crate::driver;
+use crate::live::LivePlayer;
+use crate::music::{self, Scale, Wave};
+use crate::web;
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+pub const INSTRUCTIONS: &str = "Salt is a small music language. First, call setup_samples: if samples are not set up yet, tell the user what it found \
+(Logic Pro or GarageBand libraries, the free libraries salt can download, their own samples) and ask which to use; download only with their OK. \
+For music a game plays live (salt::realtime::Player) use only instruments instrument_catalog marks [ships]; the rest is for music rendered to WAV. \
+Call salt_reference once to learn the syntax, and song_examples for a complete song in the genre you are writing. \
+Use play_song to hear a song: it keeps looping in the live player (a web page with a play button, URL in the result), \
+and calling play_song again with an edited song swaps it in at the next bar without stopping. \
+Prefer passing `path` to a .slt file (with `source` to write it) so the song lives in the user's project and they can edit it too. \
+When the user is happy, call render_song with no source to export exactly what is playing as a WAV \
+(loop: true for seamless background music, false for a version with a natural ending).";
+
+struct Server {
+    player: Option<Arc<LivePlayer>>,
+    url: Option<String>,
+}
+
+pub fn serve() -> i32 {
+    let mut server = Server { player: None, url: None };
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let reply = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("Parse error: {}", e)}});
+                let _ = writeln!(stdout, "{}", reply);
+                let _ = stdout.flush();
+                continue;
+            }
+        };
+        let replies: Vec<Value> = match message {
+            Value::Array(batch) => batch.into_iter().filter_map(|m| server.handle(m)).collect(),
+            single => server.handle(single).into_iter().collect(),
+        };
+        for reply in replies {
+            let _ = writeln!(stdout, "{}", reply);
+        }
+        let _ = stdout.flush();
+    }
+    0
+}
+
+impl Server {
+    fn handle(&mut self, message: Value) -> Option<Value> {
+        let id = message.get("id").cloned();
+        let method = message.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = message.get("params").cloned().unwrap_or(json!({}));
+        let id = id?; // notifications get no reply
+
+        let result = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL_VERSION),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "salt", "title": "Salt music language", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS,
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tool_list()})),
+            "tools/call" => {
+                let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                Ok(match self.call_tool(name, &args) {
+                    Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
+                    Err(text) => json!({"content": [{"type": "text", "text": text}], "isError": true}),
+                })
+            }
+            "resources/list" => Ok(json!({"resources": []})),
+            "prompts/list" => Ok(json!({"prompts": []})),
+            _ => Err(json!({"code": -32601, "message": format!("Method not found: {}", method)})),
+        };
+        Some(match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
+        })
+    }
+
+    fn player(&mut self) -> Result<Arc<LivePlayer>, String> {
+        if let Some(p) = &self.player {
+            return Ok(p.clone());
+        }
+        let player = LivePlayer::start()?;
+        player.watch();
+        self.url = web::serve(player.clone(), None).ok();
+        self.player = Some(player.clone());
+        Ok(player)
+    }
+
+    fn call_tool(&mut self, name: &str, args: &Value) -> Result<String, String> {
+        match name {
+            "salt_reference" => Ok(reference()),
+            "song_examples" => examples(args),
+            "find_instruments" => {
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let extra: Vec<PathBuf> = args
+                    .get("folders")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|f| f.as_str()).map(|f| absolute(Path::new(f))).collect())
+                    .unwrap_or_default();
+                let found = crate::sampler::find_instruments(&extra, query);
+                if found.is_empty() {
+                    Ok("No .exs, .sfz or .sf2 instruments found in Logic's folders, ~/Music/Samples, ~/Samples, ~/Documents/soundfonts or the given folders. A folder of samples named by note (Piano C4.wav) also works with `instrument`.".to_string())
+                } else {
+                    Ok(format!(
+                        "{} instrument file(s). Use one with: instrument name = \"<path>\"  (or drumkit \"<path>\" for a General MIDI drum kit)\n{}",
+                        found.len(),
+                        found.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n")
+                    ))
+                }
+            }
+            "check_song" => {
+                let (source, path) = song_input(args, false)?;
+                let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
+                Ok(describe(&compiled, None))
+            }
+            "analyze_song" => {
+                let (source, path) = song_input(args, false)?;
+                let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
+                if !compiled.ok() {
+                    return Ok(describe(&compiled, None));
+                }
+                let rendered = compiled.song.render(music::DEFAULT_SAMPLE_RATE, false);
+                let mut report = crate::analysis::analyze(&compiled.song, Some(&rendered));
+                let levels = crate::analysis::part_levels(&compiled.song);
+                report.push('\n');
+                report.push_str(&crate::analysis::balance_report(&compiled.song, &levels));
+                if !compiled.warnings.is_empty() {
+                    report.push_str("\nCOMPILER NOTES\n");
+                    for w in &compiled.warnings {
+                        report.push_str(&format!("  {}\n", w));
+                    }
+                }
+                Ok(report)
+            }
+            "show_notes" => {
+                let (source, path) = song_input(args, false)?;
+                let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
+                if !compiled.ok() {
+                    return Ok(describe(&compiled, None));
+                }
+                let section = args.get("section").and_then(|v| v.as_str()).ok_or("Which `section`?")?;
+                let from = args.get("from_bar").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                let to = args.get("to_bar").and_then(|v| v.as_u64()).map(|v| v as usize);
+                crate::analysis::show_notes(&compiled.song, section, from, to)
+            }
+            "mix_levels" => {
+                let (source, path) = song_input(args, false)?;
+                let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
+                if !compiled.ok() {
+                    return Ok(describe(&compiled, None));
+                }
+                let levels = crate::analysis::part_levels(&compiled.song);
+                Ok(format!("{}\n{}", crate::analysis::levels_table(&levels), crate::analysis::balance_report(&compiled.song, &levels)))
+            }
+            "check_tuning" => {
+                let path = args.get("path").and_then(|v| v.as_str()).ok_or("Pass the instrument file as `path`")?;
+                crate::analysis::check_tuning(&absolute(&expand_home(path)))
+            }
+            "instrument_catalog" => Ok(crate::analysis::catalog()),
+            "setup_samples" => {
+                let sources: Vec<String> = args
+                    .get("sources")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                match args.get("action").and_then(|v| v.as_str()).unwrap_or("status") {
+                    "status" => Ok(crate::setup::status()),
+                    "choose" => crate::setup::choose(&sources),
+                    "download" => crate::setup::download(&sources),
+                    other => Err(format!("Unknown action '{}': use status, choose or download", other)),
+                }
+            }
+            "play_song" => self.play_song(args),
+            "control_player" => self.control_player(args),
+            "player_status" => {
+                let player = self.player.clone().ok_or("The player is not running yet. Call play_song first.")?;
+                Ok(self.status_text(&player))
+            }
+            "render_song" => self.render_song(args),
+            _ => Err(format!("Unknown tool: {}", name)),
+        }
+    }
+
+    fn play_song(&mut self, args: &Value) -> Result<String, String> {
+        let (source, path) = song_input(args, true)?;
+        // Check first, so a broken song does not start the audio device for nothing.
+        let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
+        if !compiled.ok() {
+            let still = if self.player.is_some() { " The previous version keeps playing." } else { "" };
+            return Err(format!("{}{}", describe(&compiled, None), still));
+        }
+        let player = self.player()?;
+        player.set_use_samples(use_samples(args));
+        let immediately = args.get("immediately").and_then(|v| v.as_bool()).unwrap_or(false);
+        let compiled = player.load(&source, path.as_deref(), immediately);
+        if let Some(section) = args.get("from_section").and_then(|v| v.as_str()) {
+            if !player.seek_section(section) {
+                return Err(format!("No section named '{}' in the arrangement", section));
+            }
+        }
+        player.play();
+        let info = player.info();
+        let mut text = format!(
+            "Playing version {} (looping{}).\nPlayer page: {}\n\n{}",
+            info.version,
+            if info.version > 1 && !immediately { "; this edit swaps in at the next bar" } else { "" },
+            self.url.clone().unwrap_or_else(|| "unavailable".into()),
+            describe(&compiled, None)
+        );
+        if let Some(p) = &path {
+            text.push_str(&format!("\nWatching {} for edits.", p.display()));
+        }
+        Ok(text)
+    }
+
+    fn control_player(&mut self, args: &Value) -> Result<String, String> {
+        let player = self.player.clone().ok_or("The player is not running yet. Call play_song first.")?;
+        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        match action {
+            "stop" | "pause" => player.stop(),
+            "resume" | "play" => player.play(),
+            "restart" => {
+                player.restart();
+                player.play();
+            }
+            "seek" => {
+                let section = args.get("section").and_then(|v| v.as_str()).ok_or("seek needs a `section`")?;
+                if !player.seek_section(section) {
+                    return Err(format!("No section named '{}' in the arrangement", section));
+                }
+                player.play();
+            }
+            "volume" => {
+                let v = args.get("volume").and_then(|v| v.as_f64()).ok_or("volume needs a `volume` (0-2)")?;
+                player.set_volume(v as f32);
+            }
+            other => return Err(format!("Unknown action '{}': use stop, resume, restart, seek or volume", other)),
+        }
+        Ok(self.status_text(&player))
+    }
+
+    fn status_text(&self, player: &LivePlayer) -> String {
+        let s = player.status();
+        let mut text = format!(
+            "{} at {:.1}s of {:.1}s{} (version {}).\nPlayer page: {}",
+            if s.playing { "Playing" } else { "Stopped" },
+            s.position,
+            s.duration,
+            s.section.map(|n| format!(", section '{}'", n)).unwrap_or_default(),
+            s.info.version,
+            self.url.clone().unwrap_or_else(|| "unavailable".into()),
+        );
+        if let Some(p) = &s.info.path {
+            text.push_str(&format!("\nFile: {}", p.display()));
+        }
+        if !s.info.errors.is_empty() {
+            text.push_str(&format!("\n\nThe latest edit has errors and was not applied:\n{}", s.info.errors.join("\n\n")));
+        }
+        text
+    }
+
+    fn render_song(&mut self, args: &Value) -> Result<String, String> {
+        let has_input = args.get("source").is_some() || args.get("path").is_some();
+        let (source, path) = if has_input {
+            song_input(args, true)?
+        } else {
+            let player = self.player.clone().ok_or("Nothing is loaded. Pass `source` or `path`, or call play_song first.")?;
+            let info = player.info();
+            if info.version == 0 {
+                return Err("Nothing is loaded. Pass `source` or `path`.".into());
+            }
+            if !info.errors.is_empty() {
+                return Err("The latest edit has errors, so what is playing is an older version. Fix the errors or pass `source`/`path` explicitly.".into());
+            }
+            (info.source, info.path)
+        };
+        let output = args
+            .get("output")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .or_else(|| path.as_ref().map(|p| p.with_extension("wav")))
+            .ok_or("Pass `output`: where to write the .wav file")?;
+        let looping = args.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
+        let rate = args.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(music::DEFAULT_SAMPLE_RATE as u64) as u32;
+
+        let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
+        if !compiled.ok() {
+            return Err(describe(&compiled, None));
+        }
+        let rendered = compiled.song.render(rate, looping);
+        music::write_wav(&rendered, &output)?;
+        Ok(format!(
+            "Wrote {} ({:.2}s, {} Hz {}, {}).\n\n{}",
+            output.display(),
+            rendered.duration_seconds(),
+            rate,
+            if rendered.channels() == 2 { "stereo" } else { "mono" },
+            if looping { "seamless loop: the end flows straight into the start" } else { "plays once with a natural ending" },
+            describe(&compiled, Some(&rendered))
+        ))
+    }
+}
+
+/// Read `source` and/or `path`. With both, the source is written to the path.
+fn song_input(args: &Value, allow_write: bool) -> Result<(String, Option<PathBuf>), String> {
+    let source = args.get("source").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let path = args.get("path").and_then(|v| v.as_str()).map(|p| absolute(Path::new(p)));
+    match (source, path) {
+        (Some(src), Some(p)) => {
+            if allow_write {
+                if let Some(dir) = p.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+                }
+                std::fs::write(&p, &src).map_err(|e| format!("Cannot write {}: {}", p.display(), e))?;
+            }
+            Ok((src, Some(p)))
+        }
+        (Some(src), None) => Ok((src, None)),
+        (None, Some(p)) => {
+            let src = std::fs::read_to_string(&p).map_err(|e| format!("Cannot read {}: {}", p.display(), e))?;
+            Ok((src, Some(p)))
+        }
+        (None, None) => Err("Pass `source` (song text) or `path` (a .slt file), or both to write the file.".into()),
+    }
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => crate::setup::home().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// `samples: false` asks for the samples-free version (built-in sounds only).
+fn use_samples(args: &Value) -> bool {
+    args.get("samples").and_then(|v| v.as_bool()).unwrap_or_else(driver::samples_enabled)
+}
+
+/// The name shown in error locations: the song file's name, or "song".
+fn file_label(path: &Option<PathBuf>) -> Option<String> {
+    Some(path.as_ref().and_then(|p| p.file_name()).map_or("song".to_string(), |n| n.to_string_lossy().to_string()))
+}
+
+fn base_dir(path: &Option<PathBuf>) -> Option<PathBuf> {
+    path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf())
+}
+
+fn describe(compiled: &driver::Compiled, rendered: Option<&music::RenderedSong>) -> String {
+    let mut text = String::new();
+    if !compiled.errors.is_empty() {
+        text.push_str(&format!("{} error(s):\n\n{}", compiled.errors.len(), compiled.errors.join("\n\n")));
+        return text;
+    }
+    text.push_str(&driver::summary(&compiled.song));
+    if let Some(r) = rendered {
+        if r.peak_before_normalize > 0.89 {
+            text.push_str(&format!("\nMix peaked at {:.2}; turned down to avoid clipping.", r.peak_before_normalize));
+        }
+    }
+    if !compiled.warnings.is_empty() {
+        text.push_str(&format!("\nWarnings:\n- {}", compiled.warnings.join("\n- ")));
+    }
+    if !compiled.output.is_empty() {
+        text.push_str(&format!("\nPrinted:\n{}", compiled.output.join("\n")));
+    }
+    text
+}
+
+fn song_properties() -> Value {
+    json!({
+        "samples": {"type": "boolean", "description": "false: the samples-free version, where sampled instruments play their `or <builtin>` fallback and drumkit is skipped. Default true."},
+        "source": {"type": "string", "description": "The song in salt syntax."},
+        "path": {"type": "string", "description": "Absolute path of a .slt file. With `source`, the source is written there first; without, the file is read. The live player reloads the file whenever it changes."}
+    })
+}
+
+fn tool_list() -> Value {
+    let mut play_props = song_properties();
+    play_props["from_section"] = json!({"type": "string", "description": "Jump to the first time this section plays."});
+    play_props["immediately"] =
+        json!({"type": "boolean", "description": "Swap the new version in now instead of at the next bar line. Default false."});
+    let mut render_props = song_properties();
+    render_props["output"] =
+        json!({"type": "string", "description": "Absolute path of the .wav to write. Defaults to the song's path with .wav."});
+    render_props["loop"] = json!({"type": "boolean", "description": "true: exact-length seamless loop for background music (tails wrap to the start). false (default): plays once and rings out."});
+    render_props["sample_rate"] = json!({"type": "integer", "description": "Default 44100."});
+    json!([
+        {
+            "name": "salt_reference",
+            "title": "Salt language reference",
+            "description": "The salt music language: syntax, instruments, drum kit, scales and examples. Read this before writing a song.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "song_examples",
+            "title": "Example songs by genre",
+            "description": "Complete example songs to use as templates: game themes (adventure main theme, village loop with intensity layers, SNES-style battle theme with a stinger; all from shippable sounds), lofi, rock, orchestral (fantasy), chiptune, trap (808), funk, jazz. Without `genre`, lists them.",
+            "inputSchema": {"type": "object", "properties": {"genre": {"type": "string", "description": "adventure, village, battle, lofi, rock, orchestral, chiptune, trap, funk or jazz"}}},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "find_instruments",
+            "title": "Find sampled instruments",
+            "description": "List sampled instruments on this machine that `instrument` / `drumkit` can load: Logic Pro .exs instruments, .sfz files and SoundFont presets (`file.sf2#Preset`, one per preset) in the usual folders (and any `folders` given). Filter with `query`, e.g. piano, strings, kit.",
+            "inputSchema": {"type": "object", "properties": {
+                "query": {"type": "string", "description": "Only paths containing this text (case-insensitive)."},
+                "folders": {"type": "array", "items": {"type": "string"}, "description": "Extra folders to search."}
+            }},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "check_song",
+            "title": "Check a song",
+            "description": "Compile a song without playing it: returns errors (with line numbers and suggestions) or the arrangement and length.",
+            "inputSchema": {"type": "object", "properties": song_properties()},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "analyze_song",
+            "title": "Analyze a song (your ears)",
+            "description": "Renders the song and describes how it sounds, since you cannot listen: loudness of each section (does it build to a late climax?), the key and the chords that actually sound in every bar (compare with what you meant), semitone clashes between parts, melody notes that sound sour over their chord, the melody's range, steps and leaps, rests and recurring figures, each part's register, low end and brightness, out-of-tune sampled instruments (measured), built-in sounds listening tests found grating, and the balance of the mix (parts that bury the melody or cannot be heard; mix_levels has the numbers). Call it after every significant change, and fix what it flags before calling the song done.",
+            "inputSchema": {"type": "object", "properties": song_properties()},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "show_notes",
+            "title": "Show a section's notes",
+            "description": "One section bar by bar: every part's notes by name with beat and length (C#5@2x1.5 = C#5 on beat 2 for 1.5 beats; A3+D4 = a chord) and the chord sounding in each bar. Use it to check that scale degrees turned into the notes you meant, and to look closely at bars analyze_song flags.",
+            "inputSchema": {"type": "object", "properties": {
+                "source": {"type": "string", "description": "The song in salt syntax."},
+                "path": {"type": "string", "description": "Or a .slt file."},
+                "section": {"type": "string", "description": "The section to show."},
+                "from_bar": {"type": "integer", "description": "First bar (default 1)."},
+                "to_bar": {"type": "integer", "description": "Last bar (default the section's end)."},
+                "samples": {"type": "boolean"}
+            }, "required": ["section"]},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "mix_levels",
+            "title": "Measure the mix",
+            "description": "How loud each part is in each section: every part rendered on its own (no reverb, no normalising) and measured, in dB against the loudest part anywhere, with what that means for the mix: parts louder than the melody (pads and Rhodes chords should sit a few dB under the tune, counter-lines under it, the bass no more than about 5 dB over it and the drums no more than 3), parts too quiet to be heard (ghost notes 25 dB down), sections that bury the tune. analyze_song gives the same verdicts without the table; use this while you set `volume` on lines, then re-measure.",
+            "inputSchema": {"type": "object", "properties": song_properties()},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "check_tuning",
+            "title": "Measure an instrument's tuning",
+            "description": "Measure how far a sampled instrument (.sfz, .exs, a SoundFont preset `file.sf2#Preset`, a folder) is from A440 at a few notes and give the `tune` value that fixes it. Libraries can be 10-20 cents off, which sounds sour against other instruments.",
+            "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": "The instrument file (~ allowed)."}}, "required": ["path"]},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "setup_samples",
+            "title": "Set up sample libraries",
+            "description": "Which instrument samples salt uses. Call it first. action \"status\" (default): what is on this machine (Logic Pro's or GarageBand's library, Reason, the free libraries: the shippable set (FreePats + MuseScore_General, 140 MB, made to go inside a game; VSCO and Salamander may ship too), VSCO 2, Salamander piano and Sonatina, the user's own SFZ files and SoundFonts), what is in use and which may ship in a game. action \"choose\" with `sources` (e.g. [\"shippable\", \"logic\"], or [\"builtin\"] for synthesized sounds only) saves the choice; instrument_catalog and find_instruments then offer only those. action \"download\" with `sources` fetches free libraries in the background (ask the user first, with the size). Never choose or download without the user's answer.",
+            "inputSchema": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["status", "choose", "download"]},
+                "sources": {"type": "array", "items": {"type": "string"}, "description": "Source ids: shippable, logic, garageband, vsco, salamander, sonatina, own, builtin."}
+            }}
+        },
+        {
+            "name": "instrument_catalog",
+            "title": "Recommended instruments",
+            "description": "The sampled instruments that sound good (installed on this machine), grouped by role, with measured tuning and a ready-to-copy declaration line each. Start here when choosing instruments; use find_instruments to search everything else.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "play_song",
+            "title": "Play / update the song",
+            "description": "Play a song on the user's speakers in the live player, looping. If a song is already playing, the new version swaps in at the next bar without stopping, so call this after every edit. On errors nothing changes and the previous version keeps playing. Returns the URL of the player page (play/stop button, timeline, editor).",
+            "inputSchema": {"type": "object", "properties": play_props}
+        },
+        {
+            "name": "control_player",
+            "title": "Control the player",
+            "description": "Stop, resume, restart, jump to a section, or set the volume of the live player.",
+            "inputSchema": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["stop", "resume", "restart", "seek", "volume"]},
+                "section": {"type": "string", "description": "For seek: the section to jump to."},
+                "volume": {"type": "number", "description": "For volume: 0 to 2, 1 is normal."}
+            }, "required": ["action"]}
+        },
+        {
+            "name": "player_status",
+            "title": "Player status",
+            "description": "What the live player is doing: playing or stopped, position, current section, version, and errors from the latest edit.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "render_song",
+            "title": "Render to WAV",
+            "description": "Write a song to a WAV file. With no `source` or `path`, renders exactly the song the live player is playing. Use loop: true for seamless game background music.",
+            "inputSchema": {"type": "object", "properties": render_props}
+        }
+    ])
+}
+
+/// Example songs, one per genre, compiled into the binary.
+pub const EXAMPLES: [(&str, &str, &str); 10] = [
+    (
+        "lofi",
+        "Lo-fi hip hop (swing, kick-locked bass with slides, accents and ghost notes, sampled piano, room to breathe)",
+        include_str!("../examples/songs/lofi_rainy_window.slt"),
+    ),
+    (
+        "rock",
+        "Fast rock (riff, pre-chorus build, hook with rests, solo, final chorus up a step, bass sliding into choruses)",
+        include_str!("../examples/songs/rock_gravel_road.slt"),
+    ),
+    (
+        "orchestral",
+        "Orchestral waltz for a fantasy game (VSCO orchestra, theme passed between instruments, slow build, glissando)",
+        include_str!("../examples/songs/orchestral_great_hall.slt"),
+    ),
+    (
+        "chiptune",
+        "NES-style stage theme (ABABCA form, pitch bends, harmony line, key change up a step)",
+        include_str!("../examples/songs/chiptune_megabolt_stage.slt"),
+    ),
+    (
+        "trap",
+        "Half-time trap with a sliding 808 locked to the kick, triplet hi-hat rolls, sparse strings and bell",
+        include_str!("../examples/songs/trap_courtyard_duel.slt"),
+    ),
+    (
+        "funk",
+        "Sixteenth-note funk vamp (syncopated bass, chopped guitar, horn stabs, sax solo)",
+        include_str!("../examples/songs/funk_slick_shoes.slt"),
+    ),
+    (
+        "jazz",
+        "Medium swing (swing 0.66, ii-V-I, walking upright bass, epiano comping, sax, ride)",
+        include_str!("../examples/songs/jazz_late_train.slt"),
+    ),
+    ("adventure", "Game main theme: a D major hook with a dotted push and a leap loops on upright piano while the band builds, then the trumpet takes it over a fingerstyle bass locked to the kick; a breakdown, a final chorus up a step and a music-box ending (shippable sounds only)", include_str!("../examples/songs/theme_adventure.slt")),
+    ("village", "Village / hub loop for a game: a calm 3/4 theme in two looping sections; layer 0 is complete (nylon guitar or harp, clarinet or flute tune), layer 1 adds pizzicato, kalimba answers, a counter-line and a shaker (shippable sounds only)", include_str!("../examples/songs/theme_village.slt")),
+    ("battle", "Battle theme through `snes 1` (the Super Nintendo sound chip): a string ostinato drives a trumpet tune with timpani and a power kit; a fight section that loops and a short victory stinger (shippable sounds only)", include_str!("../examples/songs/theme_battle_snes.slt")),
+];
+
+fn examples(args: &Value) -> Result<String, String> {
+    match args.get("genre").and_then(|v| v.as_str()) {
+        None | Some("") => {
+            let mut text = String::from("Example songs (call again with `genre` to get one):\n");
+            for (genre, description, _) in EXAMPLES {
+                text.push_str(&format!("- {}: {}\n", genre, description));
+            }
+            Ok(text)
+        }
+        Some(genre) => EXAMPLES
+            .iter()
+            .find(|(g, _, _)| g.eq_ignore_ascii_case(genre))
+            .map(|(_, description, source)| format!("{}\n\n```salt\n{}```", description, source))
+            .ok_or_else(|| {
+                format!("No example for '{}'. Available: {}", genre, EXAMPLES.iter().map(|(g, _, _)| *g).collect::<Vec<_>>().join(", "))
+            }),
+    }
+}
+
+pub fn reference() -> String {
+    format!(
+        r#"# Salt music language
+
+A song starts with `@salt 1` (the language version it is written in), then global settings, then
+sections, then a `play` line. `//` starts a comment. One statement per line. Call song_examples for
+complete songs in many genres.
+
+```salt
+@salt 1                   // the language version: always the first line
+tempo 92                  // quarter notes per minute (10-1000); `bpm 92` is the same
+time_signature 6/8        // N/M, M = 1 2 4 8 16 32; a bar holds N*4/M quarter notes (6/8 = 3, 7/8 = 3.5)
+key D dorian              // the key (`scale D_dorian` is the same): spelling, scale degrees, the analysis
+swing 0.6                 // 0.5 straight .. 0.66 triplet swing; per section or whole song
+reverb 0.35               // whole-song reverb, 0..1
+
+instrument flute = flute_solo volume 0.8   // a name from instrument_catalog, with settings every line of it starts with
+instrument bass  = finger_bass
+
+phrase hook = q.A4 eD5 _ F5 |              // a melody to reuse: hook, hook+2 (moved 2 steps up the key)
+
+section intro
+  celesta q.A5 eB5 C6 D6 | h.F5 |          // note names; a note without a length takes the last one
+  strings octave 3 h.{{Dm7}} | h.{{G7}} |      // chord symbols in braces; [F3 A3 C4] for exact notes
+  loop 2                                   // this section repeats twice
+end
+
+section groove
+  kick   "x.....x..x..|x.....x.....|"  // drum pattern: one character per step
+  snare  "...X.....X..|...X.....Xo.|"  // x hit, X accent, o ghost, . rest, | bar line
+  hihat  @ 1:12                        // or beat numbers (default: beats of the time signature)
+  bass   q.D2 q.A1 | q.G1 q.D2 |
+  flute  mf: hook hook+2               // dynamics are labels
+  then   q.A4 eG4 F4 E4 | h.D4 |       // `then` continues the previous instrument line
+end
+
+play intro, groove*2, intro             // name*N repeats; without `play`, sections play in order
+```
+
+## Notes (melody lines)
+- A note is a length letter, an optional `.` (dotted, x1.5), then a note name or `_` for a rest.
+- Lengths: `w` whole = 4 beats, `h` half = 2, `q` quarter = 1, `e` eighth = 0.5, `s` sixteenth = 0.25.
+  Write a length only when it changes: in `q.A4 eD5 _ F5 qE5` the `_` and `F5` are eighths too.
+  A line (and a phrase) must give its first note a length.
+- Note names: a letter, an optional `#` or `b`, an octave: `C4` is middle C, `A4` is 440 Hz, `F#3`, `Bb2`.
+  Note names do not depend on `octave` or the key, so what you read is what plays.
+  To move a song (or a section or line) to another key, use `transpose N` in semitones
+  (D minor to F minor: `transpose 3`); changing `key` alone does not move note names.
+- Chords: `q{{Dm7}}` plays a chord symbol for a quarter note, the root in the line's `octave` and the
+  other tones above it (`{{C/E}}` puts E below). Kinds: m, 7, maj7, m7, m7b5, dim, dim7, aug, sus2, sus4,
+  6, m6, 6/9, add9, 9, m9, maj9, 11, 13, 7b9, 7#9. For an exact voicing write the notes:
+  `h[F3 A3 C4 E4]`, or stack them on a note: `qD5 & F5 & A5`.
+- Scale degrees still work and are best for phrases you move around: `q5` is the 5th degree of the key
+  in the line's `octave` (1 the root, 8 the root an octave up, 0 the step below; `q7b` flat, `e4s`
+  sharp; in chords `q1 & 3b & 5`). `hook+2` moves a phrase 2 steps up the key, whether it is written
+  in degrees or note names; `hook-1` one step down.
+- `|` marks a bar line. Optional, but bars between two `|` are checked against the time signature,
+  so use them: they catch rhythm mistakes.
+- `~` between two notes slides from the first into the second: `qA4 ~ hA5` glides up an octave,
+  `eC2 ~ eF2` slides a bass into the next chorus. Use slides on 808s, basses, leads and string sweeps,
+  sparingly: one per phrase reads as an expressive bend, every note reads as out of tune.
+- Each instrument line starts at the top of its section, so several lines play together (a band).
+  `then` on the next line continues the same instrument where it stopped (same settings).
+  Bare note lines with no instrument use the section's `wave` and continue from where the previous bare line ended.
+- A section lasts as many whole bars as its longest line or drum pattern. Shorter drum patterns repeat
+  to fill it; melodic lines do not repeat, so write them out (with `then`) to the full length.
+- `end` closes a section (`end_section` is the same).
+
+## How to write a good song with these tools (you cannot hear it)
+1. Samples: setup_samples (once, with the user), then choose instruments with instrument_catalog (it marks
+   the built-in sounds listening tests found grating, and lists the user's own measured instruments from
+   ~/.config/salt/catalog.json: add an entry there for every instrument you measure and like, and
+   `"avoid"` on any the user dislikes, so analyze_song warns about it).
+2. Plan before writing: the form (intro, A, B, A', bridge or breakdown, climax, ending), the chord
+   progression of each section, and one short melodic motif the whole song develops.
+3. Write it, then check_song until there are no errors and no Arrangement notes.
+4. analyze_song: compare its chord line with the progression you meant; fix every semitone clash and
+   sour melody note it lists unless you meant it; make sure the loudest section comes late; give the
+   melody rests; let the main figure return in several sections; fix any tuning it reports.
+5. Balance: analyze_song ends with BALANCE verdicts, measured on each part alone. Fix every one: set
+   `volume N` on the line (e.g. `rhodes octave 3 volume 0.35 ...`) until the tune leads in every
+   section. mix_levels shows the numbers (dB per part per section) while you adjust. Targets: the tune
+   on top; bass and drums 1-5 dB under it (or level with it); chords, Rhodes and pads 5-10 dB under;
+   ghost notes and colour 12-20 dB under; nothing 25 dB down (it will not be heard). The climax no more
+   than about 6 dB over the song's typical level, and a quieter ending after it.
+6. show_notes on any bar that looks wrong: it spells out every note, so degree mistakes show up.
+7. Repeat 4-6 until the analysis is clean, then render_song or play_song.
+
+## Expression: dynamics, swells, envelopes, feel
+- Dynamic marks go in note lines and last until the next one (each line starts at mf):
+  `ppp pp p mp mf f ff fff`. `violins p q1 q3 f q5 q8`.
+- Hairpins: `<` gets louder and `>` softer, over the notes up to the next mark: `p < q1 q3 q5 q8 f`.
+  On one long note it swells inside the note: `strings pp < w1 & 3 & 5 ff`.
+  A hairpin must end at a mark on the same line (or in the same phrase).
+- Sampled instruments play their recorded soft, medium or loud layer to match (a soft violin sounds
+  softer, not just quieter), and notes ring on with the library's own release.
+- `attack N` and `release N` (seconds, 0-4) after the instrument change how notes start and end:
+  `strings attack 0.4 ...` swells in, `violins release 0.08 ...` gives short, clipped notes,
+  `harp release 0.05 ...` damps the strings. Like `octave` and `volume`, they go before the notes.
+- Songs render in stereo with instruments seated as usual (violins left, cellos/basses right, harp left,
+  brass behind); `pan N` (-1 left to 1 right) after an instrument overrides it, e.g. two guitars at -0.5 and 0.5.
+- Connected notes in a sustained line (strings, winds, brass, choir) play legato automatically: write
+  melodies as joined notes (no tiny gaps) where they should sing, and leave rests where they should breathe.
+- `reverb` is a concert hall: 0.25-0.35 for bands and lo-fi, 0.4-0.5 for orchestra, 0.6+ for a cathedral.
+  `room "Prince Hall"` (song-wide) uses a recorded space from Logic's library instead: a real hall,
+  church, chamber or plate; `reverb` then sets how much of it is heard. instrument_catalog lists them.
+- `drive N` (0-1) after an instrument runs the line through a guitar amp: use it on a sampled clean
+  guitar (Logic's Vintage Strat) for rock: `strat octave 3 drive 0.65 e1 & 5 e1 & 5 ...` (power chords),
+  `drive 0.4` for a lead. Prefer it to the built-in `overdrive`, which sounds harsher.
+- `snes N` (0-1): the Super Nintendo's sound chip on a line (32 kHz, BRR grit, soft gaussian highs);
+  `snes 1` at the top of the song puts every line and the drums through it. For a retro game sound
+  built from free samples (never use ripped game audio in a song meant to ship).
+- `humanize N` (0-1; song-wide, or inside a section for that section) moves notes and hits a few
+  milliseconds off the grid and varies their touch. 0.2-0.4 sounds played rather than programmed.
+- Use these: phrases that rise and fall in loudness, a quiet first statement of a theme, a crescendo
+  into the climax, accents on the beat. Unmarked music at one level sounds like MIDI.
+
+## Game music: states and intensity layers
+Songs for games are played by salt's game player: each section is a game state that loops until the
+game switches (on the next bar line), and `layer N` (0-9) after an instrument or drum name marks parts
+that come in only when the game raises the intensity to N: `strings layer 1 p w1 & 3 & 5 |`,
+`kick layer 2 "x...x..."`. Untagged parts always play. A bare `layer N` line in a section tags the lines
+after it. Write game sections as loops (whole bars, ending where the start can follow), keep layer 0
+calm and complete on its own, and add tension in layers 1-2 (pulse, percussion, brass).
+Short stinger sections (1-2 bars) can be played on top.
+
+## Music the game plays live (and which samples may ship)
+A game can play a song note by note while it runs with salt's real-time player
+(`salt::realtime::Player`, in a Rust game with `salt-lang` as a dependency, default-features = false):
+```rust
+let compiled = salt::driver::compile_with(&text, Some(folder), false, Some(name), true);
+let levels = salt::realtime::Levels::measure(&compiled.song, 48_000, true); // once; cache it
+let player = salt::realtime::Player::with_levels(&compiled.song, 48_000, levels, true);
+player.fill(&mut buffer, 2); // from the audio callback; never blocks
+player.go_to("battle")?; player.set_speed(1.1); player.set_transpose(2);
+player.set_gain("strings", 0.0, 1.5)?; player.mute("snare", true)?; // lines by name; drums by drum
+let edited = salt::realtime::Performance::new(&new_song, 48_000, levels, true);
+player.replace(edited, true); // an edit swaps in at the next bar line
+```
+Live music carries its samples inside the game, so it may use only instruments marked [ships] in
+instrument_catalog (the `ship_*` set: FreePats and MuseScore_General, small, and in listening tests as
+good as Logic's library) or built-in sounds. Logic, GarageBand, Sonatina, sample CDs and the user's own
+SoundFonts are for music rendered to a WAV (a menu theme, a trailer): the WAV is the composition,
+which their licenses allow; the raw samples are not. Never use ripped game audio in anything that ships.
+MuseScore_General is MIT: the game's credits must carry its license notice. `snes 1` gives the shippable
+set a cartridge sound.
+
+## Melodic instruments
+{waves}
+Write the instrument first: `harp e1 e3 e5 e8`. Settings may follow it, before the notes:
+`bass octave 1 volume 0.8 h1 h5`. Default octaves: bass, sub and upright 2; guitar and overdrive 3;
+celesta, bell, flute and vibes 5; others 4. Notes outside C0-C9 are an error.
+`synth <instrument> ...` also works, and plain `synth q1 q3` uses the section's `wave` (default piano).
+`808` is a sub-bass with a long decay (default octave 1) for trap and hip hop: `808 q.1 q1 ~ q.8`.
+Roles: bass/sub/upright/808 for bass lines; epiano/piano/organ/guitar/harpsichord for chords;
+lead/sax/flute/brass/overdrive/square for melodies; strings/pad/choir for sustained chords;
+celesta/bell/vibes/marimba/harp/pluck for sparkle and arpeggios.
+
+Statements that set the voice for following lines (inside a section they last until `end_section`,
+outside a section they set the song default): `scale`, `octave N` (0-8), `transpose N` (semitones, -48..48), `wave <instrument>`, `volume N` (0-2).
+
+## Drum kit
+{drums}
+Aliases: tom1/tom2/tom3, floor_tom, openhat, hi_hat, sidestick, crash_cymbal, ...
+- Pattern string: `ride "x.x.x.x.|x.x.xxx.|"`. `x` is a normal hit, `X` an accent, `o` a ghost note
+  (with a sampled kit these pick the kit's loud and soft recordings, not just louder or softer copies). Each bar's steps divide it evenly (8 chars = eighths in 4/4,
+  12 = triplet eighths, 16 = sixteenths, 6 = eighths in 6/8). Bars split with `|`.
+- Beat list: `kick @ 1, 3`, `hihat @ 1:8` (range), `snare @ 2 & 4`. Beats count the time signature's beat
+  (quarters in 4/4 and 3/4, eighths in 6/8) unless `division N` sets N steps per bar.
+- Your own sounds: `sample gong = "/abs/path/gong.wav"` then `gong @ 1` or `gong "x..."`.
+
+## Scales
+Root C D E F G A B, then optional `b` (flat) or `s` (sharp), then a mode, with or without `_`:
+`CMajor`, `AMinor`, `Fs_minor`, `Bb_dorian`, `E_phrygian`, `D_harmonic_minor`.
+Modes: {modes}.
+
+## Phrases: write a motif once, reuse and develop it
+```salt
+phrase hook  = q5 e5 e8 q7 q5 | q6 e5 e3 h1 |
+phrase beat  = "x.....x.x......."
+phrase fill  = "....x...x.x.xxxx"
+section a
+  lead  hook hook+2          // +N moves the phrase up N scale degrees (a sequence), -N down
+  lead  octave 4 volume 0.4 hook-2 hook   // a harmony line a third below
+  kick  beat*7 fill          // drum patterns chain bar after bar; *N repeats
+end_section
+```
+Use phrases for A/B/A' structure: the same melody in a new section, moved, answered, or harmonised.
+Melodic lines do not repeat on their own, so a phrase with `*N` is how to fill long sections.
+
+## Your own sampled instruments
+```salt
+instrument grand = "/Library/Application Support/Logic/Sampler Instruments/01 Acoustic Pianos/Steinway Grand Piano 2.exs"
+instrument pads  = "~/Samples/MyPad.sfz"        // SFZ, a folder of samples named by note, or one audio file
+instrument harp_ = "~/Samples/Font.sf2#Harp"    // a SoundFont preset, by name (or part of it) or #bank:program
+sample snare     = "~/Samples/Font.sf2#Snare"   // one sound from a preset, as a drum
+drumkit "/Library/Application Support/Logic/Sampler Instruments/03 Drums & Percussion/04 Drum Kit Designer/Drum Kit Designer/Stereo/SoCal Kit.exs"
+section a
+  grand q1 & 3 & 5 h5 |      // a sampled instrument works like a built-in one (default octave 4)
+end_section
+```
+SoundFonts (.sf2, and compressed .sf3) hold many presets: find_instruments lists each as `file.sf2#Preset`
+(salt decodes .sf3 itself, on every platform). A GM SoundFont's drum
+kit (usually bank 128) works with `drumkit "file.sf2#128:0"`. `drumkit` replaces the built-in drums with a kit mapped the General MIDI way (kick 36, snare 38, hats 42/46,
+toms 43/47/48, crash 49, ride 51). A second `drumkit` line fills in drums the first kit lacks (e.g. a shaker
+or cowbell). `sidechain 0.2` (0-1, song-wide) ducks the music under the kick so the low end stays clear.
+Free libraries (if the user ran scripts/fetch-samples.sh) live in ~/Music/salt-samples: VSCO-2-CE (orchestra,
+`GM-StylePerc.sfz` percussion), SalamanderGrandPiano (`... or piano tune -7`) and Sonatina. Call find_instruments to see what is installed. For Logic orchestral
+instruments prefer the "Legato" variants for sustained lines.
+Always give sampled instruments a built-in fallback: `instrument grand = "..." or piano`. Add `tune N` (cents,
+-100..100) when a library is not at A440, e.g. `... or piano tune -12` for Logic's Steinway. Then the song also
+plays where the samples are missing, and `samples: false` (play_song, render_song, check_song) gives the
+samples-free version. A missing drumkit only warns; the built-in drums take over.
+
+## Errors
+Errors give the file, line and column, underline the problem and usually say how to fix it
+(`= help: Did you mean 'celesta'?`, `Add 0.5 beats to this bar`). Fix them in order; after a typo,
+salt carries on as if you had written the suggestion, so later errors are real.
+
+## Song structure
+- `section name` ... `end_section` (any word works as a name). Inside a section, `bpm`, `time_signature`,
+  `division`, `swing` and `loop N` apply to it only.
+- `play a, b*2, c` sets the order. `loop N` outside sections repeats the whole song. Songs are limited to 30 minutes.
+- `var x = 100` then `bpm x`; `print "text"` and `print x and y` write to the output.
+
+## Genre recipes
+- Disco 115-125 bpm: kick "x...x...x...x...", open_hat on offbeats, clap on 2 and 4, octave-jumping bass
+  in eighths (e1 e8), strings holding chords, guitar chords on the offbeats.
+- Rock 110-150 bpm: overdrive power chords (1 & 5 & 8) in eighths, bass doubling roots, kick/snare backbeat,
+  crash on the first beat of a chorus, tom fill in the last bar.
+- Jazz: swing 0.62-0.68, ride "x.xxx.xx", hihat on 2 and 4, walking upright bass in quarters with chromatic
+  approach notes (4s, 5s), epiano comping with 7th chords, sax or vibes melody.
+- Classical: no drums, harpsichord or piano in two voices, strings/flute colour, 3/4 minuets, accidentals to modulate.
+- Chiptune 130-170 bpm: square arpeggios in sixteenths, triangle bass, square lead, simple drum patterns.
+- Lo-fi 70-90 bpm: swing 0.55-0.6, epiano 7th/9th chords as whole notes, lazy kick, snare on 3, ghosted hats.
+- Game loops: whole numbers of bars, render with loop: true. Fantasy: harmonic_minor or lydian, celesta, harp, choir.
+
+## Drums and bass first: everything else rides on them
+- Write the kick pattern first, then put the bass notes where the kick hits (lo-fi kick "x......x..x....."
+  with bass `q.1 s_ s1 e_ e5 q_`). Kick and bass together make the groove; the rest decorates it.
+- One part below C3 at a time: the bass owns the low end. Chords sit at octave 3 or higher, and the cellos
+  or left-hand piano drop out when the bass plays.
+- Snare and clap on the backbeat with accents (`X`), ghost notes (`o`) between them, a fill on the last
+  bar of each 4- or 8-bar phrase, and a crash on the first beat of a new section.
+- Move the bass at the end of a phrase: an approach note or a slide (`e7 ~ e10`) into the next chord.
+
+## A bass line with character (city pop, fusion, funk, anime openings)
+"Solid bass work" means a fingerstyle line that sings, not roots in eighths. Write it in
+two-bar cells, one call bar and one answer bar per chord (degrees here in D minor at `octave 1`, where
+8 = D2 and 15 = D3):
+```salt
+phrase bx_dm = q.8 s_ s12 s15 s_ s16 s15 s12 e_ s6 |   // call: hold the root, climb fifth-octave-9th, push the next root (Bb) in early
+phrase by_bb = s_ s6 s8 s10 e13 s12 s10 e8 q._ |       // answer: a short climb, then a beat and a half of air
+phrase gx_dm = q._ s12 e_ s16 q._ |                    // ghost notes in the call bar's gaps
+section a
+  bass_  octave 1 mf bx_dm by_bb
+  ghost  octave 1 volume 2 release 0.03 gx_dm w_ |     // `ghost`: a second instrument with the same bass file
+end_section
+```
+- The call bar's last sixteenth is the next chord's root, played early: that push is the groove.
+- The answer bar leaves space at its end; the space is what makes the busy bars feel good.
+- Approach each new chord by a semitone from below or above (`s4s` before A, `s7s` before D).
+- Busier call bars for the second half of a section (`e8 s_ s8 s15 s_ s8 s12 s15 s16 e15 s_ s12 s_ s6`),
+  a chromatic run to the octave at phrase ends (`s10 s11 s12 s13 s14 s14s s15`), and in a breakdown give
+  the bass the tune.
+- Lock it to the kick: the kick on the beats where the bass holds or pushes ("x.....x...x.....").
+- Logic's Studio Bass (instrument_catalog: finger_bass) is the instrument for it; set its line's
+  dynamics, and check with mix_levels that it sits 1-5 dB under the tune and the ghosts 12-20 dB under it.
+
+## Intros that build
+In listening tests an intro that only states the tune on one soft instrument sounded weak; what worked: start
+with the tune looping quietly (Rhodes or piano) over a sparse bass, then add hats and the bass groove,
+then pads swelling and the kick, so the first full statement of the theme (a new lead instrument, the
+whole band) arrives as an arrival. 8 + 8 bars at 120 bpm. Save the music box or solo colour for the ending.
+
+## Leave space in the arrangement
+check_song warns (lines starting "Arrangement:") when a section crowds itself:
+- six or more parts playing at once (aim for 3-5: drums, bass, chords, one melody, maybe one colour);
+- two parts below C3 at the same time;
+- two parts in the same register doing different things (move one an octave, or drop it);
+- a melody that never rests for a full beat in 8+ bars (melodies need breaths: `h_` or `q_` between phrases);
+- every section using the same instruments (bring parts in and out: intro sparse, breakdown thin, last A full).
+Fix these before playing: in listening tests the best-rated songs had the fewest parts and the most rests.
+
+## What listening tests found
+Liked: a catchy hook with a dotted push and a leap; a driving bass locked with the drums; city-pop /
+anime-opening energy; dynamics that change over a song; a change of tempo or feel near the end; a
+balance where every part can be heard.
+Disliked (analyze_song flags most of these): forgettable melodies and sections that stay static ("the
+beats change between sections but not within them": vary drum patterns inside a section too); leads that
+grate (a thin pan flute, a clean electric guitar as a rock lead, the built-ins analyze_song lists);
+strings that overpower; a climax or ending that jumps out too loud; drum hits that stop short; bass and
+drums that do not interact; an intro that only plays the tune once on a soft instrument.
+
+## What makes it sound good (from listening tests)
+- Structure, not loops: intro, A, B, A' (varied), C/bridge, a lifted final A (e.g. `scale` up a step in that section), outro.
+- Leave space: rests in melodies, sparse intros, a breakdown; not every instrument plays all the time.
+- Vary repeats: drum fills on the last bar of a phrase, bass that moves, harmony lines on the second A.
+- Short catchy motifs, repeated and developed (phrase+N), beat busy wall-to-wall notes.
+- Build towards something: a song needs an arc, not only sections. State the theme quietly, add parts
+  and raise the dynamics across the middle (rising sequences, hairpins), reach a climax (the loudest,
+  fullest section, often the theme up a step), then resolve.
+"#,
+        waves = Wave::names().join(", "),
+        drums = music::drum_names().join(", "),
+        modes = Scale::mode_names().iter().filter(|m| !matches!(**m, "ionian" | "aeolian")).cloned().collect::<Vec<_>>().join(", "),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example_song() -> String {
+        let text = reference();
+        let start = text.find("```salt").unwrap() + "```salt".len();
+        let end = start + text[start..].find("```").unwrap();
+        text[start..end].to_string()
+    }
+
+    #[test]
+    fn test_reference_example_compiles() {
+        let compiled = driver::compile(&example_song(), None, false);
+        assert!(compiled.ok(), "{}", compiled.errors.join("\n\n"));
+        assert_eq!(compiled.song.arrangement(), vec!["intro", "groove", "groove", "intro"]);
+    }
+
+    #[test]
+    fn test_every_example_compiles() {
+        for (genre, _, source) in EXAMPLES {
+            // samples off: the examples must work on machines without the libraries
+            let compiled = driver::compile_with(source, None, false, None, false);
+            assert!(compiled.ok(), "{}: {}", genre, compiled.errors.join("\n"));
+            let problems: Vec<&String> = compiled.warnings.iter().filter(|w| !w.starts_with("Arrangement:")).collect();
+            assert!(problems.is_empty(), "{}: {:?}", genre, problems);
+        }
+        assert!(examples(&json!({})).unwrap().contains("jazz"));
+        assert!(examples(&json!({"genre": "Jazz"})).unwrap().contains("swing 0.66"));
+        assert!(examples(&json!({"genre": "trap"})).unwrap().contains("808"));
+        assert!(examples(&json!({"genre": "polka"})).is_err());
+    }
+
+    #[test]
+    fn test_protocol_handshake_and_tools() {
+        let mut server = Server { player: None, url: None };
+        let init =
+            server.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "salt");
+        assert!(server.handle(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+        let tools = server.handle(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+        let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "salt_reference",
+                "song_examples",
+                "find_instruments",
+                "check_song",
+                "analyze_song",
+                "show_notes",
+                "mix_levels",
+                "check_tuning",
+                "setup_samples",
+                "instrument_catalog",
+                "play_song",
+                "control_player",
+                "player_status",
+                "render_song"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_check_and_render_tools() {
+        let mut server = Server { player: None, url: None };
+        let bad = server
+            .handle(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "check_song", "arguments": {"source": "section a\nkik @ 1\nend_section"}}}))
+            .unwrap();
+        assert_eq!(bad["result"]["isError"], false);
+        assert!(bad["result"]["content"][0]["text"].as_str().unwrap().contains("Did you mean 'kick'?"));
+
+        let out = std::env::temp_dir().join(format!("salt_mcp_test_{}.wav", std::process::id()));
+        let reply = server
+            .handle(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "render_song", "arguments": {
+                "source": "bpm 120\nsection a\nkick \"x.x.\"\npiano q1 q3 q5 q8 |\nend_section", "output": out.to_string_lossy(), "loop": true}}}))
+            .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{}", reply);
+        let reader = hound::WavReader::open(&out).unwrap();
+        assert_eq!(reader.duration(), 2 * 44_100); // one 4/4 bar at 120 bpm, exact for a loop
+        let _ = std::fs::remove_file(out);
+    }
+
+    #[test]
+    fn test_analysis_tools() {
+        let mut server = Server { player: None, url: None };
+        let song = "scale C_major\nsection a\n  flute octave 5 q5 q3 h1 | q2 q3 h_ |\n  strings octave 3 w1 & 3 & 5 | w5 & 7 & 9 |\n  bass octave 2 w1 | w5 |\nend_section\nplay a";
+        let call = |server: &mut Server, name: &str, args: Value| {
+            server.handle(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap()
+                ["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let report = call(&mut server, "analyze_song", json!({"source": song, "samples": false}));
+        assert!(report.contains("ARC") && report.contains("chords: C | G") && report.contains("sounds in "), "{}", report);
+        let notes = call(&mut server, "show_notes", json!({"source": song, "section": "a", "samples": false}));
+        assert!(notes.contains("G5@1  E5@2  C5@3x2"), "{}", notes);
+        let catalog = call(&mut server, "instrument_catalog", json!({}));
+        assert!(catalog.contains("Avoid them"), "{}", catalog);
+        let tools = server.handle(json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})).unwrap();
+        let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for t in ["analyze_song", "show_notes", "check_tuning", "instrument_catalog"] {
+            assert!(names.contains(&t), "{:?}", names);
+        }
+    }
+}

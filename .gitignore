@@ -1,0 +1,7 @@
+/target
+/songs/
+/grading/
+/samples/
+/.idea/
+/.claude/
+*.wav

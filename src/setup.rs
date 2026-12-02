@@ -1,0 +1,596 @@
+//! Which samples salt uses: a one-time setup.
+//!
+//! Salt never ships samples. It can play instruments from libraries already on the
+//! machine (Logic Pro's or GarageBand's), from free libraries it can download, and
+//! from the user's own SFZ files or folders of samples. [`status`] reports what is
+//! here; [`choose`] saves which sources to use (in `~/.config/salt/config.json`,
+//! or `$SALT_CONFIG`); [`download`] fetches free libraries in the background.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+/// Where a free library comes from.
+pub enum Fetch {
+    /// A git repository at a tag or branch (cloned without its history).
+    Git { repo: &'static str, git_ref: &'static str },
+    /// Files, each saved into a subfolder; archives (.7z, .tar.xz, .zip) are unpacked there.
+    Files(&'static [(&'static str, &'static str)]),
+}
+
+/// A free library salt can download.
+pub struct FreeLibrary {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub folder: &'static str,
+    pub fetch: Fetch,
+    pub bytes: u64,
+    pub license: &'static str,
+    pub covers: &'static str,
+    /// Whether its samples may go inside a game (played live by `salt::realtime`),
+    /// not only into rendered music.
+    pub ships: bool,
+}
+
+pub const FREE_LIBRARIES: [FreeLibrary; 4] = [
+    FreeLibrary {
+        id: "shippable",
+        name: "the shippable set: FreePats and MuseScore_General",
+        folder: "shippable",
+        fetch: Fetch::Files(&[
+            ("https://freepats.zenvoid.org/Piano/UprightPianoKW/UprightPianoKW-SF2-20220221.7z", "UprightPianoKW"),
+            ("https://freepats.zenvoid.org/OrchestralStrings/ConcertHarp/ConcertHarp-SF2-20200702.tar.xz", "ConcertHarp"),
+            ("https://freepats.zenvoid.org/Reed/Clarinet1/Clarinet-SF2-20190818.tar.xz", "Clarinet"),
+            ("https://freepats.zenvoid.org/Guitar/SpanishClassicalGuitar/SpanishClassicalGuitar-SF2-20190618.7z", "SpanishClassicalGuitar"),
+            ("https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf3", "MuseScore_General"),
+            ("https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General_License.md", "MuseScore_General"),
+        ]),
+        bytes: 140_000_000,
+        license: "FreePats CC0; MuseScore_General MIT (put its license notice in the game's credits)",
+        covers: "an upright piano, concert harp, clarinet and nylon guitar (FreePats), and a whole General MIDI set (strings, winds, brass, mallets, keys, basses, synths, drum kits) in 40 MB",
+        ships: true,
+    },
+    FreeLibrary {
+        id: "vsco",
+        name: "VSCO 2 Community Edition",
+        folder: "VSCO-2-CE",
+        fetch: Fetch::Git { repo: "sgossner/VSCO-2-CE", git_ref: "1.1.0" },
+        bytes: 3_200_000_000,
+        license: "CC0 (no conditions)",
+        covers: "orchestra: string sections, woodwinds, brass, harp, timpani, mallets, percussion",
+        ships: true,
+    },
+    FreeLibrary {
+        id: "salamander",
+        name: "Salamander Grand Piano",
+        folder: "SalamanderGrandPiano",
+        fetch: Fetch::Git { repo: "sfzinstruments/SalamanderGrandPiano", git_ref: "master" },
+        bytes: 750_000_000,
+        license: "CC BY 3.0 (credit Alexander Holm)",
+        covers: "a Yamaha grand piano, 16 velocity layers",
+        ships: true,
+    },
+    FreeLibrary {
+        id: "sonatina",
+        name: "Sonatina Symphonic Orchestra",
+        folder: "Sonatina",
+        fetch: Fetch::Git { repo: "peastman/sso", git_ref: "v4.0" },
+        bytes: 1_500_000_000,
+        license: "CC Sampling Plus 1.0 (use in music freely; do not redistribute the samples commercially)",
+        covers: "solo violin, viola and cello, choir, celesta, alto flute, more orchestra",
+        ships: false,
+    },
+];
+
+/// Where the free libraries live.
+pub fn samples_root() -> PathBuf {
+    std::env::var_os("SALT_SAMPLES").map(PathBuf::from).unwrap_or_else(|| home().join("Music/salt-samples"))
+}
+
+/// The user's home folder: `HOME`, or `USERPROFILE` on Windows (empty if neither is set).
+pub(crate) fn home() -> PathBuf {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default()
+}
+
+/// `path` with the home folder shown as `~`.
+pub(crate) fn tilde(path: &Path) -> String {
+    let home = home();
+    match path.strip_prefix(&home) {
+        Ok(rest) if !home.as_os_str().is_empty() => Path::new("~").join(rest).to_string_lossy().into_owned(),
+        _ => path.to_string_lossy().into_owned(),
+    }
+}
+
+fn config_path() -> PathBuf {
+    std::env::var_os("SALT_CONFIG").map(PathBuf::from).unwrap_or_else(|| home().join(".config/salt/config.json"))
+}
+
+/// The user's own instrument catalog (`catalog.json` beside the config).
+pub fn catalog_path() -> PathBuf {
+    config_path().with_file_name("catalog.json")
+}
+
+/// Logic Pro's sound library bundles: Logic 11 keeps its library in
+/// `~/Music/Logic Pro Library.bundle`, and it can be moved to another drive
+/// (`$SALT_LOGIC_LIBRARY` names one anywhere).
+pub fn logic_bundles() -> Vec<PathBuf> {
+    let mut bundles: Vec<PathBuf> = std::env::var_os("SALT_LOGIC_LIBRARY").map(PathBuf::from).into_iter().collect();
+    bundles.push(home().join("Music/Logic Pro Library.bundle"));
+    if let Ok(volumes) = std::fs::read_dir("/Volumes") {
+        for volume in volumes.flatten() {
+            bundles.push(volume.path().join("Logic Pro Library.bundle"));
+        }
+    }
+    bundles.retain(|b| b.is_dir());
+    bundles
+}
+
+/// Folders of Logic Sampler instruments (.exs).
+pub fn logic_folders() -> Vec<PathBuf> {
+    let mut folders = vec![
+        PathBuf::from("/Library/Application Support/Logic/Sampler Instruments"),
+        home().join("Music/Audio Music Apps/Sampler Instruments"),
+    ];
+    folders.extend(logic_bundles().into_iter().map(|b| b.join("Plug-In Settings/Sampler")));
+    folders
+}
+
+/// Folders where Logic keeps the samples its instruments play.
+pub fn logic_sample_folders() -> Vec<PathBuf> {
+    let mut folders =
+        vec![PathBuf::from("/Library/Application Support/Logic/EXS Factory Samples"), home().join("Music/Audio Music Apps/Samples")];
+    folders.extend(logic_bundles().into_iter().map(|b| b.join("Samples")));
+    folders
+}
+
+/// Logic's recorded rooms and halls (Space Designer impulse responses), for `room`.
+pub fn logic_rooms() -> Vec<PathBuf> {
+    let mut rooms = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() && depth > 0 {
+                walk(&p, out, depth - 1);
+            } else if p
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("sdir") || x.eq_ignore_ascii_case("aif") || x.eq_ignore_ascii_case("wav"))
+            {
+                out.push(p);
+            }
+        }
+    }
+    for bundle in logic_bundles() {
+        walk(&bundle.join("Impulse Responses"), &mut rooms, 4);
+    }
+    rooms.sort();
+    rooms
+}
+
+pub fn garageband_folders() -> Vec<PathBuf> {
+    vec![PathBuf::from("/Library/Application Support/GarageBand/Instrument Library/Sampler/Sampler Instruments")]
+}
+
+/// Folders searched for the user's own instruments: SFZ files, folders of samples
+/// and SoundFonts (macOS keeps SoundFonts in ~/Library/Audio/Sounds/Banks).
+pub fn own_folders() -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    [
+        home().join("Music/Samples"),
+        home().join("Samples"),
+        home().join("Documents/soundfonts"),
+        home().join("Documents/SoundFonts"),
+        home().join("Library/Audio/Sounds/Banks"),
+    ]
+    .into_iter()
+    // On a case-insensitive disk the two Documents spellings are one folder.
+    .filter(|p| seen.insert(crate::sampler::folder_identity(p)))
+    .collect()
+}
+
+/// The saved choice: which sources to use ("logic", "garageband", a free library
+/// id, "own", or only "builtin").
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub sources: Vec<String>,
+}
+
+pub fn config() -> Option<Config> {
+    let text = std::fs::read_to_string(config_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let sources = value["sources"].as_array()?.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    Some(Config { sources })
+}
+
+/// Whether a source is in use: chosen, or (before any setup) installed.
+pub fn uses(source: &str) -> bool {
+    match config() {
+        Some(c) => c.sources.iter().any(|s| s == source),
+        None => true,
+    }
+}
+
+/// Whether sampled instruments are wanted at all (false when only built-in sounds were chosen).
+pub fn samples_wanted() -> bool {
+    config().is_none_or(|c| c.sources.iter().any(|s| s != "builtin"))
+}
+
+/// Which source an instrument file comes from.
+pub fn source_of(path: &Path) -> &'static str {
+    let text = path.to_string_lossy();
+    if logic_folders().iter().any(|f| path.starts_with(f)) || text.contains("/Logic/") || text.contains("Logic Pro Library.bundle") {
+        return "logic";
+    }
+    if garageband_folders().iter().any(|f| path.starts_with(f)) || text.contains("/GarageBand/") {
+        return "garageband";
+    }
+    let root = samples_root();
+    for lib in FREE_LIBRARIES.iter() {
+        if path.starts_with(root.join(lib.folder)) || text.contains(&format!("/{}/", lib.folder)) {
+            return lib.id;
+        }
+    }
+    "own"
+}
+
+/// Whether an instrument file may go inside a game (its library's license allows
+/// handing out the samples themselves, not only music made with them).
+pub fn ships(path: &Path) -> bool {
+    let source = source_of(path);
+    FREE_LIBRARIES.iter().any(|l| l.id == source && l.ships)
+}
+
+struct Found {
+    instruments: usize,
+    bytes: u64,
+}
+
+fn scan(folders: &[PathBuf], extensions: &[&str]) -> Found {
+    let mut found = Found { instruments: 0, bytes: 0 };
+    fn walk(dir: &Path, extensions: &[&str], found: &mut Found, depth: usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth > 0 {
+                    walk(&path, extensions, found, depth - 1);
+                }
+            } else {
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if extensions.contains(&ext.as_str()) {
+                    found.instruments += 1;
+                }
+                found.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    for folder in folders {
+        walk(folder, extensions, &mut found, 8);
+    }
+    found
+}
+
+fn reason_installed() -> bool {
+    let apps = std::fs::read_dir("/Applications")
+        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("Reason")))
+        .unwrap_or(false);
+    apps || ["/Library/Application Support/Reason Studios", "/Library/Application Support/Propellerhead Software"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+}
+
+fn gb(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1e6)
+    }
+}
+
+/// What is installed, what is in use, and what can be downloaded.
+pub fn status() -> String {
+    let config = config();
+    let in_use = |id: &str| match &config {
+        Some(c) => {
+            if c.sources.iter().any(|s| s == id) {
+                "in use"
+            } else {
+                "not in use"
+            }
+        }
+        None => "not chosen yet",
+    };
+    let mut out = String::new();
+    match &config {
+        Some(c) => out.push_str(&format!("Sample sources in use: {}\n\n", c.sources.join(", "))),
+        None => out.push_str("Samples are not set up yet. Ask the user which of these to use (and whether to download the free libraries), then call setup_samples with action \"choose\".\n\n"),
+    }
+
+    let logic = scan(&logic_folders(), &["exs"]);
+    let logic_bytes = scan(&logic_sample_folders(), &[]).bytes + logic.bytes;
+    if logic.instruments > 0 {
+        out.push_str(&format!(
+            "- logic: Logic Pro's library, {} instruments ({} of samples), {}.\n",
+            logic.instruments,
+            gb(logic_bytes),
+            in_use("logic")
+        ));
+        out.push_str("    Logic's browser lists thousands of patches, but most are its synthesizers and modelled instruments\n    (Alchemy, Retro Synth, ES2, Sculpture, the B3 organ, Mellotron, Studio Bass) and stacks of them: those\n    run only inside Logic. Salt plays Logic's Sampler instruments (.exs), the sampled pianos, guitars,\n    basses, mallets, orchestra and drum kits. A favourite Logic sound can be recorded into a Sampler\n    instrument with Logic's Auto Sampler; salt finds it in ~/Music/Audio Music Apps/Sampler Instruments.\n");
+        let rooms = logic_rooms().len();
+        if rooms > 0 {
+            out.push_str(&format!("    Also {} recorded rooms (halls, churches, chambers, plates) for `room \"name\"`.\n", rooms));
+        }
+        if logic.instruments < 300 {
+            out.push_str("    Only Logic's essential sounds are installed. The full library is free with Logic Pro and much richer\n    (orchestra, pianos, guitars, basses): in Logic, Settings > Sound Library > Download All Available Sounds\n    (about 72 GB), or pick packs there. Salt finds them automatically afterwards.\n");
+        }
+    } else {
+        out.push_str(
+            "- logic: Logic Pro's library is not installed (Logic Pro owners can use it: it stays on this Mac, salt never ships it).\n",
+        );
+    }
+    let garageband = scan(&garageband_folders(), &["exs"]);
+    let garageband_bytes =
+        scan(&[PathBuf::from("/Library/Application Support/GarageBand/Instrument Library/Sampler/Sampler Files")], &[]).bytes;
+    if garageband.instruments > 0 {
+        out.push_str(&format!(
+            "- garageband: GarageBand's library, {} instruments ({} of samples), {}. Logic's library covers these.\n",
+            garageband.instruments,
+            gb(garageband_bytes),
+            in_use("garageband")
+        ));
+    }
+    if reason_installed() {
+        out.push_str("- reason: Reason is installed, but its sounds are packed in ReFills (.rfl), a format salt cannot open.\n    Samples exported from Reason as WAV files (one per note, named like \"Cello C3.wav\") work as a folder instrument.\n");
+    }
+    let root = samples_root();
+    let downloads = downloads();
+    for lib in FREE_LIBRARIES.iter() {
+        let folder = root.join(lib.folder);
+        let done = folder.join(".salt-fetched").exists() || (folder.exists() && !downloads.contains_key(lib.id));
+        let state = match downloads.get(lib.id) {
+            Some(Download::Running) => {
+                let have = scan(std::slice::from_ref(&folder), &[]).bytes;
+                format!("downloading, {} of about {}", gb(have), gb(lib.bytes))
+            }
+            Some(Download::Failed(e)) => format!("download failed: {}", e),
+            Some(Download::Done) => format!("downloaded, {}", in_use(lib.id)),
+            None if done => format!("installed, {}", in_use(lib.id)),
+            None => format!("not downloaded (about {})", gb(lib.bytes)),
+        };
+        let ships = if lib.ships { "may ship inside a game" } else { "rendered music only, never inside a game" };
+        out.push_str(&format!("- {}: {}, free ({}; {}): {}. {}.\n", lib.id, lib.name, lib.license, ships, lib.covers, capitalize(&state)));
+    }
+    let own = scan(&own_folders(), &["sfz", "exs", "sf2", "sf3"]);
+    if own.instruments > 0 {
+        out.push_str(&format!("- own: {} SFZ/EXS instruments and SoundFonts (.sf2) in ~/Music/Samples, ~/Samples, ~/Documents/soundfonts or ~/Library/Audio/Sounds/Banks, {}.\n", own.instruments, in_use("own")));
+    } else {
+        out.push_str("- own: put your own .sfz instruments, SoundFonts (.sf2) or folders of samples named by note (\"Piano C4.wav\"), in ~/Music/Samples or ~/Documents/soundfonts.\n");
+    }
+    out.push_str("- builtin: salt's own synthesized sounds, always available (songs fall back to them when a sample is missing).\n");
+    out.push_str("\nMusic a game plays live (salt::realtime::Player) carries its samples inside the game, so it may use only\nsources marked \"may ship\" (\"shippable\" is the small set made for this). Logic's and GarageBand's libraries,\nSonatina, sample CDs and your own SoundFonts stay on this machine: use them for music rendered to WAV,\nsuch as a menu theme. Never ship ripped game audio.\n");
+    out.push_str("\nChoose with action \"choose\" and `sources`, e.g. [\"shippable\", \"logic\"]; download with action \"download\" and `sources` (ask the user first, saying the size).");
+    out
+}
+
+/// Save which sources to use. Unknown names are an error; sources that are not
+/// installed are allowed (they are being downloaded, or will be).
+pub fn choose(sources: &[String]) -> Result<String, String> {
+    let known: Vec<&str> = ["logic", "garageband", "own", "builtin"].into_iter().chain(FREE_LIBRARIES.iter().map(|l| l.id)).collect();
+    if sources.is_empty() {
+        return Err(format!("Name at least one source: {}", known.join(", ")));
+    }
+    for s in sources {
+        if !known.contains(&s.as_str()) {
+            return Err(format!("Unknown sample source '{}'. Sources: {}", s, known.join(", ")));
+        }
+    }
+    let path = config_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+    }
+    let text = serde_json::to_string_pretty(&serde_json::json!({ "sources": sources })).unwrap();
+    std::fs::write(&path, text).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
+    Ok(format!("Saved to {}. Sample sources in use: {}.", path.display(), sources.join(", ")))
+}
+
+#[derive(Debug, Clone)]
+enum Download {
+    Running,
+    Done,
+    Failed(String),
+}
+
+fn download_states() -> &'static Mutex<HashMap<String, Download>> {
+    static STATES: OnceLock<Mutex<HashMap<String, Download>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn downloads() -> HashMap<String, Download> {
+    download_states().lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Start downloading free libraries in the background (with git); `status`
+/// shows progress. Already installed libraries are skipped.
+pub fn download(ids: &[String]) -> Result<String, String> {
+    let mut started = Vec::new();
+    let mut skipped = Vec::new();
+    for id in ids {
+        let lib = FREE_LIBRARIES.iter().find(|l| l.id == id).ok_or_else(|| {
+            format!(
+                "'{}' is not a free library salt can download. Free libraries: {}",
+                id,
+                FREE_LIBRARIES.iter().map(|l| l.id).collect::<Vec<_>>().join(", ")
+            )
+        })?;
+        let folder = samples_root().join(lib.folder);
+        if folder.join(".salt-fetched").exists() {
+            skipped.push(lib.id);
+            continue;
+        }
+        if matches!(download_states().lock().unwrap_or_else(PoisonError::into_inner).get(lib.id), Some(Download::Running)) {
+            skipped.push(lib.id);
+            continue;
+        }
+        if matches!(lib.fetch, Fetch::Git { .. }) && std::process::Command::new("git").arg("--version").output().is_err() {
+            return Err("Downloading needs git, which is not installed (on a Mac: xcode-select --install)".to_string());
+        }
+        download_states().lock().unwrap_or_else(PoisonError::into_inner).insert(lib.id.to_string(), Download::Running);
+        let id = lib.id.to_string();
+        let fetch_from: &'static Fetch = &lib.fetch;
+        std::thread::spawn(move || {
+            let result = match fetch_from {
+                Fetch::Git { repo, git_ref } => fetch(repo, git_ref, &folder),
+                Fetch::Files(files) => fetch_files(files, &folder),
+            };
+            let state = match result {
+                Ok(()) => Download::Done,
+                Err(e) => Download::Failed(e),
+            };
+            download_states().lock().unwrap_or_else(PoisonError::into_inner).insert(id, state);
+        });
+        started.push(lib.id);
+    }
+    let mut out = String::new();
+    if !started.is_empty() {
+        out.push_str(&format!(
+            "Downloading {} into {} in the background; setup_samples with action \"status\" shows progress.",
+            started.join(", "),
+            samples_root().display()
+        ));
+    }
+    if !skipped.is_empty() {
+        out.push_str(&format!(" Already installed or downloading: {}.", skipped.join(", ")));
+    }
+    Ok(out.trim().to_string())
+}
+
+fn fetch(repo: &str, git_ref: &str, folder: &Path) -> Result<(), String> {
+    if let Some(parent) = folder.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if folder.exists() {
+        // A partial earlier attempt: start again.
+        std::fs::remove_dir_all(folder).map_err(|e| format!("Cannot clear {}: {}", folder.display(), e))?;
+    }
+    let output = std::process::Command::new("git")
+        .args(["clone", "--quiet", "--depth", "1", "--branch", git_ref, &format!("https://github.com/{}.git", repo)])
+        .arg(folder)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    // Keep only the samples: the git history would double the disk space.
+    let _ = std::fs::remove_dir_all(folder.join(".git"));
+    std::fs::write(folder.join(".salt-fetched"), format!("{} {}\n", repo, git_ref)).map_err(|e| e.to_string())
+}
+
+/// Download files into subfolders of `folder` (with curl), unpacking archives (with
+/// tar, which reads .7z, .tar.xz and .zip on macOS).
+fn fetch_files(files: &[(&str, &str)], folder: &Path) -> Result<(), String> {
+    for (url, subfolder) in files {
+        let dir = folder.join(subfolder);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+        let name = url.rsplit('/').next().unwrap_or("download");
+        let file = dir.join(name);
+        let output = std::process::Command::new("curl")
+            .args(["--silent", "--show-error", "--fail", "--location", "--max-time", "900", "--output"])
+            .arg(&file)
+            .arg(url)
+            .output()
+            .map_err(|e| format!("Downloading needs curl: {}", e))?;
+        if !output.status.success() {
+            return Err(format!("{}: {}", url, String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        if [".7z", ".tar.xz", ".tar.gz", ".zip"].iter().any(|ext| name.ends_with(ext)) {
+            let output = std::process::Command::new("tar").arg("-xf").arg(&file).arg("-C").arg(&dir).output().map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                return Err(format!("Cannot unpack {}: {}", name, String::from_utf8_lossy(&output.stderr).trim()));
+            }
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+    let list = files.iter().map(|(url, _)| *url).collect::<Vec<_>>().join("\n");
+    std::fs::write(folder.join(".salt-fetched"), format!("{}\n", list)).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_choose_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("salt_setup_test_{}", std::process::id()));
+        let path = dir.join("config.json");
+        // Other tests run in parallel, so this one does not touch the real config:
+        // it checks the format, and that bad choices are refused before anything is written.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"sources": ["logic", "vsco"]}"#).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["sources"][1], "vsco");
+        assert!(choose(&["nonsense".to_string()]).unwrap_err().contains("Unknown sample source"));
+        assert!(choose(&[]).unwrap_err().contains("at least one"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sources_are_recognised_from_paths() {
+        assert_eq!(source_of(Path::new("/Library/Application Support/Logic/Sampler Instruments/08 Guitars/Vintage Strat.exs")), "logic");
+        assert_eq!(source_of(&samples_root().join("VSCO-2-CE/Harp.sfz")), "vsco");
+        assert_eq!(source_of(&samples_root().join("Sonatina/Sonatina Symphonic Orchestra/Percussion/Celeste.sfz")), "sonatina");
+        assert_eq!(source_of(Path::new("/Users/someone/Music/Samples/Pad.sfz")), "own");
+        assert_eq!(source_of(&samples_root().join("shippable/MuseScore_General/MuseScore_General.sf3")), "shippable");
+        assert!(ships(&samples_root().join("shippable/MuseScore_General/MuseScore_General.sf3")));
+        assert!(!ships(Path::new("/Library/Application Support/Logic/Sampler Instruments/08 Guitars/Vintage Strat.exs")));
+        assert!(!ships(&samples_root().join("Sonatina/Celeste.sfz")));
+    }
+
+    #[test]
+    fn test_status_lists_every_source() {
+        let text = status();
+        for id in ["shippable", "logic", "vsco", "salamander", "sonatina", "own", "builtin"] {
+            assert!(text.contains(&format!("- {}:", id)), "{}", text);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_fetch_files_saves_and_unpacks() {
+        let dir = std::env::temp_dir().join(format!("salt_fetch_test_{}", std::process::id()));
+        let source = dir.join("source");
+        std::fs::create_dir_all(source.join("Font")).unwrap();
+        std::fs::write(source.join("Font/font.sf2"), b"sf2").unwrap();
+        std::fs::write(source.join("notice.md"), b"MIT").unwrap();
+        let status = std::process::Command::new("tar")
+            .arg("-cJf")
+            .arg(source.join("Font.tar.xz"))
+            .arg("-C")
+            .arg(&source)
+            .arg("Font")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let archive = format!("file://{}", source.join("Font.tar.xz").display());
+        let notice = format!("file://{}", source.join("notice.md").display());
+        let files: Vec<(&str, &str)> = vec![(archive.as_str(), "Piano"), (notice.as_str(), "Piano")];
+        let target = dir.join("library");
+        fetch_files(&files, &target).unwrap();
+        assert_eq!(std::fs::read(target.join("Piano/Font/font.sf2")).unwrap(), b"sf2");
+        assert_eq!(std::fs::read(target.join("Piano/notice.md")).unwrap(), b"MIT");
+        assert!(!target.join("Piano/Font.tar.xz").exists(), "the archive is removed after unpacking");
+        assert!(target.join(".salt-fetched").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_download_rejects_unknown_libraries() {
+        assert!(download(&["logic".to_string()]).unwrap_err().contains("not a free library"));
+    }
+}

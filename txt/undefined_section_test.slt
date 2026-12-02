@@ -1,0 +1,13 @@
+bpm 120
+time_signature 4/4
+
+section intro
+  kick @ 1, 3
+  snare @ 2, 4
+end_section
+
+// Try to play a section that doesn't exist
+play intr0
+
+// Try to play multiple sections, some undefined
+play intro, verse, outro 

@@ -1,0 +1,8 @@
+bpm 100
+time_signature 4/4
+division 16
+
+section test
+  kick @ 1 : 16
+  loop 2
+end_section 

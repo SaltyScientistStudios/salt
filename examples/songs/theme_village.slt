@@ -1,0 +1,82 @@
+@salt 1
+// Willow Lane: a calm village theme in F major and 3/4, written to loop in a game.
+// Each section is a loop. Layer 0 (guitar or harp with a melody) is calm and complete;
+// layer 1 adds movement: pizzicato off-beats, kalimba answers, a clarinet counter-line, a shaker.
+// village: F | C/E | Dm | Bb | F | Gm7 | C7 | F | Bb | F/A | Gm7 | Am | Bb | F/A | Gm7 | C7
+// riverside: Dm | Am | Bb | F | Gm7 | Am | Bb | C | Dm | Am | Bb | F/A | Gm7 | C | F | C7
+
+bpm 96
+time_signature 3/4
+key F major
+reverb 0.4
+humanize 0.3
+
+instrument guitar   = "~/Music/salt-samples/shippable/SpanishClassicalGuitar/SpanishClassicalGuitar-SF2-20190618/SpanishClassicalGuitar-20190618.sf2" or guitar
+instrument harp_    = "~/Music/salt-samples/shippable/ConcertHarp/ConcertHarp-SF2-20200702/ConcertHarp-20200702.sf2" or harp
+instrument clarinet = "~/Music/salt-samples/shippable/Clarinet/Clarinet-SF2-20190818/Clarinet-20190818.sf2" or flute
+instrument flute_   = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Flute" or flute
+instrument pizz     = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Strings Pizzicato" or pluck tune -10
+instrument kalimba  = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Kalimba" or pluck
+drumkit "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Standard"
+
+// ---- tunes: a dotted rise that the second section turns downwards ----
+phrase tune_a1 = q.A4 eC5 qF5 | hE5 qC5 | q.D5 eE5 qF5 | hD5 q_ | q.A4 eC5 qF5 | qG5 qF5 qD5 | q.E5 eD5 qBb4 | hA4 q_ |
+phrase tune_a2 = q.D5 eF5 qBb5 | hA5 qF5 | q.G5 eF5 qD5 | hE5 q_ | q.D5 eF5 qBb5 | qA5 qC6 qA5 | qBb5 qA5 qG5 | hE5 qC5 |
+phrase tune_b1 = q.A5 eG5 qF5 | hE5 qC5 | q.D5 eF5 qBb5 | hA5 q_ | q.Bb5 eA5 qG5 | hA5 qE5 | q.F5 eG5 qD5 | qC5 qE5 qG5 |
+phrase tune_b2 = q.A4 eC5 qF5 | hE5 qC5 | q.D5 eF5 qBb5 | hA5 q_ | qBb5 qA5 qG5 | hE5 qC5 | h.F5 | q_ qG5 qE5 |
+
+// ---- guitar, fingerpicked: the bass on 1, the chord rippling after it ----
+phrase g_f  = qF2 eC3 eF3 eA3 eF3 |
+phrase g_ce = qE2 eC3 eE3 eG3 eE3 |
+phrase g_dm = qD2 eA2 eD3 eF3 eD3 |
+phrase g_bb = qBb2 eF3 eBb3 eD4 eBb3 |
+phrase g_gm = qG2 eD3 eF3 eBb3 eF3 |
+phrase g_c7 = qC3 eG3 eBb3 eE4 eBb3 |
+phrase g_fa = qA2 eC3 eF3 eA3 eF3 |
+phrase g_am = qA2 eE3 eA3 eC4 eA3 |
+phrase guitar_village = g_f g_ce g_dm g_bb g_f g_gm g_c7 g_f g_bb g_fa g_gm g_am g_bb g_fa g_gm g_c7
+
+// ---- harp arpeggios for the second section ----
+phrase h_dm = eD2 eA2 eD3 eF3 eA3 eF3 |
+phrase h_am = eA2 eE3 eA3 eC4 eA3 eE3 |
+phrase h_bb = eBb1 eF2 eBb2 eD3 eF3 eD3 |
+phrase h_f  = eF2 eC3 eF3 eA3 eC4 eA3 |
+phrase h_gm = eG2 eD3 eF3 eBb3 eD4 eBb3 |
+phrase h_c  = eC2 eG2 eC3 eE3 eG3 eE3 |
+phrase h_fa = eA2 eC3 eF3 eA3 eC4 eA3 |
+phrase h_c7 = eC2 eG2 eBb2 eE3 eG3 eE3 |
+phrase harp_riverside = h_dm h_am h_bb h_f h_gm h_am h_bb h_c h_dm h_am h_bb h_fa h_gm h_c h_f h_c7
+
+// ---- layer 1: pizzicato off-beats ("oom" is the guitar, "pah pah" the pizzicato) ----
+phrase p_f  = q_ qC4 & F4 & A4 qC4 & F4 & A4 |
+phrase p_ce = q_ qC4 & E4 & G4 qC4 & E4 & G4 |
+phrase p_dm = q_ qD4 & F4 & A4 qD4 & F4 & A4 |
+phrase p_bb = q_ qD4 & F4 & Bb4 qD4 & F4 & Bb4 |
+phrase p_gm = q_ qD4 & G4 & Bb4 qD4 & G4 & Bb4 |
+phrase p_c7 = q_ qC4 & E4 & Bb4 qC4 & E4 & Bb4 |
+phrase p_am = q_ qC4 & E4 & A4 qC4 & E4 & A4 |
+phrase pizz_village = p_f p_ce p_dm p_bb p_f p_gm p_c7 p_f p_bb p_f p_gm p_am p_bb p_f p_gm p_c7
+
+// ---- layer 1: kalimba answers in the tune's gaps ----
+phrase kal_village = h._ | h._ | h._ | q_ eBb5 eD6 eF6 eD6 | h._ | h._ | h._ | q_ eA5 eC6 eF6 eC6 | h._ | h._ | h._ | q_ eA5 eC6 eE6 eC6 | h._ | h._ | h._ | q_ eG5 eBb5 eC6 eE6 |
+
+// ---- layer 1: a low clarinet counter-line under the flute ----
+phrase counter_b = h.F4 | h.E4 | h.D4 | qC4 qD4 qE4 | h.D4 | h.C4 | h.D4 | qE4 qF4 qG4 | h.F4 | h.E4 | h.D4 | h.C4 | h.D4 | qE4 qF4 qG4 | h.A4 | qG4 qF4 qE4 |
+
+section village
+  clarinet octave 4 mf tune_a1 tune_a2
+  guitar   octave 2 mp guitar_village
+  pizz     layer 1 octave 4 p pizz_village
+  kalimba  layer 1 octave 5 mf kal_village
+  shaker   layer 1 "x.o.o.|x.o.o.|x.oxo.|x.o.oo"*2 "x.o.o.|xoo.o.|x.oxo.|x.oooo"*2
+end_section
+
+section riverside
+  flute_   octave 5 mp tune_b1 < tune_b2 mf
+  harp_    octave 2 volume 0.8 p harp_riverside
+  clarinet layer 1 octave 4 p counter_b
+  shaker   layer 1 "o.o.o.|o.o.o.|o.oxo.|o.o.oo"*2 "x.o.o.|x.o.o.|x.oxo.|x.oxoo"*2
+  tambourine layer 1 "x.....|......|......|......"*3 "x.....|......|......|....x."
+end_section
+
+play village, riverside

@@ -1,0 +1,15 @@
+bpm 120
+time_signature 4/4
+
+// assign samples
+sample hihat = "hihat-1.wav"
+sample kick = "kick-1.wav"
+sample snare = "snare-1.wav"
+
+section intro
+  kick @ 1
+  hihat @ 1,2,3,4
+  snare @ 3,4
+end_section 
+
+play intro, intro

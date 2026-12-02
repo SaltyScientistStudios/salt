@@ -1,0 +1,417 @@
+//! C interface to [`crate::game::GameMusic`], for Unity, Godot and other engines.
+//! See `include/salt.h` for the declarations and `bindings/` for wrappers.
+//!
+//! Strings are UTF-8 and NUL-terminated. Functions that can fail return 0 on
+//! success and -1 on failure; `salt_music_last_error` then explains why (with
+//! line numbers for mistakes in a song). The player is thread-safe: control
+//! functions may be called from the game thread while `salt_music_fill` runs on
+//! the audio thread.
+
+use crate::game::{GameMusic, When};
+use std::ffi::{c_char, c_float, c_int, CStr, CString};
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
+
+/// A player for C callers: a [`GameMusic`] plus the text it hands back across the
+/// C interface (the last error, the status line). Create one with
+/// [`salt_music_new`] and free it with [`salt_music_free`].
+pub struct SaltMusic {
+    music: GameMusic,
+    last_error: Mutex<CString>,
+    status_text: Mutex<CString>,
+}
+
+impl SaltMusic {
+    fn fail(&self, message: String) -> c_int {
+        *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = CString::new(message.replace('\0', " ")).unwrap_or_default();
+        -1
+    }
+
+    fn result(&self, r: Result<(), String>) -> c_int {
+        match r {
+            Ok(()) => 0,
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Fail unless `value` is a finite number.
+    fn finite(&self, function: &str, what: &str, value: c_float) -> Result<f32, c_int> {
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(self.fail(format!("{} needs a finite {} (got {})", function, what, value)))
+        }
+    }
+}
+
+unsafe fn text<'a>(s: *const c_char) -> Option<&'a str> {
+    if s.is_null() {
+        None
+    } else {
+        CStr::from_ptr(s).to_str().ok()
+    }
+}
+
+unsafe fn player<'a>(m: *mut SaltMusic) -> Option<&'a SaltMusic> {
+    m.as_ref()
+}
+
+/// Run `f`, returning `fallback` if it panics: a panic must not unwind into C.
+fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+/// Run `f` on the player (-1 for a NULL player). A panic returns -1 and is
+/// reported by `salt_music_last_error`.
+unsafe fn with_player(m: *mut SaltMusic, f: impl FnOnce(&SaltMusic) -> c_int) -> c_int {
+    let Some(p) = player(m) else { return -1 };
+    match std::panic::catch_unwind(AssertUnwindSafe(|| f(p))) {
+        Ok(result) => result,
+        Err(panic) => {
+            let message = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
+            guard(-1, || p.fail(format!("salt: internal error: {}", message.unwrap_or_default())))
+        }
+    }
+}
+
+/// Create a player producing audio at `sample_rate`. Free it with `salt_music_free`.
+/// NULL if it could not be created.
+#[no_mangle]
+pub extern "C" fn salt_music_new(sample_rate: u32) -> *mut SaltMusic {
+    guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(SaltMusic {
+            music: GameMusic::new(sample_rate.max(8_000)),
+            last_error: Mutex::new(CString::default()),
+            status_text: Mutex::new(CString::default()),
+        }))
+    })
+}
+
+/// # Safety
+/// `m` must come from `salt_music_new` and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_free(m: *mut SaltMusic) {
+    if !m.is_null() {
+        guard((), || drop(Box::from_raw(m)));
+    }
+}
+
+/// Load (or replace) a song from source text. `base_dir` (may be NULL) is where
+/// sample paths in the song are relative to. `use_samples` 0 plays only salt's
+/// built-in sounds. Rendering continues in the background; see `salt_music_is_ready`.
+///
+/// # Safety
+/// Pointers must be valid NUL-terminated strings (or NULL where allowed).
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_load(
+    m: *mut SaltMusic,
+    name: *const c_char,
+    source: *const c_char,
+    base_dir: *const c_char,
+    use_samples: c_int,
+) -> c_int {
+    with_player(m, |p| {
+        let (Some(name), Some(source)) = (text(name), text(source)) else {
+            return p.fail("salt_music_load needs a name and the song's text".to_string());
+        };
+        let base = text(base_dir).map(PathBuf::from);
+        p.result(p.music.load_song_with(name, source, base, use_samples != 0).map(|_| ()))
+    })
+}
+
+/// Load (or replace) a song from a `.slt` file.
+///
+/// # Safety
+/// Pointers must be valid NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_load_file(m: *mut SaltMusic, name: *const c_char, path: *const c_char) -> c_int {
+    with_player(m, |p| {
+        let (Some(name), Some(path)) = (text(name), text(path)) else {
+            return p.fail("salt_music_load_file needs a name and a path".to_string());
+        };
+        p.result(p.music.load_song_file(name, path).map(|_| ()))
+    })
+}
+
+/// Load a song exported with `salt-lang export` (a folder with song.json and WAVs).
+///
+/// # Safety
+/// Pointers must be valid NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_load_rendered(m: *mut SaltMusic, name: *const c_char, dir: *const c_char) -> c_int {
+    with_player(m, |p| {
+        let (Some(name), Some(dir)) = (text(name), text(dir)) else {
+            return p.fail("salt_music_load_rendered needs a name and a folder".to_string());
+        };
+        p.result(p.music.load_rendered(name, dir).map(|_| ()))
+    })
+}
+
+/// Like `salt_music_load_rendered`, but the audio is read from disk as it plays
+/// (about 100 KB in memory per section and layer). The export must be at the
+/// player's sample rate.
+///
+/// # Safety
+/// Pointers must be valid NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_load_streamed(m: *mut SaltMusic, name: *const c_char, dir: *const c_char) -> c_int {
+    with_player(m, |p| {
+        let (Some(name), Some(dir)) = (text(name), text(dir)) else {
+            return p.fail("salt_music_load_streamed needs a name and a folder".to_string());
+        };
+        p.result(p.music.load_streamed(name, dir).map(|_| ()))
+    })
+}
+
+/// Samples played as silence because streaming from disk fell behind.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_underruns(m: *mut SaltMusic) -> u64 {
+    guard(0, || player(m).map_or(0, |p| p.music.underruns()))
+}
+
+/// Free a song's rendered audio (it fades out if playing).
+///
+/// # Safety
+/// `song` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_unload(m: *mut SaltMusic, song: *const c_char) {
+    if let (Some(p), Some(song)) = (player(m), text(song)) {
+        guard((), || p.music.unload_song(song));
+    }
+}
+
+/// 1 when the song has finished rendering, else 0.
+///
+/// # Safety
+/// `song` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_is_ready(m: *mut SaltMusic, song: *const c_char) -> c_int {
+    match (player(m), text(song)) {
+        (Some(p), Some(song)) => guard(0, || p.music.is_ready(song) as c_int),
+        _ => 0,
+    }
+}
+
+/// Play a song from the start, following its `play` order.
+///
+/// # Safety
+/// `song` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_play(m: *mut SaltMusic, song: *const c_char) -> c_int {
+    with_player(m, |p| {
+        let Some(song) = text(song) else { return p.fail("salt_music_play needs a song name".to_string()) };
+        p.result(p.music.play(song))
+    })
+}
+
+/// Switch to a section (`"section"` or `"song/section"`) and repeat it.
+/// `when`: 0 now (crossfade), 1 next beat, 2 next bar, 3 end of the section.
+/// `fade_seconds`: 0 for the default.
+///
+/// # Safety
+/// `section` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_go_to(m: *mut SaltMusic, section: *const c_char, when: c_int, fade_seconds: c_float) -> c_int {
+    with_player(m, |p| {
+        let Some(section) = text(section) else { return p.fail("salt_music_go_to needs a section".to_string()) };
+        let fade = match p.finite("salt_music_go_to", "fade time", fade_seconds) {
+            Ok(f) => f,
+            Err(e) => return e,
+        };
+        p.result(p.music.go_to(section, When::from_index(when), fade))
+    })
+}
+
+/// Queue a section to play after the current one ends.
+///
+/// # Safety
+/// `section` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_then(m: *mut SaltMusic, section: *const c_char) -> c_int {
+    with_player(m, |p| {
+        let Some(section) = text(section) else { return p.fail("salt_music_then needs a section".to_string()) };
+        p.result(p.music.then(section))
+    })
+}
+
+/// Play a section once on top of the music (`when` as in `salt_music_go_to`).
+///
+/// # Safety
+/// `section` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_stinger(m: *mut SaltMusic, section: *const c_char, when: c_int) -> c_int {
+    with_player(m, |p| {
+        let Some(section) = text(section) else { return p.fail("salt_music_stinger needs a section".to_string()) };
+        p.result(p.music.stinger(section, When::from_index(when)))
+    })
+}
+
+/// Intensity 0-9 (fractions blend); parts tagged `layer N` play from N up.
+/// A call with a value that is not finite (NaN, infinity) is ignored and
+/// reported by `salt_music_last_error`.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_set_intensity(m: *mut SaltMusic, intensity: c_float, seconds: c_float) {
+    with_player(m, |p| {
+        let values = p
+            .finite("salt_music_set_intensity", "intensity", intensity)
+            .and_then(|_| p.finite("salt_music_set_intensity", "time", seconds));
+        match values {
+            Ok(_) => {
+                p.music.set_intensity(intensity, seconds);
+                0
+            }
+            Err(e) => e,
+        }
+    });
+}
+
+/// Overall volume (0-1 and up). A value that is not finite is ignored and
+/// reported by `salt_music_last_error`.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_set_volume(m: *mut SaltMusic, volume: c_float) {
+    with_player(m, |p| match p.finite("salt_music_set_volume", "volume", volume) {
+        Ok(v) => {
+            p.music.set_volume(v);
+            0
+        }
+        Err(e) => e,
+    });
+}
+
+/// Fade out over `seconds` and stop. A time that is not finite is ignored and
+/// reported by `salt_music_last_error`.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_stop(m: *mut SaltMusic, seconds: c_float) {
+    with_player(m, |p| match p.finite("salt_music_stop", "fade time", seconds) {
+        Ok(s) => {
+            p.music.stop(s);
+            0
+        }
+        Err(e) => e,
+    });
+}
+
+/// Write `frames` frames of interleaved audio with `channels` channels into `out`
+/// (`frames * channels` floats). Call from the audio callback. Writes silence
+/// when there is no player (or if something goes wrong).
+///
+/// # Safety
+/// `out` must point to at least `frames * channels` floats.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_fill(m: *mut SaltMusic, out: *mut c_float, frames: usize, channels: u32) {
+    let Some(len) = frames.checked_mul(channels as usize) else { return };
+    if out.is_null() || len == 0 || len > isize::MAX as usize / std::mem::size_of::<c_float>() {
+        return;
+    }
+    let filled = guard(false, || {
+        let buffer = std::slice::from_raw_parts_mut(out, len);
+        match player(m) {
+            Some(p) => p.music.fill(buffer, channels as usize),
+            None => buffer.fill(0.0),
+        }
+        true
+    });
+    if !filled {
+        std::slice::from_raw_parts_mut(out, len).fill(0.0);
+    }
+}
+
+/// What is playing, as `song/section bar beat` (e.g. `school/duel 3 2`), or an
+/// empty string when stopped. Valid until the next call on this player. NULL
+/// for a NULL player.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_status(m: *mut SaltMusic) -> *const c_char {
+    let Some(p) = player(m) else { return std::ptr::null() };
+    guard(std::ptr::null(), || {
+        let s = p.music.status();
+        let text = match (s.song, s.section) {
+            (Some(song), Some(section)) => format!("{}/{} {} {}", song, section, s.bar, s.beat),
+            _ => String::new(),
+        };
+        let mut slot = p.status_text.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = CString::new(text).unwrap_or_default();
+        slot.as_ptr()
+    })
+}
+
+/// The last error message (empty if none). Valid until the next failing call.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_last_error(m: *mut SaltMusic) -> *const c_char {
+    match player(m) {
+        Some(p) => guard(c"salt: internal error".as_ptr(), || p.last_error.lock().unwrap_or_else(PoisonError::into_inner).as_ptr()),
+        None => c"salt: no player (NULL)".as_ptr(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_c_interface_round_trip() {
+        unsafe {
+            let m = salt_music_new(8_000);
+            let song = c"section a\n  piano q1 q3 q5 q8 |\nend_section\nsection b\n  bell h8 h5 |\nend_section\nplay a, b\n";
+            assert_eq!(salt_music_load(m, c"s".as_ptr(), song.as_ptr(), std::ptr::null(), 0), 0);
+            for _ in 0..2000 {
+                if salt_music_is_ready(m, c"s".as_ptr()) == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(salt_music_play(m, c"s".as_ptr()), 0);
+            let mut out = vec![0.0f32; 4000 * 2];
+            salt_music_fill(m, out.as_mut_ptr(), 4000, 2);
+            assert!(out.iter().any(|s| s.abs() > 0.01));
+            assert_eq!(out[100], out[101], "both channels carry the same signal");
+            let status = CStr::from_ptr(salt_music_status(m)).to_str().unwrap().to_string();
+            assert_eq!(status, "s/a 1 2", "half a second in: bar 1, beat 2");
+
+            assert_eq!(salt_music_go_to(m, c"nowhere".as_ptr(), 2, 0.0), -1);
+            let error = CStr::from_ptr(salt_music_last_error(m)).to_str().unwrap();
+            assert!(error.contains("no section 'nowhere'"), "{}", error);
+            assert_eq!(salt_music_load(m, c"bad".as_ptr(), c"section a\n piano q9q\nend_section".as_ptr(), std::ptr::null(), 0), -1);
+
+            // Numbers that are not finite are refused, and the music plays on.
+            assert_eq!(salt_music_go_to(m, c"b".as_ptr(), 0, f32::NAN), -1);
+            salt_music_set_intensity(m, f32::INFINITY, 1.0);
+            let error = CStr::from_ptr(salt_music_last_error(m)).to_str().unwrap();
+            assert!(error.contains("finite intensity"), "{}", error);
+            salt_music_set_volume(m, f32::NAN);
+            salt_music_stop(m, f32::NEG_INFINITY);
+            salt_music_fill(m, out.as_mut_ptr(), 4000, 2);
+            assert!(out.iter().all(|s| s.is_finite()) && out.iter().any(|s| s.abs() > 0.01));
+            // No channels, or a size that overflows: nothing is written.
+            salt_music_fill(m, out.as_mut_ptr(), 4000, 0);
+            salt_music_fill(m, out.as_mut_ptr(), usize::MAX, 2);
+            salt_music_free(m);
+
+            // A NULL player: errors, silence, no crash.
+            let null = std::ptr::null_mut();
+            assert_eq!(salt_music_play(null, c"s".as_ptr()), -1);
+            out.fill(1.0);
+            salt_music_fill(null, out.as_mut_ptr(), 4000, 2);
+            assert!(out.iter().all(|s| *s == 0.0));
+            assert!(salt_music_status(null).is_null());
+        }
+    }
+}

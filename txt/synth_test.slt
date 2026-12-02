@@ -1,0 +1,26 @@
+bpm 90
+time_signature 4/4
+
+section major_scale
+    // C major scale is C - D - E - F - G - A - B
+    scale CMajor
+
+    // q stand for quater note which is the note length
+    // the number stands for the number in the scale
+    // the underscore _ means a rest
+    // so the syntax below plays a C major chord (C, E, G notes at once)
+    // then it plays the notes individually, C, E, G.
+    synth @ q1, q1, q_, q_
+    synth @ q3, q_, q3, q_
+    synth @ q5, q_, q_, q5
+
+    // drums
+    hihat @ 1,2,3,4
+    kick @ 1
+    snare @ 3
+
+    // loop twice
+    loop 2
+end_section
+
+play major_scale

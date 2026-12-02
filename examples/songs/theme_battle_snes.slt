@@ -1,0 +1,104 @@
+@salt 1
+// Iron Gate: a battle theme in D minor on a Super Nintendo (`snes 1`), free samples only.
+// A string ostinato drives a trumpet tune; in the second half the tune drops lower over a darker turn and the horns answer it.
+// Form: start (2 bars), fight (32 bars, loops for the whole battle), victory (a 4-bar stinger: the opening hook in D major).
+// fight A: Dm | Bb | C | A | Dm | Bb | Gm | A | Dm | Bb | C | A | Gm | Bb | Gm | A7
+// fight B: Bb | C | Dm | Dm | Gm | A | Dm | Dm | Eb | Eb | C | C | Bb | Bb | A | A     victory: D | Bm | G A | D
+
+bpm 160
+key D minor
+reverb 0.3
+snes 1
+
+instrument trumpet = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Trumpet" or brass
+instrument horns   = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#French Horns" or brass
+instrument strings_ = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Strings Fast" or strings
+instrument bass_   = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Fingered Bass" or bass
+instrument timpani = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Timpani" or bass
+drumkit "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Power"
+
+// ---- trumpet tune (A) ----
+phrase t_a1 = hD5 e_ eA4 eD5 eE5 | qF5 eE5 eD5 hBb4 | qC5 eD5 eE5 qG5 qC6 | h.C#6 q_ |
+phrase t_a2 = hD5 e_ eA4 eD5 eE5 | qF5 eE5 eD5 hF5 | qG5 eF5 eG5 qBb5 qD6 | h.A5 q_ |
+phrase t_a4 = qBb5 eA5 eG5 qD5 qG5 | qF5 eG5 eF5 hD5 | qG5 eA5 eBb5 qD6 qBb5 | hC#6 e_ eA5 eG5 eE5 |
+// ---- the B tune, lower and broader, and the horns' answers in its gaps ----
+phrase t_b1 = hBb4 hF5 | h.E5 eD5 eC5 | wD5 | hA4 h_ | hBb4 hD5 | h.E5 eD5 eE5 | wF5 | hD5 h_ |
+phrase t_b2 = hBb4 hG5 | h.Eb5 eD5 eEb5 | wE5 | hC5 h_ | hD5 hF5 | h.D5 q_ | wC#5 | hE5 h_ |
+phrase rest = w_ |
+phrase h_ans = w_ | w_ | w_ | h_ eD4 eF4 eA4 eD5 | w_ | w_ | w_ | h_ eA4 eF4 eD4 eA3 | w_ | w_ | w_ | h_ eC4 eE4 eG4 eC5 | w_ | w_ | w_ | h_ eC#4 eE4 eA4 eC#5 |
+
+// ---- horns under the trumpet: held pairs ----
+phrase hp_a = wF3 & A3 | wF3 & Bb3 | wE3 & G3 | wE3 & A3 | wF3 & A3 | wF3 & Bb3 | wG3 & Bb3 | wE3 & A3 |
+phrase hp_a2 = wF3 & A3 | wF3 & Bb3 | wE3 & G3 | wE3 & A3 | wG3 & Bb3 | wF3 & Bb3 | wG3 & Bb3 | wG3 & C#4 |
+
+// ---- the string ostinato: a pedal note under a rising, falling figure ----
+phrase o_dm = eD4 eD4 eA4 eD4 eBb4 eD4 eA4 eD4 |
+phrase o_bb = eD4 eD4 eF4 eD4 eBb4 eD4 eF4 eD4 |
+phrase o_c  = eE4 eE4 eG4 eE4 eC5 eE4 eG4 eE4 |
+phrase o_a  = eE4 eE4 eA4 eE4 eC#5 eE4 eA4 eE4 |
+phrase o_gm = eD4 eD4 eG4 eD4 eBb4 eD4 eG4 eD4 |
+phrase o_eb = eEb4 eEb4 eG4 eEb4 eBb4 eEb4 eG4 eEb4 |
+phrase strings_a = o_dm o_bb o_c o_a o_dm o_bb o_gm o_a o_dm o_bb o_c o_a o_gm o_bb o_gm o_a
+phrase strings_b = o_bb o_c o_dm o_dm o_gm o_a o_dm o_dm o_eb o_eb o_c o_c o_bb o_bb o_a o_a
+
+// ---- bass: pumping octaves, with an approach into each new phrase ----
+phrase b_dm = eD2 eD2 eD3 eD2 eD2 eD3 eD2 eD3 |
+phrase b_bb = eBb1 eBb1 eBb2 eBb1 eBb1 eBb2 eBb1 eBb2 |
+phrase b_c  = eC2 eC2 eC3 eC2 eC2 eC3 eC2 eC3 |
+phrase b_a  = eA1 eA1 eA2 eA1 eA1 eA2 eB1 eC#2 |
+phrase b_gm = eG1 eG1 eG2 eG1 eG1 eG2 eG1 eG2 |
+phrase b_eb = eEb2 eEb2 eEb3 eEb2 eEb2 eEb3 eEb2 eEb3 |
+phrase b_aa = eA1 eA1 eA2 eA1 eA1 eA2 eA1 eA2 |
+phrase bass_a = b_dm b_bb b_c b_a b_dm b_bb b_gm b_a b_dm b_bb b_c b_a b_gm b_bb b_gm b_a
+phrase bass_b = b_bb b_c b_dm b_dm b_gm b_a b_dm b_dm b_eb b_eb b_c b_c b_bb b_bb b_aa b_a
+
+// ---- timpani: a hit at the top of each phrase, rolls into the next ----
+phrase tim_a = qD3 eA2 eA2 h_ | w_ | w_ | w_ | qD3 eA2 eA2 h_ | w_ | w_ | w_ | qD3 eA2 eA2 h_ | w_ | w_ | w_ | qG2 eD3 eD3 h_ | w_ | w_ | h_ sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 |
+phrase tim_b = qBb2 h_ q_ | w_ | qD3 eA2 eA2 h_ | w_ | qG2 h_ q_ | w_ | qD3 eA2 eA2 h_ | w_ | qEb3 h_ q_ | w_ | qC3 eG2 eG2 h_ | w_ | qBb2 h_ q_ | w_ | w_ | sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 sA2 |
+
+// ---- drums ----
+phrase k_a  = "x.....x.x.......|x.....x.x.......|x.....x.x.x.....|x.....x.x......."
+phrase k_b  = "x..x..x.x..x..x.|x..x..x.x..x..x.|x..x..x.x..x..x.|x.......x.x.x.x."
+phrase k_h  = "x.......x.......|x.......x.......|x.......x.......|x.......x.x.x.x."
+phrase s_a  = "....X.......X...|....X..o....X...|....X.......X...|....X..o....X.o."
+phrase s_af = "....X.......X...|....X..o....X...|....X.......X...|....X.......XXXX"
+phrase s_h  = "........X.......|........X.......|........X.......|........X...XXXX"
+phrase s_end = "....X.......X...|....X..o....X...|....X.......X...|XXXXXXXXXXXXXXXX"
+phrase hat_a = "x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x..."
+phrase hat_b = "x.xxx.xxx.xxx.xx|x.xxx.xxx.xxx.xx|x.xxx.xxx.xxx.xx|x.xxx.xxx.xxx..."
+
+section start
+  strings_ mp < o_dm o_dm f
+  timpani  p < sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 | qD3 h_ eA2 eA2 f
+  horns    volume 0.4 w_ | pp < wD3 & A3 ff
+  snare    "................|....x...x.x.xxxx"
+end_section
+
+section fight
+  trumpet  volume 2 f t_a1 t_a2 t_a1 t_a4 mf t_b1 f t_b2
+  horns    volume 0.6 mp hp_a hp_a2
+  horns    volume 1.3 f rest*16 h_ans
+  strings_ volume 0.6 mf strings_a f strings_b
+  bass_    octave 1 volume 1 mf bass_a bass_b
+  timpani  mf tim_a tim_b
+  kick     k_a k_a k_a k_a k_b k_b k_h k_b
+  snare    s_a s_af s_a s_af s_a s_af s_h s_end
+  hihat    hat_a hat_a hat_b hat_a "................"*16
+  ride     "................"*16 "x.x.x.x.x.x.x.x."*8 "x.xxx.xxx.xxx.xx"*8
+  open_hat "..............x."*16 "................"*16
+  crash    "x..............." "................"*7 "x..............." "................"*7 "x..............." "................"*7 "x..............." "................"*7
+end_section
+
+section victory
+  key D major
+  trumpet  volume 2 mf hD5 e_ eA4 eD5 eE5 | qF#5 eE5 eD5 hB5 | qG5 eA5 eB5 qC#6 qE6 | f wD6 |
+  horns    volume 0.6 mp wF#4 & A4 | wF#4 & B4 | hG4 & B4 hA4 & C#5 | wF#4 & A4 & D5 |
+  strings_ volume 0.6 mp eD4 eD4 eA4 eD4 eB4 eD4 eA4 eD4 | eD4 eD4 eF#4 eD4 eB4 eD4 eF#4 eD4 | eD4 eD4 eG4 eD4 eE4 eC#4 eE4 eA4 | wF#4 & A4 & D5 |
+  bass_    octave 1 volume 1 mf eD2 eD2 eD3 eD2 eD2 eD3 eD2 eD3 | eB1 eB1 eB2 eB1 eB1 eB2 eB1 eB2 | eG1 eG1 eG2 eG1 eA1 eA1 eA2 eA1 | wD2 |
+  timpani  mp eD3 e_ h._ | w_ | w_ | sD3 sD3 sD3 sD3 sD3 sD3 sD3 sD3 eD3 e_ q_ |
+  kick     "x.......x.......|x.......x.......|x.......x.x.x.x.|x..............."
+  snare    "....o.......o...|....o.......o...|....x...x.x.xxxx|................"
+  crash    "x...............|................|................|x..............."
+end_section
+
+play start, fight, victory

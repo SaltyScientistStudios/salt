@@ -1,0 +1,417 @@
+//! A small local web page for the live player: play/stop, a section
+//! timeline with a playhead, the current source with an Apply button, and
+//! any errors. Dependency free: a minimal HTTP/1.1 server on 127.0.0.1.
+
+use crate::live::LivePlayer;
+use serde_json::json;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+
+pub const DEFAULT_PORT: u16 = 7878;
+
+/// Start the web page in a background thread; returns its URL.
+pub fn serve(player: Arc<LivePlayer>, port: Option<u16>) -> Result<String, String> {
+    let first = port.or_else(|| std::env::var("SALT_PORT").ok().and_then(|p| p.parse().ok())).unwrap_or(DEFAULT_PORT);
+    let mut last_error = String::new();
+    for candidate in first..first.saturating_add(20) {
+        match TcpListener::bind(("127.0.0.1", candidate)) {
+            Ok(listener) => {
+                std::thread::Builder::new()
+                    .name("salt-web".into())
+                    .spawn(move || {
+                        for stream in listener.incoming().flatten() {
+                            let player = player.clone();
+                            std::thread::spawn(move || {
+                                let _ = handle(stream, &player);
+                            });
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+                return Ok(format!("http://127.0.0.1:{}/", candidate));
+            }
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    Err(format!("no free port from {}: {}", first, last_error))
+}
+
+fn handle(stream: TcpStream, player: &LivePlayer) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut content_length = 0usize;
+    let mut host_ok = true;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 || header == "\r\n" || header == "\n" {
+            break;
+        }
+        let lower = header.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            content_length = v.trim().parse().unwrap_or(0);
+        }
+        if let Some(v) = lower.strip_prefix("host:") {
+            // Refuse requests that arrive under another host name (DNS rebinding).
+            let host = v.trim();
+            host_ok = host.starts_with("127.0.0.1") || host.starts_with("localhost");
+        }
+    }
+    let mut body = vec![0u8; content_length.min(1 << 20)];
+    reader.read_exact(&mut body)?;
+    let body = String::from_utf8_lossy(&body).to_string();
+
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let mut out = stream;
+    if !host_ok {
+        return respond(&mut out, "403 Forbidden", "text/plain", "forbidden");
+    }
+    match (method.as_str(), path) {
+        ("GET", "/") => respond(&mut out, "200 OK", "text/html; charset=utf-8", PAGE),
+        ("GET", "/api/state") => respond(&mut out, "200 OK", "application/json", &state_json(player)),
+        ("POST", "/api/play") => {
+            player.play();
+            respond(&mut out, "200 OK", "application/json", &state_json(player))
+        }
+        ("POST", "/api/stop") => {
+            player.stop();
+            respond(&mut out, "200 OK", "application/json", &state_json(player))
+        }
+        ("POST", "/api/restart") => {
+            player.restart();
+            player.play();
+            respond(&mut out, "200 OK", "application/json", &state_json(player))
+        }
+        ("POST", "/api/seek") => {
+            for pair in query.split('&') {
+                match pair.split_once('=') {
+                    Some(("section", name)) => {
+                        player.seek_section(&percent_decode(name));
+                    }
+                    Some(("t", t)) => player.seek(t.parse().unwrap_or(0.0)),
+                    _ => {}
+                }
+            }
+            respond(&mut out, "200 OK", "application/json", &state_json(player))
+        }
+        ("POST", "/api/source") => {
+            let path = player.info().path;
+            let compiled = player.load(&body, path.as_deref(), false);
+            if compiled.ok() {
+                if let Some(p) = &path {
+                    // Keep the file the song came from in sync with the page.
+                    let _ = std::fs::write(p, &body);
+                    player.load(&body, Some(p), false);
+                }
+            }
+            respond(&mut out, "200 OK", "application/json", &state_json(player))
+        }
+        ("POST", "/api/realtime") => {
+            player.set_realtime(query.contains("on=1"));
+            respond(&mut out, "200 OK", "application/json", &state_json(player))
+        }
+        ("POST", "/api/control") => match control(player, query) {
+            Ok(()) => respond(&mut out, "200 OK", "application/json", &state_json(player)),
+            Err(e) => respond(&mut out, "400 Bad Request", "text/plain", &e),
+        },
+        _ => respond(&mut out, "404 Not Found", "text/plain", "not found"),
+    }
+}
+
+/// A live control (real-time mode): `speed=1.1`, `transpose=3`, `volume=0.8`, or for a
+/// track `track=bass&gain=0.5`, `&mute=1`, `&solo=1`, `&instrument=vibes_` (`own` for its own).
+fn control(player: &LivePlayer, query: &str) -> Result<(), String> {
+    let rt = player.realtime().ok_or("Real-time mode is off")?;
+    let pairs: Vec<(String, String)> =
+        query.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_string(), percent_decode(v))).collect();
+    let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let number = |v: String| v.parse::<f64>().map_err(|_| format!("'{}' is not a number", v));
+    if let Some(v) = get("speed") {
+        rt.set_speed(number(v)?);
+    }
+    if let Some(v) = get("transpose") {
+        rt.set_transpose(number(v)?.round() as i32);
+    }
+    if let Some(track) = get("track") {
+        if let Some(v) = get("gain") {
+            rt.set_gain(&track, number(v)? as f32, 0.05)?;
+        }
+        if let Some(v) = get("mute") {
+            rt.mute(&track, v == "1")?;
+        }
+        if let Some(v) = get("solo") {
+            rt.solo(&track, v == "1")?;
+        }
+        if let Some(v) = get("instrument") {
+            rt.set_instrument(&track, (v != "own").then_some(v.as_str()))?;
+        }
+    }
+    Ok(())
+}
+
+fn respond(out: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+    write!(
+        out,
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        status,
+        content_type,
+        body.len(),
+        body
+    )?;
+    out.flush()
+}
+
+pub fn state_json(player: &LivePlayer) -> String {
+    let s = player.status();
+    json!({
+        "playing": s.playing,
+        "position": s.position,
+        "duration": s.duration,
+        "section": s.section,
+        "sections": s.sections.iter().map(|(n, a, b)| json!({"name": n, "start": a, "end": b})).collect::<Vec<_>>(),
+        "version": s.info.version,
+        "path": s.info.path.as_ref().map(|p| p.display().to_string()),
+        "source": s.info.source,
+        "summary": s.info.summary,
+        "errors": s.info.errors,
+        "warnings": s.info.warnings,
+        "realtime": realtime_json(player),
+    })
+    .to_string()
+}
+
+fn realtime_json(player: &LivePlayer) -> serde_json::Value {
+    let Some(rt) = player.realtime() else {
+        return json!({ "on": player.realtime_on(), "ready": false });
+    };
+    let (speed, transpose) = rt.speed_and_transpose();
+    let status = rt.status();
+    json!({
+        "on": true,
+        "ready": true,
+        "speed": speed,
+        "transpose": transpose,
+        "underruns": status.underruns,
+        "instruments": rt.instruments(),
+        "tracks": rt.track_settings().into_iter().map(|(name, t)| json!({
+            "name": name,
+            "drum": rt.is_drum(&name),
+            "gain": t.gain,
+            "muted": t.muted,
+            "soloed": t.soloed,
+            "instrument": t.instrument,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+const PAGE: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>salt live player</title>
+<style>
+  :root { --bg:#15131d; --panel:#1f1c2b; --line:#34304a; --text:#e9e6f5; --dim:#9b96b5; --accent:#c9a54a; --err:#ff7a7a; --warn:#f0c674; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:14px; padding:14px 18px; border-bottom:1px solid var(--line); }
+  h1 { font-size:15px; margin:0; font-weight:600; letter-spacing:.02em; }
+  #file { color:var(--dim); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  main { padding:16px 18px; display:grid; gap:14px; }
+  .controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:7px 14px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  #toggle { min-width:96px; font-weight:600; background:var(--accent); color:#1a1608; border-color:var(--accent); }
+  #status { color:var(--dim); font-variant-numeric: tabular-nums; }
+  #timeline { position:relative; height:46px; background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .seg { position:absolute; top:0; bottom:0; border-right:1px solid var(--line); padding:5px 7px; font-size:12px; color:var(--dim); cursor:pointer; overflow:hidden; white-space:nowrap; }
+  .seg.active { background:rgba(201,165,74,.16); color:var(--text); }
+  .seg:hover { background:rgba(255,255,255,.05); }
+  #head { position:absolute; top:0; bottom:0; width:2px; background:var(--accent); pointer-events:none; }
+  .box { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; white-space:pre-wrap; font:12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #errors { border-color:var(--err); color:var(--err); }
+  #warnings { border-color:var(--warn); color:var(--warn); }
+  textarea { width:100%; min-height:360px; resize:vertical; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font:13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; tab-size:2; }
+  .row { display:flex; gap:10px; align-items:center; }
+  .hint { color:var(--dim); font-size:12px; }
+  [hidden] { display:none !important; }
+  #live { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:grid; gap:10px; }
+  #live label { display:flex; gap:7px; align-items:center; cursor:pointer; font-weight:600; }
+  #tracks { display:grid; grid-template-columns: minmax(90px,max-content) max-content max-content minmax(140px,240px) max-content; justify-content:start; gap:6px 10px; align-items:center; }
+  #tracks button { padding:3px 9px; font-size:12px; }
+  #tracks button.on { background:var(--accent); color:#1a1608; border-color:var(--accent); }
+  #tracks select, #live select { font:inherit; font-size:12px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:3px 6px; }
+  input[type=range] { accent-color: var(--accent); }
+  .num { font-variant-numeric: tabular-nums; min-width:3.2em; display:inline-block; text-align:right; }
+</style>
+</head>
+<body>
+<header><h1>salt live</h1><span id="file"></span></header>
+<main>
+  <div class="controls">
+    <button id="toggle">Play</button>
+    <button id="restart">Restart</button>
+    <span id="status">loading…</span>
+  </div>
+  <div id="timeline"><div id="head"></div></div>
+  <div id="live">
+    <div class="row"><label><input type="checkbox" id="rt"> Live controls</label><span class="hint" id="rthint">Plays the song note by note so you can change it while it plays. Takes as long as a render to prepare.</span></div>
+    <div id="rtcontrols" hidden>
+      <div class="row" style="flex-wrap:wrap; gap:16px">
+        <span>Speed <input type="range" id="speed" min="0.5" max="1.5" step="0.01" value="1"> <span class="num" id="speedv">1.00×</span> <button id="speed1">1×</button></span>
+        <span>Transpose <button id="tdown">−</button> <span class="num" id="tv">0</span> <button id="tup">+</button> <span class="hint">semitones</span></span>
+        <span class="hint" id="underruns"></span>
+      </div>
+      <div id="tracks"></div>
+    </div>
+  </div>
+  <div id="errors" class="box" hidden></div>
+  <div id="warnings" class="box" hidden></div>
+  <textarea id="source" spellcheck="false"></textarea>
+  <div class="row"><button id="apply">Apply</button><span class="hint">Ctrl/⌘+Enter applies. Changes swap in at the next bar.</span></div>
+  <div id="summary" class="box"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let state = null, shownVersion = -1, dirty = false, segKey = "";
+const fmt = t => { const m = Math.floor(t / 60), s = t - m * 60; return m + ":" + s.toFixed(1).padStart(4, "0"); };
+
+async function call(path, body) {
+  const r = await fetch(path, { method: body === undefined && path === "/api/state" ? "GET" : "POST", body });
+  render(await r.json());
+}
+
+function render(s) {
+  state = s;
+  $("file").textContent = s.path || "(song sent from chat)";
+  $("toggle").textContent = s.playing ? "Stop" : "Play";
+  $("status").textContent = (s.section ? s.section + " · " : "") + fmt(s.position) + " / " + fmt(s.duration) + " · v" + s.version;
+  $("errors").hidden = !s.errors.length;
+  $("errors").textContent = s.errors.length ? "Not applied, the previous version keeps playing:\n\n" + s.errors.join("\n\n") : "";
+  $("warnings").hidden = !s.warnings.length;
+  $("warnings").textContent = s.warnings.join("\n");
+  $("summary").textContent = s.summary;
+  if (s.version !== shownVersion && !dirty) { $("source").value = s.source; shownVersion = s.version; }
+
+  const key = JSON.stringify(s.sections) + s.duration;
+  const tl = $("timeline");
+  if (key !== segKey) {
+    segKey = key;
+    tl.querySelectorAll(".seg").forEach(e => e.remove());
+    s.sections.forEach(sec => {
+      const d = document.createElement("div");
+      d.className = "seg";
+      d.style.left = (sec.start / s.duration * 100) + "%";
+      d.style.width = ((sec.end - sec.start) / s.duration * 100) + "%";
+      d.textContent = sec.name;
+      d.title = "Jump to " + sec.name;
+      d.onclick = () => call("/api/seek?section=" + encodeURIComponent(sec.name));
+      tl.insertBefore(d, $("head"));
+    });
+  }
+  tl.querySelectorAll(".seg").forEach(e => e.classList.toggle("active", e.textContent === s.section));
+  $("head").style.left = (s.duration ? s.position / s.duration * 100 : 0) + "%";
+  if (s.realtime) renderLive(s.realtime);
+}
+
+let trackKey = "", preparing = false, dragging = null;
+const control = q => fetch("/api/control?" + q, { method: "POST" }).then(r => r.ok ? r.json().then(render) : r.text().then(t => { $("rthint").textContent = t; }));
+function renderLive(rt) {
+  $("rt").checked = rt.on;
+  $("rtcontrols").hidden = !rt.ready;
+  if (preparing) $("rthint").textContent = rt.on ? "Preparing (rendering once to measure levels)…" : "Switching back…";
+  else if (rt.ready) $("rthint").textContent = "Changes are heard within about 0.2 s. Edits swap in at the next bar.";
+  else $("rthint").textContent = "Plays the song note by note so you can change it while it plays. Takes as long as a render to prepare.";
+  if (!rt.ready) { trackKey = ""; return; }
+  if (dragging !== "speed") { $("speed").value = rt.speed; }
+  $("speedv").textContent = rt.speed.toFixed(2) + "×";
+  $("tv").textContent = (rt.transpose > 0 ? "+" : "") + rt.transpose;
+  $("underruns").textContent = rt.underruns ? rt.underruns + " dropouts" : "";
+  const key = JSON.stringify([rt.tracks.map(t => t.name + t.drum), rt.instruments]);
+  const box = $("tracks");
+  if (key !== trackKey) {
+    trackKey = key;
+    box.innerHTML = "";
+    rt.tracks.forEach(t => {
+      const name = document.createElement("span"); name.textContent = t.name;
+      const mute = document.createElement("button"); mute.textContent = "M"; mute.title = "Mute"; mute.dataset.track = t.name; mute.dataset.kind = "mute";
+      const solo = document.createElement("button"); solo.textContent = "S"; solo.title = "Solo"; solo.dataset.track = t.name; solo.dataset.kind = "solo";
+      const gain = document.createElement("input"); gain.type = "range"; gain.min = 0; gain.max = 1.5; gain.step = 0.01; gain.dataset.track = t.name; gain.dataset.kind = "gain";
+      gain.oninput = () => { dragging = t.name; control("track=" + encodeURIComponent(t.name) + "&gain=" + gain.value); };
+      gain.onchange = () => { dragging = null; };
+      mute.onclick = () => control("track=" + encodeURIComponent(t.name) + "&mute=" + (mute.classList.contains("on") ? 0 : 1));
+      solo.onclick = () => control("track=" + encodeURIComponent(t.name) + "&solo=" + (solo.classList.contains("on") ? 0 : 1));
+      let inst;
+      if (t.drum || !rt.instruments.length) { inst = document.createElement("span"); inst.className = "hint"; inst.textContent = t.drum ? "drum" : ""; }
+      else {
+        inst = document.createElement("select"); inst.dataset.track = t.name; inst.dataset.kind = "instrument";
+        [["own", "its own sound"]].concat(rt.instruments.map(i => [i, i])).forEach(([v, label]) => { const o = document.createElement("option"); o.value = v; o.textContent = label; inst.appendChild(o); });
+        inst.onchange = () => control("track=" + encodeURIComponent(t.name) + "&instrument=" + encodeURIComponent(inst.value));
+      }
+      [name, mute, solo, gain, inst].forEach(e => box.appendChild(e));
+    });
+  }
+  rt.tracks.forEach(t => {
+    box.querySelectorAll("[data-track]").forEach(e => {
+      if (e.dataset.track !== t.name) return;
+      if (e.dataset.kind === "mute") e.classList.toggle("on", t.muted);
+      if (e.dataset.kind === "solo") e.classList.toggle("on", t.soloed);
+      if (e.dataset.kind === "gain" && dragging !== t.name) e.value = t.gain;
+      if (e.dataset.kind === "instrument" && document.activeElement !== e) e.value = t.instrument || "own";
+    });
+  });
+}
+$("rt").onchange = async () => { preparing = true; renderLive({ on: $("rt").checked, ready: false }); await call("/api/realtime?on=" + ($("rt").checked ? 1 : 0)); preparing = false; };
+$("speed").oninput = () => { dragging = "speed"; control("speed=" + $("speed").value); };
+$("speed").onchange = () => { dragging = null; };
+$("speed1").onclick = () => control("speed=1");
+$("tdown").onclick = () => control("transpose=" + ((state.realtime.transpose || 0) - 1));
+$("tup").onclick = () => control("transpose=" + ((state.realtime.transpose || 0) + 1));
+$("toggle").onclick = () => call(state && state.playing ? "/api/stop" : "/api/play");
+$("restart").onclick = () => call("/api/restart");
+$("source").oninput = () => { dirty = true; };
+const apply = async () => { const text = $("source").value; dirty = false; await call("/api/source", text); if (!state.errors.length) shownVersion = state.version; };
+$("apply").onclick = apply;
+$("source").onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); apply(); } };
+setInterval(() => call("/api/state").catch(() => { $("status").textContent = "player not running"; }), 200);
+call("/api/state");
+</script>
+</body>
+</html>
+"##;

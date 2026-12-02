@@ -1,0 +1,11 @@
+// print statements output the string in the terminal, can be useful for debugging slt files
+print "hello world"
+
+// variable assignment with var
+// TODO right now everything is encoded as a double float
+var x = 100
+var y = 2
+
+// sets the BPM to the value of x
+bpm x
+print y

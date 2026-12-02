@@ -1,0 +1,330 @@
+# The salt language
+
+A salt song is a text file (`.slt`). It starts with `@salt 1`, sets the tempo and key, defines
+sections of music, and ends with the order to play them in. `//` starts a comment, and every
+statement sits on its own line.
+
+AI agents get the same reference, tuned for writing songs, from the MCP tool `salt_reference`,
+and complete songs from `song_examples` (also in [`examples/songs/`](../examples/songs/)).
+
+- [Song settings](#song-settings)
+- [Versions](#versions)
+- [Sections and arrangement](#sections-and-arrangement)
+- [Melody](#melody)
+- [Expression](#expression)
+- [Phrases](#phrases)
+- [Sampled instruments](#sampled-instruments)
+- [Drums](#drums)
+- [Game music: layers and stingers](#game-music-layers-and-stingers)
+- [Leave space](#leave-space)
+- [Scales](#scales)
+- [Errors](#errors)
+- [Limits](#limits)
+- [Other statements](#other-statements)
+
+## Song settings
+
+```salt
+@salt 1                // the language version the song is written in: the first line
+tempo 92               // quarter notes per minute (10-1000); `bpm 92` is the same
+time_signature 6/8     // a bar holds N*4/M quarter notes: 4/4 = 4, 3/4 = 3, 6/8 = 3, 7/8 = 3.5
+key A minor            // the key: spelling, scale degrees, the analysis (`scale A_minor` is the same)
+transpose 3            // move every note up 3 semitones (also per section or per line, -48..48)
+swing 0.66             // 0.5 is straight, 0.66 triplet swing (also per section)
+reverb 0.3             // 0..1, whole song
+loop 2                 // outside a section: repeat the whole song
+
+section a
+  piano h.A4 | h.E4 |
+end
+```
+
+## Versions
+
+The language has a version (`salt::scanner::LANGUAGE_VERSION`, now 1), and every song says
+which one it is written in with `@salt 1` as its first line. A song for a newer version is refused
+with a message saying so. When the syntax changes, the new version is gated on that line and
+`salt-lang upgrade` moves songs forward: today it rewrites scale-degree notes as note names and
+adds the `@salt` line, then compiles both and compares them note for note, refusing an upgrade that
+would change a note.
+
+## Sections and arrangement
+
+```salt
+@salt 1
+section intro
+  strings h{C} h{G} |
+end
+
+section verse
+  tempo 100            // tempo, time_signature, key, division and `loop N` here apply to this section only
+  piano q{F} q{F} h{G} |
+end_section            // `end` and `end_section` are the same
+
+play intro, verse*2, intro    // without `play`, sections play in the order written
+```
+
+A section lasts as many whole bars as its longest line. Shorter drum patterns repeat to fill it;
+melodic lines do not repeat, so write them out to the full length (with `then` or phrases).
+
+## Melody
+
+A note is a length, an optional `.` (dotted, ×1.5), then a note name or `_` (rest):
+
+| | `w` | `h` | `q` | `e` | `s` |
+|---|---|---|---|---|---|
+| beats | 4 | 2 | 1 | ½ | ¼ |
+
+- Note names: a letter, an optional `#` or `b`, an octave: `C4` is middle C, `A4` 440 Hz, `F#3`, `Bb2`.
+  They are absolute: changing `key` does not move them. To play a song in another key,
+  use `transpose N` (D minor to F minor is `transpose 3`).
+- Write the length only when it changes: in `q.A4 eD5 _ F5 qE5` the `_` and `F5` are eighths.
+  A line (and a phrase) gives its first note a length.
+- Chords: `q{Dm7}` is a chord symbol, its root in the line's `octave` and its tones above (`{C/E}`
+  puts the E below); `h[F3 A3 C4 E4]` is an exact voicing; `qD5 & F5 & A5` stacks tones on a note.
+  Chord kinds: m, 7, maj7, m7, m7b5, dim, dim7, aug, sus2, sus4, 6, m6, 6/9, add9, 9, m9, maj9,
+  11, 13, 7b9, 7#9.
+- Scale degrees still work and suit phrases you move around: `q5` is the key's 5th degree in the
+  line's `octave` (1 the root, 8 the root an octave up, 0 the step below; `q7b` flat, `e4s` sharp).
+  `hook+2` moves a phrase two steps up the key, written in degrees or in note names.
+- `|` is a bar line. Bars between two `|` are checked against the time signature.
+- Each instrument line starts at the top of the section, so lines play together.
+- `then ...` continues the previous instrument line on a new line.
+- `~` between two notes slides from one into the other: `qA4 ~ hA5`.
+- Dynamic marks read as labels: `mf: hook hook+2`.
+
+```salt
+@salt 1
+time_signature 3/4
+key A minor
+
+section a
+  celesta eA5 C6 E6 A6 E6 C6 | h.E6 | eA5 C6 E6 A6 E6 C6 | h.A5 |
+  strings octave 3 volume 0.6 h.{Am} | h.{E7} |
+  then    h.{Dm} | h.{Am} |
+end
+```
+
+Melodic instruments: piano, epiano, guitar, overdrive, upright, sax, harpsichord, vibes, marimba,
+bass, sub, 808, lead, pad, strings, brass, flute, harp, pluck, celesta, bell, organ, choir, saw, square,
+sine, triangle. Settings after the instrument name apply to that line: `octave N` (0-8),
+`volume N` (0-2). Each instrument has a natural default octave (bass 2, guitar 3, celesta 5, …).
+The statements `scale`, `octave`, `wave <instrument>` and `volume` set the default for the lines
+after them (inside a section until `end_section`, outside for the whole song).
+
+## Expression
+
+```salt
+@salt 1
+key C major
+humanize 0.3                                   // notes drift a little off the grid, like a player
+
+section a
+  strings octave 4 pp < w1 & 3 & 5 ff |        // a swell inside one held chord
+  flute   octave 5 p q5 q3 < q5 q8 f |         // dynamics last until the next mark
+  harp    release 0.05 e1 e5 e8 e5 h1 |        // damped: short release
+  choir   octave 3 attack 0.4 w1 & 5 |         // slow fade-in
+end_section
+```
+
+- Dynamic marks `ppp pp p mp mf f ff fff` set how hard the following notes are played; each line
+  starts at `mf`. Sampled instruments switch to their recorded soft or loud layer.
+- `<` and `>` are hairpins: the notes up to the next mark get gradually louder or softer.
+- `attack N` and `release N` (seconds) go after the instrument, like `octave` and `volume`.
+  Without them, sampled notes ring on with the library's own release.
+- `humanize N` (0 to 1) varies timing and touch slightly; song-wide or per section.
+- Songs render in stereo. Instruments sit where they usually do (violins left, cellos
+  and basses right, harp left, horns slightly left, trumpets and trombones right, hats and
+  ride right); `pan N` (-1 left to 1 right) after an instrument places a line yourself.
+- Notes that follow straight on from each other in a sustained line (strings, winds,
+  brass, choir) play legato: the next note skips its attack and the two overlap, so a
+  melody connects instead of restarting on every note.
+- `reverb N` (0 to 1) is a concert hall: early reflections and a long tail that darkens
+  as it fades, different on each side. 0.3 is a studio, 0.5 a hall, 0.8 a cathedral.
+- `room "Prince Hall"` puts the song in a recorded space instead: any impulse response
+  (.wav, .aif, Logic's .SDIR) by path, or, on a Mac with Logic Pro's library, part of a name
+  from it (halls, churches, chambers, plates). `reverb` then sets how much of the room is heard.
+- `drive N` (0 to 1) after an instrument runs the whole line through a guitar amp
+  (soft clipping and a speaker cabinet): 0.6 for power chords, 0.4 for a singing lead.
+  Chords distort together, as on a real amp. It suits a sampled clean guitar best:
+  ```salt
+  @salt 1
+  tempo 140
+  instrument strat = "/Library/Application Support/Logic/Sampler Instruments/08 Guitars/Vintage Strat.exs" or guitar
+
+  section riff
+    strat drive 0.6 eE3 & B3 E3 & B3 G3 & D4 G3 & D4 A3 & E4 A3 & E4 G3 & D4 F#3 & C#4 |
+  end
+  ```
+- `snes N` (0 to 1) gives a line the Super Nintendo's sound chip: played at 32 kHz,
+  stored as BRR samples (a gritty edge on quiet tails) and read through the chip's
+  gaussian interpolation (soft, rounded highs). Set for the whole song (`snes 1` at the
+  top) it reaches the drums too. Any free sample comes out sounding like a cartridge,
+  with no game's recordings involved.
+
+## Phrases
+
+Write a motif once, then reuse, repeat, move and harmonise it:
+
+```salt
+@salt 1
+key D minor
+phrase hook = q5 e5 e8 q7 q5 | q6 e5 e3 h1 |
+phrase beat = "x.....x.x......."
+phrase fill = "....x...x.x.xxxx"
+
+section chorus
+  lead hook hook+2                         // +N / -N move it by scale degrees
+  lead octave 4 volume 0.4 hook-2 hook     // a harmony line a third below
+  kick beat*3 fill                         // drum patterns chain bar after bar
+end_section
+```
+
+## Sampled instruments
+
+Salt plays sampled instruments from libraries on your machine; nothing is bundled or copied.
+See [Samples and licensing](../README.md#samples-and-licensing) for where they come from and
+which may ship inside a game.
+
+```salt
+@salt 1
+instrument grand = "/Library/Application Support/Logic/Sampler Instruments/01 Acoustic Pianos/Steinway Grand Piano 2.exs" or piano tune -12
+instrument pad   = "~/Samples/Pad.sfz" or pad
+instrument harp  = "~/Documents/soundfonts/Font.sf2#Harp" or harp
+instrument flute = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Flute" or flute volume 0.8
+drumkit "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#128:0"
+
+section a
+  grand q{C} h.G4 |
+  flute qE5 G5 hC6 |
+  kick  "x...x..."
+end
+```
+
+`instrument` loads:
+
+- a Logic Pro / EXS24 instrument (`.exs`, including Logic's consolidated `.caf` sample files);
+- an SFZ file;
+- a SoundFont preset, `.sf2` or compressed `.sf3` (such as MuseScore_General): `Font.sf2#Harp`
+  by name or part of one, `Font.sf2#0:46` by bank and program, or the first preset without `#`.
+  `salt-lang instruments Font.sf2` lists a SoundFont's presets. Its key and velocity ranges,
+  root keys, tuning, loops, volume and release are used; its filters, modulators and effects are not;
+- a folder of samples named by note (`Piano C4.wav`, `60.wav`);
+- a single audio file.
+
+`sample snare = "Font.sf2#Snare"` takes one drum sound from a preset, and `drumkit "Font.sf2#128:0"`
+uses a General MIDI SoundFont's kit. `drumkit` replaces the built-in drums with a kit mapped the
+General MIDI way (kick 36, snare 38, hats 42/46, toms 43/47/48, crash 49, ride 51); a second
+`drumkit` line fills in drums the first one lacks.
+
+**Catalog names.** A name from the catalog (`salt-lang catalog`, the MCP's `instrument_catalog`,
+and your own `~/.config/salt/catalog.json`) stands for its path, built-in fallback and measured
+`tune`: `instrument flute = ship_flute volume 0.8`. Settings written after it (`volume`, `octave`,
+`attack`, `release`, `pan`, `drive`, `layer`) start every line of that instrument, so the lines
+themselves hold only music. A catalog name that is not installed is an error.
+
+**Audio formats.** WAV, AIFF and uncompressed CAF are read directly, and `.sf3` SoundFonts are
+decoded by salt itself on every platform. On macOS, other compressed files (ALAC CAF, AAC, MP3,
+FLAC) are decoded a slice at a time through AudioToolbox, so Logic 11's Studio instruments, which
+keep hours of ALAC in one file, read only the notes a song plays; `afconvert` is the fallback.
+Logic's Studio Bass lays each string out an octave or more from its pitch: salt measures each
+string's block and moves it to where it sounds, and leaves out the attack-only layers, slides,
+hammer-ons, harmonics and fret noises that Logic's own engine adds.
+
+Only the slices a song uses are loaded (one velocity layer, sustain pedal up), and loaded
+instruments are cached, so live editing stays fast.
+
+**Tuning.** Some libraries are not tuned to A440 (Logic's Steinway is about 12 cents sharp, the
+Salamander piano 7 cents sharp, the VSCO harp 10 cents flat). `tune N` retunes an instrument by
+N cents so it sits in tune with salt's own instruments; `salt-lang tuning <file>` measures it.
+
+**Fallbacks.** Sample libraries are always optional. `or <builtin>` names the built-in instrument
+to use when the samples are not there (with a warning instead of an error), and `--no-samples`
+(or `SALT_NO_SAMPLES=1`, or `samples: false` in the MCP) renders the samples-free version of any
+song: every instrument plays its fallback and `drumkit` is skipped. A missing drum kit is only a
+warning, since the built-in kit is always there.
+
+## Drums
+
+Kit: kick, snare, rim, clap, hihat, open_hat, tom_high, tom_mid, tom_low, crash, ride, ride_bell,
+shaker, tambourine, cowbell (aliases such as `tom1`, `floor_tom`, `hi_hat`, `openhat` work too).
+
+```salt
+@salt 1
+section groove
+  kick   "x...x...|x..xx..."     // pattern: one character per step; | between bars
+  snare  "....X.......X..o"      // x hit, X accent, o ghost note, . rest
+  division 16                    // steps per bar for following @ lines
+  hihat  @ 1:16                  // or beat numbers; ranges with :, lists with , or &
+end
+```
+
+A pattern's steps divide its bar evenly: 8 characters are eighth notes in 4/4, 12 are triplets,
+16 are sixteenths, 6 are eighths in 6/8. `@` beats count the time signature's beat (quarters in
+4/4, eighths in 6/8) unless `division` says otherwise.
+
+Your own sounds: `sample gong = "/path/to/gong.wav"`, then `gong @ 1` or `gong "x..."`.
+Built-in drum names can be overridden the same way, e.g. `sample kick = "kick-1.wav"`. Missing
+files fall back to the synthesized kit with a warning.
+
+`sidechain 0.2` (0 to 1) ducks the rest of the music under the kick, so the kick and bass stay clear.
+With a sampled `drumkit`, `X` and `o` play the kit's own loud and soft recordings.
+
+## Game music: layers and stingers
+
+`layer N` (0-9) after an instrument or drum name marks a part that plays only when the game raises
+the intensity to N; a bare `layer N` line tags the lines after it. Sections are game states and
+short sections can be stingers. See [GAMES.md](GAMES.md).
+
+## Leave space
+
+`check` and the MCP's `check_song` print `Arrangement:` notes when a section is crowded: six or more
+parts at once, two parts below C3 together, two parts fighting in one register, a melody that never
+rests for a beat in eight bars, or every section using the same instruments. Write the kick and bass
+first, lock the bass to the kick, and add parts only where they have room.
+
+## Scales
+
+A root (C D E F G A B), optionally `b` (flat) or `s` (sharp), then a mode, with or without `_`:
+`CMajor`, `AMinor`, `Fs_minor`, `Bb_dorian`, `D_harmonic_minor`. `key A minor` is the same as
+`scale A_minor`.
+Modes: major, minor, harmonic_minor, dorian, phrygian, lydian, mixolydian, locrian, pentatonic,
+minor_pentatonic, blues.
+
+## Errors
+
+Mistakes are reported the way modern compilers do it: file, line and column, the problem
+underlined, and how to fix it.
+
+```text
+error: Bar 1 is 2.5 beats long, but a 3/4 bar is 3 beats (counting quarter notes)
+  --> songs/waltz.slt:10:8
+   |
+10 |   harp e1 e3 e5 e8 e5 | h.1 |
+   |        ^^^^^^^^^^^^^^^^ 2.5 beats
+   |
+   = help: Add 0.5 beats to this bar. Lengths: w=4, h=2, q=1, e=0.5, s=0.25 beats; a '.' adds half
+```
+
+After a likely typo (`time_singature`, `celeste`, `end_secton`) salt reports it and carries on
+as if you had written the suggestion, so the errors after it are real ones, not fallout.
+[`txt/error_showcase.slt`](../txt/error_showcase.slt) shows a dozen typical mistakes. In a
+terminal the output is coloured (set `NO_COLOR` to turn that off).
+
+## Limits
+
+Songs are at most 30 minutes; `loop` and `name*N` repeat at most 1000 times; every statement sits
+on its own line.
+
+## Other statements
+
+```salt
+@salt 1
+var speed = 96
+bpm speed
+print "hello" and speed
+
+section a
+  piano w{C} |
+end
+```

@@ -1,0 +1,12 @@
+bpm 120
+
+time_singature 4/4 // typo: should be time_signature
+
+divison 8 // typo: should be division
+
+section intro
+  snare @ 1, 3, 5, 7
+  kick @ 2, 4, 6, 8
+end_secton // typo: should be end_section
+
+play intr0 // type: intr0 doesn't exist

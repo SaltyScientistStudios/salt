@@ -1,0 +1,151 @@
+@salt 1
+// Wide Horizon: a game main theme in D major. The hook (a dotted push, then a leap) loops
+// softly on the piano, the band builds under it, and the trumpet takes the full statement.
+// Form: intro (piano, then groove, then pads and kick), A, B, A with horns, breakdown, B build, A up a step, outro.
+// A: D | Bm7 | Gmaj7 | A | D | F#m7 | G A | D     B: Em7 | F#m7 | Gmaj7 | A | Em7 | F#m7 | G | A7
+
+bpm 116
+key D major
+reverb 0.3
+humanize 0.25
+
+instrument keys    = "~/Music/salt-samples/shippable/UprightPianoKW/UprightPianoKW-SF2-20220221/UprightPianoKW-20220221.sf2" or piano
+instrument bass_   = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Fingered Bass" or bass
+instrument trumpet = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Trumpet" or brass
+instrument horns   = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#French Horns" or brass
+instrument pads    = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Strings Slow" or strings
+instrument musicbox = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Music Box" or celesta
+drumkit "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Standard"
+
+// ---- the tune: four bars that call, four that answer ----
+phrase call      = q.D5 eA4 qD5 qE5 | q.F#5 eD5 hB5 | qA5 eG5 eF#5 qE5 qD5 | q.E5 eC#5 qA4 q_ |
+phrase answer    = q.D5 eA4 qD5 qE5 | q.F#5 eE5 hC#6 | qB5 eA5 eG5 qE5 eC#5 eE5 | hD5 h_ |
+phrase answer_hi = q.D5 eA4 qD5 qE5 | q.F#5 eA5 hD6 | qD6 eC#6 eB5 qA5 eB5 eC#6 | h.D6 q_ |
+phrase verse_b   = q.B4 eE5 hG5 | q.C#5 eF#5 hA5 | q.D5 eG5 qB5 eA5 eG5 | h.A5 q_ |
+phrase verse_b2  = q.B4 eE5 hG5 | q.C#5 eF#5 hA5 | qB5 qD6 eB5 eA5 qG5 | hA5 eG5 eF#5 eE5 eC#5 |
+
+// ---- horns: a harmony under the tune ----
+phrase horn_call      = q.F#4 eF#4 qA4 qA4 | q.D5 eB4 hD5 | qF#5 eE5 eD5 qB4 qB4 | q.C#5 eA4 qE4 q_ |
+phrase horn_answer    = q.F#4 eF#4 qA4 qA4 | q.A4 eA4 hE5 | qG5 eF#5 eE5 qC#5 eA4 eC#5 | hF#4 h_ |
+phrase horn_answer_hi = q.F#4 eF#4 qA4 qA4 | q.D5 eF#5 hF#5 | qB5 eA5 eG5 qE5 eG5 eA5 | h.F#5 q_ |
+
+// ---- piano: chords on 1, the "and" of 2, and 4 ----
+phrase comp_1 = q.F#3 & A3 & D4 q.F#3 & A3 & D4 qF#3 & A3 & D4 | q.F#3 & A3 & B3 & D4 q.F#3 & A3 & B3 & D4 qF#3 & A3 & B3 & D4 |
+phrase comp_2 = q.F#3 & G3 & B3 & D4 q.F#3 & G3 & B3 & D4 qF#3 & G3 & B3 & D4 | q.E3 & A3 & C#4 q.E3 & A3 & C#4 qE3 & A3 & C#4 |
+phrase comp_3 = q.F#3 & A3 & D4 q.F#3 & A3 & D4 qF#3 & A3 & D4 | q.E3 & A3 & C#4 & F#4 q.E3 & A3 & C#4 & F#4 qE3 & A3 & C#4 & F#4 |
+phrase comp_4 = q.D3 & G3 & B3 q.E3 & A3 & C#4 qE3 & A3 & C#4 | hF#3 & A3 & D4 h_ |
+phrase comp_a = comp_1 comp_2 comp_3 comp_4
+phrase keys_lh = wF#3 & A3 & D4 | wF#3 & A3 & B3 | wF#3 & G3 & B3 | wE3 & A3 & C#4 | wF#3 & A3 & D4 | wE3 & A3 & C#4 | hD3 & G3 & B3 hE3 & A3 & C#4 | wF#3 & A3 & D4 |
+
+// ---- strings: sustained chords ----
+phrase pads_a = wF#3 & A3 & D4 | wF#3 & A3 & B3 & D4 | wF#3 & G3 & B3 & D4 | wE3 & A3 & C#4 | wF#3 & A3 & D4 | wF#3 & A3 & C#4 & E4 | hG3 & B3 & D4 hE3 & A3 & C#4 | wF#3 & A3 & D4 |
+phrase pads_hi = wF#3 & A3 & D4 | wF#3 & A3 & B3 & D4 | wF#3 & G3 & B3 & D4 | wE3 & A3 & C#4 | wF#3 & A3 & D4 | wF#3 & A3 & B3 & D4 | hG3 & B3 & D4 hE3 & A3 & C#4 | wF#3 & A3 & D4 |
+phrase pads_b = wE3 & G3 & B3 & D4 | wF#3 & A3 & C#4 & E4 | wF#3 & G3 & B3 & D4 | wE3 & A3 & C#4 | wE3 & G3 & B3 & D4 | wF#3 & A3 & C#4 & E4 | wG3 & B3 & D4 | wG3 & A3 & C#4 & E4 |
+phrase pads_bd = wF#3 & B3 & D4 | wG3 & B3 & D4 | wF#3 & A3 & D4 | wE3 & A3 & C#4 | wF#3 & B3 & D4 | wG3 & B3 & D4 | wE3 & G3 & B3 & D4 | wE3 & A3 & C#4 |
+
+// ---- bass: a call bar holds the root and pushes the next one in early; the answer bar leaves air ----
+phrase ba_1 = q.D2 eD2 sA2 s_ eD3 sC#3 sA2 s_ sB1 | q.B1 s_ sF#2 eA2 sB2 sA2 eF#2 e_ |
+phrase ba_2 = q.G1 eG1 sD2 s_ eG2 sF#2 sD2 s_ sA1 | q.A1 s_ sE2 eG2 sA2 sG2 eE2 s_ sC#2 |
+phrase ba_3 = q.D2 eD2 sA2 s_ eD3 sC#3 sA2 s_ sF#2 | q.F#2 s_ sC#2 eE2 sF#2 sE2 eC#2 e_ |
+phrase ba_4 = eG1 sG1 sD2 eG2 sD2 sG1 eA1 sA1 sE2 eA2 s_ sC#2 | q.D2 s_ sA2 eD3 sA2 sF#2 eD2 e_ |
+phrase bb_1 = q.E2 eE2 sB2 s_ eE3 sD3 sB2 s_ sF#2 | q.F#2 s_ sC#2 eE2 sF#2 sE2 eC#2 s_ sF#1 |
+phrase bb_2 = q.G1 eG1 sD2 s_ eG2 sF#2 sD2 s_ sA1 | q.A1 s_ sE2 eG2 sA2 sG2 eE2 s_ sD#2 |
+phrase bb_4 = eG1 sG1 sD2 eG2 sD2 sB1 eG1 sG1 sD2 eG2 s_ sG#1 | q.A1 s_ sE2 sA2 sG2 sF#2 sE2 sC#2 sB1 sA1 sC#2 |
+phrase bass_a = ba_1 ba_2 ba_3 ba_4
+phrase bass_hi = ba_1 ba_2 ba_1 ba_4
+phrase bass_b = bb_1 bb_2 bb_1 bb_4
+phrase bass_roots = wD2 | wB1 | wG1 | wA1 | wD2 | wF#2 | hG1 hA1 | wD2 |
+
+// ---- drums: the kick sits where the bass plays ----
+phrase kick_ab   = "x.....x...x.....|x......x..x....."
+phrase kick_turn = "x.....x...x.....|x......x..x.x.x."
+phrase snare_a   = "....X.......X...|....X..o....X.o."
+phrase snare_f   = "....X.......X...|....X.......XoXX"
+phrase hats_a    = "x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x."
+phrase hats_b    = "x.xxx.x.x.xxx.x.|x.xxx.x.x.xxx..."
+
+section intro_piano
+  keys  octave 5 mf call answer
+  keys  octave 3 volume 0.5 p keys_lh
+  bass_ octave 1 volume 0.75 p bass_roots
+end_section
+
+section intro_groove
+  keys  octave 5 f call answer
+  bass_ octave 1 volume 0.75 mp bass_a
+  hihat "o.o.o.o.o.o.o.o."*6 "x.o.x.o.x.o.x.o.|x.o.x.o.x.oxxxxx"
+  kick  "................"*4 kick_ab kick_turn
+  pads  octave 3 volume 0.4 w_ | w_ | w_ | w_ | pp < wF#3 & A3 & D4 | wF#3 & A3 & C#4 & E4 | hG3 & B3 & D4 hE3 & A3 & C#4 | wF#3 & A3 & D4 mf
+end_section
+
+section a
+  trumpet mf call f answer
+  keys  octave 3 volume 0.5 comp_a
+  bass_ octave 1 volume 0.75 mf bass_a
+  kick  kick_ab kick_turn kick_ab kick_turn
+  snare snare_a snare_f snare_a snare_f
+  hihat hats_a hats_b hats_a hats_b
+  crash "x..............."
+end_section
+
+section b
+  trumpet mf verse_b < verse_b2 f
+  pads  octave 3 volume 0.35 p < pads_b mf
+  bass_ octave 1 volume 0.75 mf bass_b
+  kick  kick_ab kick_ab kick_ab kick_turn
+  snare snare_a snare_a snare_a snare_f
+  ride  "x.x.x.x.x.x.x.x."*8
+end_section
+
+section a_horns
+  trumpet f call answer
+  horns  mf horn_call w_ | w_ | w_ | w_ |
+  keys  octave 3 volume 0.5 comp_a
+  bass_ octave 1 volume 0.75 mf bass_a
+  kick  kick_ab kick_turn kick_ab kick_turn
+  snare snare_a snare_f snare_a snare_f
+  hihat hats_b hats_a hats_b hats_a
+  open_hat "..............x."*8
+  crash "x..............."
+end_section
+
+section breakdown
+  keys  octave 5 mp q.F#5 eE5 qD5 qC#5 | q.D5 eC#5 hB4 | q.A4 eB4 qA4 qF#4 | h.E4 q_ |
+  then  q.F#5 eE5 qD5 qE5 | q.D5 eE5 hG5 | qG5 eF#5 eE5 qD5 qB4 | h.C#5 q_ |
+  pads  octave 3 volume 0.6 pp pads_bd
+  bass_ octave 1 volume 0.75 mp wB1 | wG1 | wD2 | wA1 | wB1 | wG1 | wE2 | hA1 h_ |
+  rim   "....x.......x..."*8
+  shaker "x.x.x.x.x.x.x.x."*4 "xxxxxxxxxxxxxxxx"*4
+end_section
+
+section b_build
+  trumpet mp < verse_b verse_b2 ff
+  pads  octave 3 volume 0.3 p < pads_b f
+  bass_ octave 1 volume 0.75 mf bass_b
+  kick  "x.......x.......|x.......x......."*3 "x...x...x...x...|x.x.x.x.xxxxxxxx"
+  snare "................|....x.......x..."*2 "....X.......X...|....X.......X..." "....X...X...X...|XXXXXXXXXXXXXXXX"
+  hihat hats_a*3 "x.x.x.x.x.x.x.x.|................"
+  tom_low "................"*7 "........x.x.x.x."
+end_section
+
+section a_final
+  transpose 2
+  trumpet f call answer ff call answer_hi
+  horns  volume 0.7 mf horn_call horn_answer f horn_call horn_answer_hi
+  pads  octave 3 volume 0.4 mf pads_a pads_hi
+  bass_ octave 1 volume 0.75 f bass_a bass_hi
+  kick  kick_ab kick_turn kick_ab kick_turn kick_ab kick_turn kick_ab "x.....x...x.....|x..............."
+  snare snare_a snare_f snare_a snare_f snare_a snare_f snare_a "....X.......X...|X..............."
+  hihat hats_b*7 "x.xxx.x.x.xxx.x.|................"
+  crash "x..............." "................"*7 "x..............." "................"*7
+end_section
+
+section outro
+  transpose 2
+  musicbox mf call q.D5 eA4 hD5 | w_ |
+  keys  octave 3 volume 0.5 p wF#3 & A3 & D4 | wF#3 & A3 & B3 & D4 | wF#3 & G3 & B3 & D4 | wE3 & A3 & C#4 | wF#3 & A3 & D4 | pp wF#3 & A3 & D4 |
+  bass_ octave 1 volume 0.75 p wD2 | wB1 | wG1 | wA1 | wD2 | pp wD2 |
+  pads  octave 3 volume 0.5 p > w_ | w_ | w_ | wE3 & A3 & C#4 | wF#3 & A3 & D4 | wF#3 & A3 & D4 pp
+end_section
+
+play intro_piano, intro_groove, a, b, a_horns, breakdown, b_build, a_final, outro

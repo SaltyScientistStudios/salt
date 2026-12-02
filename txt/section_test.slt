@@ -1,0 +1,15 @@
+bpm 140
+time_signature 4/4
+
+section intro
+  hihat @1,2,3,4
+  loop 1
+end_section
+
+section verse
+  kick @3
+  snare @1, 2, 4
+  loop 2
+end_section 
+
+play intro, verse, intro

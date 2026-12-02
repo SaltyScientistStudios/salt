@@ -1,0 +1,10 @@
+bpm 120
+time_signature 4/4
+
+section test
+synth @ e1, e3, e5
+synth @ e3, e5, e4
+loop 1
+end_section
+
+play test 

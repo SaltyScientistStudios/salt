@@ -1,0 +1,113 @@
+@salt 1
+// Gravel Road: fast rock in E minor at 180 bpm, with a tight rhythm section.
+// Kick and bass hit together; the snare backbeat is accented (X); the bass slides
+// into each chorus; the lead leaves room between phrases.
+// Verse: E5 riff    Pre: C | D | Em | D    Chorus: G | D | Em | C    Solo: Am | C | D | B
+// Degrees in E minor: E=1 F#=2 G=3 A=4 B=5 C=6 D=7 (D#=7s).
+
+bpm 180
+scale E_minor
+reverb 0.15
+sidechain 0.3
+
+instrument fingerbass = "/Library/Application Support/Logic/Sampler Instruments/02 Bass/02 Electric Bass/Fingerstyle Electric Bass.exs" or bass
+drumkit "/Library/Application Support/Logic/Sampler Instruments/03 Drums & Percussion/04 Drum Kit Designer/Drum Kit Designer/Stereo/SoCal Kit.exs"
+
+// ---- guitar ----
+phrase riff       = eE3 & B3 & E4 eE3 & B3 & E4 e_ eE3 & B3 & E4 e_ eE3 & B3 & E4 eG3 & D4 & G4 eA3 & E4 & A4 | eE3 & B3 & E4 eE3 & B3 & E4 e_ eE3 & B3 & E4 e_ eD4 & A4 & D5 qC4 & G4 & C5 |
+phrase chug       = eE3 & B3 eE3 & B3 eE3 & B3 eE3 & B3 eE3 & B3 eE3 & B3 eG3 & D4 eA3 & E4 | eE3 & B3 eE3 & B3 eE3 & B3 eE3 & B3 eD4 & A4 eD4 & A4 eC4 & G4 eC4 & G4 |
+phrase pre_gtr    = hC4 & G4 hC4 & G4 | hD4 & A4 hD4 & A4 | hE3 & B3 & E4 hE3 & B3 & E4 | qD4 & A4 qD4 & A4 qD4 & A4 qD4 & A4 |
+phrase chorus_gtr = w3 & 7 & 10 | w7 & 11 & 14 | w1 & 5 & 8 | h6 & 10 & 13 h6 & 10 & 13 |
+phrase solo_gtr   = qA3 & E4 qA3 & E4 qA3 & E4 qA3 & E4 | qC4 & G4 qC4 & G4 qC4 & G4 qC4 & G4 | qD4 & A4 qD4 & A4 qD4 & A4 qD4 & A4 | qB3 & F#4 qB3 & F#4 qB3 & F#4 qB3 & F#4 |
+
+// ---- lead: phrases with breaths between them ----
+phrase verse_line  = h_ qE6 qD6 | qB5 qG5 h_ | h_ qE6 qG6 | hF#6 h_ |
+phrase verse_line2 = h_ qE6 qD6 | qB5 qG5 h_ | h_ qB5 qD6 | wB5 |
+phrase pre_line    = hE6 hF#6 | hG6 hA6 | wB6 | hA6 h_ |
+phrase hook        = q10 q10 q.7 e5 | h9 q_ q11 | q.8 e5 q3 q5 | h8 h_ |
+phrase hook2       = q10 q12 q.14 e12 | h11 q_ q7 | q.8 e10 q12 q10 | w8 |
+phrase solo        = eA5 eB5 eC6 eE6 eA6 eE6 eC6 eB5 | eC6 eE6 eG6 eC7 hG6 | eD6 eF#6 eA6 eD7 q_ eA6 eF#6 | qD#6 qF#6 hB6 |
+phrase solo2       = eA6 eB6 eC7 eB6 eA6 eE6 eC6 eE6 | qG6 q_ q_ eG6 eC7 | eD7 eC7 eA6 eF#6 eD6 eF#6 eA6 eD7 | wB6 |
+
+// ---- bass: eighths on the root, with the kick; slides into the chorus ----
+phrase bass_verse  = eE2 eE2 eE2 eE2 eE2 eE2 eG2 eA2 | eE2 eE2 eE2 eE2 eD3 eD3 eC3 eC3 |
+phrase bass_pre    = eC3 eC3 eC3 eC3 eC3 eC3 eC3 eC3 | eD3 eD3 eD3 eD3 eD3 eD3 eD3 eD3 | eE2 eE2 eE2 eE2 eE2 eE2 eE2 eE2 | eD3 eD3 eD3 eD3 eD3 eD3 eD3 ~ eG3 |
+phrase bass_chorus = e3 e3 e3 e3 e3 e3 e5 e3 | e7 e7 e7 e7 e7 e7 e9 e7 | e1 e1 e1 e1 e1 e1 e3 e5 | e6 e6 e6 e6 e6 e6 e7 e8 |
+phrase bass_solo   = eA2 eA2 eA2 eA2 eA2 eA2 eA2 eA2 | eC3 eC3 eC3 eC3 eC3 eC3 eC3 eC3 | eD3 eD3 eD3 eD3 eD3 eD3 eD3 eD3 | eB2 eB2 eB2 eB2 eB2 eB2 eD#3 eB2 |
+
+// ---- drums ----
+phrase rock_k   = "x.......x.x....."
+phrase rock_s   = "....X.......X..."
+phrase rock_s2  = "....X.......X..o"
+phrase fill     = "....X.......XXXX"
+phrase hats     = "X.x.X.x.X.x.X.x."
+phrase ride_pat = "X.x.X.x.X.x.X.x."
+
+section intro
+  overdrive volume 0.75 riff*2
+  kick  "................"*2 rock_k*2
+  snare "................"*2 rock_s fill
+  hihat "................"*2 hats*2
+end_section
+
+section verse
+  overdrive volume 0.6 chug*4
+  lead  octave 5 volume 0.8 verse_line verse_line2
+  fingerbass octave 2 volume 1.3 bass_verse*4
+  kick  rock_k*8
+  snare rock_s rock_s2 rock_s rock_s2 rock_s rock_s2 rock_s fill
+  hihat hats*8
+end_section
+
+section pre
+  overdrive volume 0.7 pre_gtr
+  lead  octave 5 volume 0.8 pre_line
+  fingerbass octave 2 volume 1.3 bass_pre
+  kick  "x...x...x...x..."*4
+  snare rock_s rock_s "x.x.x.x.x.x.x.x." "xxxxXXXXXXXXXXXX"
+  crash "x..............."
+end_section
+
+section chorus
+  overdrive volume 0.7 chorus_gtr*2
+  lead  octave 5 hook hook2
+  fingerbass octave 2 volume 1.3 bass_chorus*2
+  kick  rock_k*8
+  snare rock_s*7 fill
+  ride  ride_pat*8
+  crash "X..............." "................"*3 "X..............." "................"*3
+  tom_high "................"*7 "........xx......"
+  tom_low  "................"*7 "..........xxxx.."
+end_section
+
+section solo
+  overdrive volume 0.6 solo_gtr*2
+  lead  octave 5 solo solo2
+  fingerbass octave 2 volume 1.3 bass_solo*2
+  kick  rock_k*8
+  snare rock_s*7 fill
+  ride  ride_pat*8
+  crash "X..............."
+end_section
+
+section chorus_up
+  scale Fs_minor
+  overdrive volume 0.7 chorus_gtr*2
+  lead  octave 5 hook hook2
+  lead  octave 5 volume 0.45 hook-2 hook2-2
+  fingerbass octave 2 volume 1.3 bass_chorus*2
+  kick  rock_k*8
+  snare rock_s*7 fill
+  ride  ride_pat*8
+  crash "X..............." "................"*3 "X..............." "................"*3
+end_section
+
+section outro
+  scale Fs_minor
+  overdrive hF#3 & C#4 & F#4 hF#3 & C#4 & F#4 | wF#3 & C#4 & F#4 |
+  fingerbass octave 2 volume 1.3 hF#2 hF#2 | wF#2 |
+  kick  "x.......x......." "x..............."
+  crash "X.......X......." "X..............."
+end_section
+
+play intro, verse, pre, chorus, verse, pre, chorus, solo, chorus_up, outro

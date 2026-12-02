@@ -1,0 +1,86 @@
+@salt 1
+// Great Hall, Evening: an orchestral waltz for a fantasy game, on the
+// free VSCO 2 orchestra and the Salamander grand piano.
+// The theme breathes between phrases; the cellos hold the low end alone; a concert
+// bass drum marks the build; the violins sweep up into the last theme.
+// A: Dm | Bb | Gm | A | Dm | F | Gm A | Dm      B: F | C | Dm | A | F | C | Bb | A
+// C: Gm | Gm | A | A | Bb | Bb | A | A
+// Degrees in D minor: D=1 E=2 F=3 G=4 A=5 Bb=6 C=7 (C#=7s); 0 is the C below D.
+
+bpm 88
+time_signature 3/4
+scale D_minor
+reverb 0.4
+
+instrument grand    = "~/Music/salt-samples/SalamanderGrandPiano/Salamander Grand Piano V3.sfz" or piano tune -7
+instrument violins  = "~/Music/salt-samples/VSCO-2-CE/ViolinEnsSusVib.sfz" or strings
+instrument violas   = "~/Music/salt-samples/VSCO-2-CE/ViolaEnsSusVib.sfz" or strings
+instrument celli    = "~/Music/salt-samples/VSCO-2-CE/CelloEnsSusVib.sfz" or strings
+instrument flute_   = "~/Music/salt-samples/VSCO-2-CE/FluteSusVib.sfz" or flute
+instrument clarinet = "~/Music/salt-samples/VSCO-2-CE/ClarinetSus.sfz" or flute
+instrument horn     = "~/Music/salt-samples/VSCO-2-CE/FHornSus.sfz" or brass
+instrument harp_    = "~/Music/salt-samples/VSCO-2-CE/Harp.sfz" or harp tune +10
+drumkit "~/Music/salt-samples/VSCO-2-CE/GM-StylePerc.sfz"
+
+// ---- melodies (each leaves a beat of air between phrases) ----
+phrase theme      = h5 q3 | q.6 e5 q4 | h4 q_ | q5 q7s q9 | h8 q5 | q.7 e6 q5 | q4 q6 q7s | h8 q_ |
+phrase horn_call  = hF3 q_ | q.E3 eF3 qG3 | hA3 q_ | hC#4 q_ | hC4 q_ | q.C4 eBb3 qA3 | hBb3 q_ | hA3 q_ |
+phrase counter    = q_ qA4 qC5 | h.E5 | q_ qD5 qC5 | h.C#5 | q_ qF5 qE5 | h.E5 | q_ qD5 qBb4 | h.C#5 |
+phrase rise       = h4 q_ | q5 q6 q7s | h5 q_ | q5 q7s q9 | h6 q_ | q6 q8 q10 | h.9 | q5 ~ h12 |
+
+// ---- harmony ----
+phrase pads_a     = h.D3 & F3 & A3 | h.D3 & F3 & Bb3 | h.D3 & G3 & Bb3 | h.C#3 & E3 & A3 | h.D3 & F3 & A3 | h.C3 & F3 & A3 | q.D3 & G3 & Bb3 q.C#3 & E3 & A3 | h.D3 & F3 & A3 |
+phrase pads_b     = h.C3 & F3 & A3 | h.C3 & E3 & G3 | h.D3 & F3 & A3 | h.C#3 & E3 & A3 | h.C3 & F3 & A3 | h.C3 & E3 & G3 | h.D3 & F3 & Bb3 | h.C#3 & E3 & A3 |
+phrase pads_c     = h.D3 & G3 & Bb3 | h.D3 & G3 & Bb3 | h.C#3 & E3 & A3 | h.C#3 & E3 & A3 | h.D3 & F3 & Bb3 | h.D3 & F3 & Bb3 | h.C#3 & E3 & A3 | h.C#3 & E3 & A3 |
+phrase harp_a     = qD3 qA3 qD4 | qBb3 qD4 qF4 | qG3 qBb3 qD4 | qA3 qC#4 qE4 | qD3 qA3 qD4 | qF3 qA3 qC4 | qG3 qBb3 qC#4 | h.D3 |
+phrase low_a      = h.D2 | h.Bb2 | h.G2 | h.A2 | h.D2 | h.F2 | q.G2 q.A2 | h.D2 |
+phrase low_b      = h.F2 | h.C2 | h.D2 | h.A2 | h.F2 | h.C2 | h.Bb2 | h.A2 |
+phrase low_c      = h.G2 | h.G2 | h.A2 | h.A2 | h.Bb2 | h.Bb2 | h.A2 | h.A2 |
+
+section intro
+  grand octave 3 volume 0.8 qD3 qA3 qD4 | qBb3 qF4 qBb4 | qG3 qD4 qG4 | h.C#4 |
+end_section
+
+section a
+  flute_  octave 5 theme
+  violas  octave 3 volume 0.4 pads_a
+  celli   octave 2 volume 0.8 low_a
+end_section
+
+section b
+  horn     octave 3 volume 0.8 horn_call
+  clarinet octave 4 volume 0.55 counter
+  violas   octave 3 volume 0.4 pads_b
+  celli    octave 2 volume 0.8 low_b
+end_section
+
+section a_strings
+  violins  octave 4 volume 0.75 theme
+  harp_    octave 3 volume 0.6 harp_a
+  celli    octave 2 volume 0.8 low_a
+end_section
+
+section c
+  violins  octave 4 volume 0.7 rise
+  flute_   octave 5 volume 0.55 rise
+  horn     octave 3 volume 0.6 pads_c
+  celli    octave 2 volume 0.85 low_c
+  kick     "x.....|......|x.....|......|x.....|x.....|x..x..|x.xxxx"
+end_section
+
+section a_full
+  flute_   octave 5 theme
+  violins  octave 4 volume 0.7 theme
+  horn     octave 3 volume 0.5 theme-2
+  harp_    octave 3 volume 0.5 harp_a
+  celli    octave 2 volume 0.85 low_a
+  kick     "x.....|......|......|......|x.....|......|......|x....."
+  crash    "x.....|......|......|......|......|......|......|......"
+end_section
+
+section outro
+  grand  octave 3 volume 0.7 qD3 qA3 qD4 | qBb3 qF4 qBb4 | qG3 qD4 qG4 | qA3 qC#4 qE4 | h.D3 & A3 & D4 | h._ |
+  violas octave 3 volume 0.3 h._ | h._ | h._ | h._ | h.D3 & F3 & A3 | h._ |
+end_section
+
+play intro, a, b, a_strings, c, a_full, outro

@@ -1,0 +1,2138 @@
+//! Sampled instruments, from sample libraries people already own.
+//!
+//! Supported sources:
+//! - Logic Pro / EXS24 instruments (`.exs`), including Logic's "consolidated"
+//!   sample files where one long `.caf` holds every note of an instrument.
+//! - SFZ files (`.sfz`), the open format most free libraries use.
+//! - A folder of samples named by note (`Piano C4.wav`, `harp_A#3.aif`, `60.wav`).
+//! - A single audio file (pitched from its root, taken from the name or C4).
+//!
+//! Samples stay where they are; only the slices a song needs are read, at up to
+//! three velocity layers (with any sustain pedal up), and loaded instruments are cached
+//! so recompiling while editing live does not reload them. WAV, AIFF and
+//! uncompressed CAF are read directly, and SoundFont SF3 samples (Ogg Vorbis)
+//! are decoded in memory, on every platform. Other compressed formats (ALAC,
+//! AAC, MP3, FLAC) need macOS, which decodes them.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
+
+/// Velocities at which layers of multi-velocity instruments are loaded: soft,
+/// medium and loud. A note picks the layer nearest its own velocity.
+const LAYER_VELOCITIES: [u8; 3] = [40, 80, 115];
+/// The velocity of an unmarked note (mf); instruments are levelled at this layer.
+pub const DEFAULT_VELOCITY: u8 = 80;
+
+/// Which zones to load from an instrument.
+#[derive(Clone)]
+struct Selection {
+    /// Only zones that play at one of these velocities.
+    velocities: Vec<u8>,
+    /// Only zones covering one of these keys (None: all).
+    keys: Option<Vec<i32>>,
+    /// How many zones to keep per key range (more than 1 keeps round robins).
+    per_range: usize,
+}
+
+impl Selection {
+    fn plain() -> Self {
+        Selection { velocities: LAYER_VELOCITIES.to_vec(), keys: None, per_range: 1 }
+    }
+    fn wants(&self, lo: i32, hi: i32) -> bool {
+        self.keys.as_ref().is_none_or(|keys| keys.iter().any(|k| lo <= *k && *k <= hi))
+    }
+    fn plays(&self, lovel: u8, hivel: u8) -> bool {
+        self.velocities.iter().any(|v| (lovel..=hivel).contains(v))
+    }
+}
+
+/// One recorded drum hit: 16-bit audio (at the kit's level) and its rate.
+pub type DrumHit = (Arc<Vec<i16>>, u32);
+
+/// Recorded variations of one drum: round robins at three loudnesses.
+#[derive(Debug, Clone, Default)]
+pub struct DrumLayers {
+    pub soft: Vec<DrumHit>,
+    pub normal: Vec<DrumHit>,
+    pub hard: Vec<DrumHit>,
+}
+
+/// Velocities used to pick the soft, normal and hard layers of a drum kit.
+const KIT_VELOCITIES: [u8; 3] = [45, 95, 122];
+/// Longest drum hit kept, in seconds.
+const KIT_MAX_SECONDS: f64 = 4.0;
+/// Round robins kept per drum and loudness.
+const KIT_ROUND_ROBINS: usize = 4;
+
+/// Load a drum kit: for each key, up to four recorded variations at each of
+/// three loudnesses. Levels are normalised once for the whole kit, so the
+/// loudnesses stay as recorded.
+type KitCache = Mutex<HashMap<(PathBuf, Vec<i32>), (Option<SystemTime>, HashMap<i32, DrumLayers>)>>;
+static KITS: OnceLock<KitCache> = OnceLock::new();
+static INSTRUMENTS: OnceLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, Arc<Sampler>)>>> = OnceLock::new();
+
+/// Drop loaded instruments and kits that nothing uses any more (a game calls this
+/// once its songs are rendered: only the rendered music needs to stay in memory).
+/// Instruments still in use keep their audio.
+pub fn release_unused() {
+    if let Some(cache) = INSTRUMENTS.get() {
+        cache.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, (_, sampler)| Arc::strong_count(sampler) > 1);
+    }
+    if let Some(kits) = KITS.get() {
+        kits.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+}
+
+/// Let go of the audio of every cached instrument (it is read from disk again the
+/// next time a note needs it), keeping what is needed to load them quickly.
+pub fn unload_cached() {
+    if let Some(cache) = INSTRUMENTS.get() {
+        for (_, sampler) in cache.lock().unwrap_or_else(PoisonError::into_inner).values() {
+            sampler.unload();
+        }
+    }
+    if let Some(kits) = KITS.get() {
+        kits.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+}
+
+pub fn load_kit(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayers>, String> {
+    let cache = KITS.get_or_init(|| Mutex::new(HashMap::new()));
+    let modified = std::fs::metadata(crate::soundfont::split(path).0).ok().and_then(|m| m.modified().ok());
+    let key = (path.to_path_buf(), keys.to_vec());
+    if let Some((stamp, kit)) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        if *stamp == modified {
+            return Ok(kit.clone());
+        }
+    }
+    let kit = load_kit_uncached(path, keys)?;
+    cache.lock().unwrap_or_else(PoisonError::into_inner).insert(key, (modified, kit.clone()));
+    Ok(kit)
+}
+
+fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayers>, String> {
+    let ext = crate::soundfont::split(path).0.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    // Built as floats, stored as 16-bit at the end (once the kit's level is known).
+    let mut raw: HashMap<i32, [Vec<(Arc<Vec<f32>>, u32)>; 3]> = HashMap::new();
+    let mut peak = 0.0f32;
+    if ext != "exs" && ext != "sfz" && ext != "sf2" && ext != "sf3" {
+        return Err(format!("'{}' is not a drum kit (.exs, .sfz, .sf2 or .sf3)", path.display()));
+    }
+    for (band, velocity) in KIT_VELOCITIES.iter().enumerate() {
+        // Variations come from two places: round robins at one velocity (common in
+        // SFZ kits) and neighbouring velocity steps (Logic's kits record dozens of
+        // slightly different hits per drum). Gather both around the target.
+        let mut zones = Vec::new();
+        for offset in [0i32, -3, 3, -7, 7] {
+            let v = (*velocity as i32 + offset).clamp(1, 127) as u8;
+            let selection = Selection { velocities: vec![v], keys: Some(keys.to_vec()), per_range: KIT_ROUND_ROBINS };
+            let loaded = match ext.as_str() {
+                "exs" => load_exs(path, &selection),
+                "sf2" | "sf3" => crate::soundfont::load(path, &selection.velocities, selection.keys.as_deref()),
+                _ => load_sfz(path, &selection),
+            };
+            if let Ok(found) = loaded {
+                zones.extend(found);
+            }
+        }
+        // Samplers scale loudness by velocity (each recording is often normalised);
+        // (v/127)^1.7 is close to the SFZ default response.
+        let velocity_gain = (*velocity as f32 / 127.0).powf(1.7);
+        for zone in zones {
+            // A drum hit needs a few seconds at most (a crash's tail fades under the mix).
+            let (audio, rate) = zone.hit(KIT_MAX_SECONDS);
+            let mut audio: Vec<f32> = audio.iter().map(|s| s * velocity_gain).collect();
+            // A hit cut short (a cymbal still ringing) dies away over its last second.
+            if audio.len() as f64 >= (KIT_MAX_SECONDS - 0.01) * rate as f64 {
+                let fade = (rate as usize).min(audio.len());
+                let n = audio.len();
+                for k in 0..fade {
+                    let x = k as f32 / fade as f32;
+                    audio[n - fade + k] *= (1.0 - x) * (1.0 - x);
+                }
+            }
+            if audio.is_empty() {
+                continue;
+            }
+            peak = peak.max(audio.iter().fold(0.0f32, |m, s| m.max(s.abs())));
+            let audio = Arc::new(audio);
+            for key in keys.iter().filter(|k| zone.lo <= **k && **k <= zone.hi) {
+                let list = &mut raw.entry(*key).or_default()[band];
+                let duplicate = list.iter().any(|(a, _)| a.len() == audio.len() && a[..a.len().min(256)] == audio[..audio.len().min(256)]);
+                if list.len() < KIT_ROUND_ROBINS && !duplicate {
+                    list.push((audio.clone(), rate));
+                }
+            }
+        }
+    }
+    if raw.is_empty() {
+        return Err(format!("no drum sounds found in '{}'", path.display()));
+    }
+    // One gain for the whole kit (drums peak near full scale, like the built-in kit).
+    // A recording shared by several keys stays one copy.
+    let gain = if peak > 1e-6 { 0.9 / peak } else { 1.0 };
+    let mut converted: HashMap<*const Vec<f32>, Arc<Vec<i16>>> = HashMap::new();
+    let mut kit: HashMap<i32, DrumLayers> = HashMap::new();
+    for (key, bands) in raw {
+        let mut layers = DrumLayers::default();
+        for (band, list) in bands.into_iter().enumerate() {
+            let out = match band {
+                0 => &mut layers.soft,
+                1 => &mut layers.normal,
+                _ => &mut layers.hard,
+            };
+            for (audio, rate) in list {
+                let hit = converted
+                    .entry(Arc::as_ptr(&audio))
+                    .or_insert_with(|| {
+                        Arc::new(audio.iter().map(|s| (s * gain * 32767.0).round().clamp(-32768.0, 32767.0) as i16).collect())
+                    })
+                    .clone();
+                out.push((hit, rate));
+            }
+        }
+        kit.insert(key, layers);
+    }
+    Ok(kit)
+}
+/// Longest slice kept per zone; longer samples fade out at this point.
+const MAX_ZONE_SECONDS: f64 = 10.0;
+/// Peak level loaded instruments are normalised to (synth voices peak near 0.28).
+const TARGET_PEAK: f32 = 0.4;
+
+/// A zone's audio, read from disk when a note first needs it and only as far as
+/// the notes play (a short harp pluck reads a second, not the whole ten-second
+/// ring), stored as 16-bit. A longer note later reads further.
+pub struct ZoneAudio {
+    state: Mutex<Option<LoadedAudio>>,
+    file: Option<Source>,
+}
+
+/// Where a zone's audio lives on disk.
+#[derive(Debug, Clone)]
+enum Source {
+    /// An audio file, from frame `start` to `end` (or its end).
+    File(PathBuf, u64, Option<u64>),
+    /// Raw 16-bit mono frames inside a container (a SoundFont): the data starts at
+    /// byte `offset`; the zone is frames `start..end`, at `rate`.
+    Raw16 { path: PathBuf, offset: u64, start: u64, end: u64, rate: u32 },
+    /// A compressed sample inside a container (an SF3 SoundFont's Ogg Vorbis stream):
+    /// `length` bytes at byte `offset`.
+    Ogg { path: PathBuf, offset: u64, length: u64 },
+}
+
+impl Source {
+    fn path(&self) -> &Path {
+        match self {
+            Source::File(p, ..) => p,
+            Source::Raw16 { path, .. } => path,
+            Source::Ogg { path, .. } => path,
+        }
+    }
+
+    fn read(&self, limit: f64) -> Result<(Vec<f32>, u32, bool), String> {
+        match self {
+            Source::File(path, start, end) => zone_from_file(path, *start, *end, Some(limit)),
+            Source::Raw16 { path, offset, start, end, rate } => raw16_slice(path, *offset, *start, *end, *rate, limit),
+            Source::Ogg { path, offset, length } => ogg_vorbis_slice(path, *offset, *length, limit),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LoadedAudio {
+    audio: Arc<Vec<i16>>,
+    rate: u32,
+    /// Seconds of the sample read so far.
+    seconds: f64,
+    /// The whole sample (or the longest slice kept) is in memory.
+    complete: bool,
+}
+
+fn to_i16(audio: &[f32]) -> Vec<i16> {
+    audio.iter().map(|s| (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16).collect()
+}
+
+impl ZoneAudio {
+    pub fn loaded(audio: Vec<f32>, rate: u32) -> Self {
+        let seconds = audio.len() as f64 / rate.max(1) as f64;
+        let loaded = LoadedAudio { audio: Arc::new(to_i16(&audio)), rate, seconds, complete: true };
+        ZoneAudio { state: Mutex::new(Some(loaded)), file: None }
+    }
+
+    fn lazy(path: PathBuf, start: u64, end: Option<u64>) -> Self {
+        ZoneAudio { state: Mutex::new(None), file: Some(Source::File(path, start, end)) }
+    }
+
+    /// A compressed (Ogg Vorbis) sample: `length` bytes at byte `offset` of `path`.
+    pub fn ogg(path: PathBuf, offset: u64, length: u64) -> Self {
+        ZoneAudio { state: Mutex::new(None), file: Some(Source::Ogg { path, offset, length }) }
+    }
+
+    /// Frames `start..end` of raw 16-bit mono data at byte `offset` of `path`.
+    pub fn raw16(path: PathBuf, offset: u64, start: u64, end: u64, rate: u32) -> Self {
+        ZoneAudio { state: Mutex::new(None), file: Some(Source::Raw16 { path, offset, start, end, rate }) }
+    }
+
+    /// At least the first `seconds` of the sample (or all of it), and its rate.
+    /// A file that cannot be read (checked to exist when the instrument loaded)
+    /// plays as silence.
+    pub fn get(&self, seconds: f64) -> (Arc<Vec<i16>>, u32) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(l) = state.as_ref() {
+            if l.complete || l.seconds >= seconds {
+                return (l.audio.clone(), l.rate);
+            }
+        }
+        let Some(source) = &self.file else {
+            return (Arc::new(Vec::new()), 44_100);
+        };
+        // Read a little more than asked, so slightly longer notes need no second read.
+        let want = (seconds * 1.25).max(seconds + 0.5).min(MAX_ZONE_SECONDS);
+        let loaded = match source.read(want) {
+            Ok((audio, rate, complete)) => LoadedAudio { audio: Arc::new(to_i16(&audio)), rate, seconds: want, complete },
+            Err(e) => {
+                eprintln!("warning: {}", e);
+                LoadedAudio { audio: Arc::new(Vec::new()), rate: 44_100, seconds: f64::INFINITY, complete: true }
+            }
+        };
+        let out = (loaded.audio.clone(), loaded.rate);
+        *state = Some(loaded);
+        out
+    }
+
+    /// All of the sample (up to the longest slice kept).
+    pub fn all(&self) -> (Arc<Vec<i16>>, u32) {
+        self.get(MAX_ZONE_SECONDS)
+    }
+
+    /// Bytes held in memory.
+    pub fn bytes(&self) -> usize {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or(0, |l| l.audio.len() * 2)
+    }
+
+    /// Let go of the audio (it is read again if a note needs it).
+    pub fn unload(&self) {
+        if self.file.is_some() {
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+}
+
+impl std::fmt::Debug for ZoneAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.state.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            Some(l) => write!(f, "{} samples at {} Hz", l.audio.len(), l.rate),
+            None => write!(f, "not loaded ({:?})", self.file.as_ref().map(|f| f.path())),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Zone {
+    pub root: i32,
+    pub lo: i32,
+    pub hi: i32,
+    pub fine_cents: f64,
+    pub gain: f32,
+    pub data: ZoneAudio,
+    /// Loop points within the audio, for sustaining instruments.
+    pub looping: Option<(usize, usize)>,
+    /// False for unpitched one-shots (drums): always play at the root.
+    pub pitched: bool,
+    /// Velocities this zone plays at.
+    pub lovel: u8,
+    pub hivel: u8,
+    /// Seconds the note takes to fade after it is released (None: the default).
+    pub release: Option<f32>,
+    /// How the note's level moves while it is held (SoundFont volume envelopes:
+    /// a plucked or struck sound that fades even while the key is down).
+    pub shape: Option<Shape>,
+}
+
+/// A held note's level over time: rise over `attack`, stay for `hold`, then fall
+/// (linearly in decibels, 100 dB per `decay` seconds) to `sustain` (a gain, 0-1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub attack: f32,
+    pub hold: f32,
+    pub decay: f32,
+    pub sustain: f32,
+}
+
+impl Shape {
+    /// Level (0-1) `t` seconds into the note, attack not included.
+    pub fn level(&self, t: f64) -> f32 {
+        let t = t - (self.attack + self.hold) as f64;
+        if t <= 0.0 {
+            return 1.0;
+        }
+        let db = -100.0 * t / self.decay.max(0.001) as f64;
+        (10f64.powf(db / 20.0) as f32).max(self.sustain)
+    }
+}
+
+#[derive(Debug)]
+pub struct Sampler {
+    pub source: PathBuf,
+    pub zones: Vec<Zone>,
+}
+
+/// Envelope settings from a line (`attack 0.3`, `release 0.1`); None keeps the
+/// instrument's own.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Envelope {
+    pub attack: Option<f64>,
+    pub release: Option<f64>,
+    /// Seconds of the recording to skip (a legato note leaves out its attack).
+    pub offset: f64,
+}
+
+impl Zone {
+    /// The zone played once as a hit (a drum), at its own rate and at most
+    /// `max_seconds` long. A recording that ends in a loop (SoundFont and SNES-style
+    /// cymbals keep only a short noise loop for their tail) plays on through the loop,
+    /// fading by its volume envelope, then by its release: not cut off where the
+    /// recording ends.
+    pub fn hit(&self, max_seconds: f64) -> (Vec<f32>, u32) {
+        let Some((loop_start, loop_end)) = self.looping else {
+            let (mut audio, rate) = self.to_f32(max_seconds);
+            if let Some(shape) = self.shape {
+                for (i, s) in audio.iter_mut().enumerate() {
+                    *s *= shape.level(i as f64 / rate as f64);
+                }
+            }
+            return (audio, rate);
+        };
+        let (audio, rate) = self.data.all();
+        if loop_end > audio.len() || loop_start >= loop_end {
+            return self.to_f32(max_seconds);
+        }
+        // Held until the envelope has faded by 60 dB (or a second), then released.
+        let held = match self.shape {
+            Some(s) if s.sustain < 0.001 => (s.attack + s.hold) as f64 + 0.6 * s.decay as f64,
+            _ => 1.0,
+        }
+        .min(max_seconds);
+        let release = self.release.map_or(0.35, |r| r as f64).clamp(0.05, 2.0);
+        let frames = ((held + release).min(max_seconds) * rate as f64) as usize;
+        let mut out = Vec::with_capacity(frames);
+        let mut position = 0usize;
+        for i in 0..frames {
+            if position >= loop_end {
+                position = loop_start;
+            }
+            let t = i as f64 / rate as f64;
+            let mut level = self.shape.map_or(1.0, |s| s.level(t)) as f64;
+            if t > held {
+                level *= (-4.0 * (t - held) / release).exp();
+            }
+            out.push(audio[position] as f32 / 32768.0 * self.gain * level as f32);
+            position += 1;
+        }
+        // Nothing past the point where it has died away.
+        let end = out.iter().rposition(|s| s.abs() > 1e-4).map_or(0, |i| i + 1);
+        out.truncate(end);
+        (out, rate)
+    }
+
+    /// Up to `seconds` of the zone as floats with its gain applied, and the rate.
+    pub fn to_f32(&self, seconds: f64) -> (Vec<f32>, u32) {
+        let (audio, rate) = self.data.get(seconds);
+        let n = ((seconds * rate as f64) as usize).min(audio.len());
+        (audio[..n].iter().map(|s| *s as f32 / 32768.0 * self.gain).collect(), rate)
+    }
+}
+
+/// A shared sampler on a note. Compared by identity.
+#[derive(Debug, Clone)]
+pub struct SamplerRef(pub Arc<Sampler>, pub f64);
+
+impl SamplerRef {
+    /// Render through the sampler, retuned by this instrument's `tune` (cents).
+    pub fn render(&self, frequency: f64, seconds: f64, volume: f32, velocity: u8, envelope: Envelope, sample_rate: u32) -> Vec<f32> {
+        // A sample tuned +12 cents with `tune -12` must be asked for a slightly lower pitch.
+        self.0.render(frequency * 2f64.powf(self.1 / 1200.0), seconds, volume, velocity, envelope, sample_rate)
+    }
+}
+
+impl PartialEq for SamplerRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) && self.1 == other.1
+    }
+}
+
+impl Sampler {
+    /// Load (or fetch from the cache) the instrument at `path`.
+    pub fn load(path: &Path) -> Result<Arc<Sampler>, String> {
+        let cache = INSTRUMENTS.get_or_init(|| Mutex::new(HashMap::new()));
+        let modified = std::fs::metadata(crate::soundfont::split(path).0).ok().and_then(|m| m.modified().ok());
+        if let Some((stamp, sampler)) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(path) {
+            if *stamp == modified {
+                return Ok(sampler.clone());
+            }
+        }
+        let sampler = Arc::new(Self::load_uncached(path)?);
+        cache.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_path_buf(), (modified, sampler.clone()));
+        Ok(sampler)
+    }
+
+    fn load_uncached(path: &Path) -> Result<Sampler, String> {
+        let (file, preset) = crate::soundfont::split(path);
+        if !file.exists() {
+            return Err(format!("'{}' does not exist", file.display()));
+        }
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let mut zones = if path.is_dir() {
+            load_folder(path)?
+        } else if ext == "sf2" || ext == "sf3" || preset.is_some() {
+            crate::soundfont::load(path, &Selection::plain().velocities, None)?
+        } else if ext == "exs" {
+            load_exs(path, &Selection::plain())?
+        } else if ext == "sfz" {
+            load_sfz(path, &Selection::plain())?
+        } else {
+            let root = note_in_name(&path.file_stem().unwrap_or_default().to_string_lossy()).unwrap_or(60);
+            let (audio, rate) = read_audio(path, 0, None)?;
+            vec![Zone {
+                root,
+                lo: 0,
+                hi: 127,
+                fine_cents: 0.0,
+                gain: 1.0,
+                data: ZoneAudio::loaded(audio, rate),
+                looping: None,
+                pitched: true,
+                lovel: 0,
+                hivel: 127,
+                release: None,
+                shape: None,
+            }]
+        };
+        if zones.is_empty() {
+            return Err(format!("no playable samples found in '{}'", path.display()));
+        }
+        // One level for the whole instrument, so it sits with the synth voices. It is
+        // set at the medium layer, so the soft and loud layers keep their recorded levels.
+        // Measured on a few medium-layer notes across the range (reading every
+        // note would load the whole library).
+        let medium: Vec<&Zone> = zones.iter().filter(|z| (z.lovel..=z.hivel).contains(&DEFAULT_VELOCITY)).collect();
+        let medium = if medium.is_empty() { zones.iter().collect() } else { medium };
+        let mut probes: Vec<&Zone> = Vec::new();
+        for key in [43, 55, 67, 79] {
+            if let Some(z) = medium.iter().min_by_key(|z| (z.root - key).abs()) {
+                if !probes.iter().any(|p| std::ptr::eq(*p, *z)) {
+                    probes.push(z);
+                }
+            }
+        }
+        // Whole notes (swells and rolls peak late), let go again straight after.
+        let peak = probes
+            .iter()
+            .map(|z| {
+                let level = z.data.all().0.iter().fold(0i32, |m, s| m.max((*s as i32).abs())) as f32 / 32768.0 * z.gain;
+                z.data.unload();
+                level
+            })
+            .fold(0.0f32, f32::max);
+        if peak > 1e-6 {
+            for z in &mut zones {
+                z.gain *= TARGET_PEAK / peak;
+            }
+        }
+        zones.sort_by_key(|z| (z.lo, z.root, z.lovel));
+        Ok(Sampler { source: path.to_path_buf(), zones })
+    }
+
+    /// The zone that plays `midi` at the default velocity.
+    pub fn zone(&self, midi: i32) -> &Zone {
+        self.zone_at(midi, DEFAULT_VELOCITY)
+    }
+
+    /// The zone that plays `midi` at `velocity`: one whose key range covers the note
+    /// (else the nearest root), from the velocity layer nearest `velocity`.
+    pub fn zone_at(&self, midi: i32, velocity: u8) -> &Zone {
+        let distance = |z: &Zone| {
+            if velocity < z.lovel {
+                (z.lovel - velocity) as i32
+            } else if velocity > z.hivel {
+                (velocity - z.hivel) as i32
+            } else {
+                0
+            }
+        };
+        let covering = self.zones.iter().filter(|z| z.lo <= midi && midi <= z.hi);
+        covering
+            .min_by_key(|z| distance(z))
+            .unwrap_or_else(|| self.zones.iter().min_by_key(|z| ((z.root - midi).abs(), distance(z))).unwrap())
+    }
+
+    /// Bytes of audio held in memory.
+    pub fn memory_bytes(&self) -> usize {
+        self.zones.iter().map(|z| z.data.bytes()).sum()
+    }
+
+    /// Let go of all loaded audio (it is read again when needed).
+    pub fn unload(&self) {
+        for z in &self.zones {
+            z.data.unload();
+        }
+    }
+
+    /// Whether this instrument has recorded loudness layers.
+    pub fn has_layers(&self) -> bool {
+        self.zones.iter().any(|z| z.lovel > 0 || z.hivel < 127)
+    }
+
+    /// A zone whose range covers `key` exactly (for drum kits).
+    pub fn zone_exact(&self, key: i32) -> Option<&Zone> {
+        self.zones.iter().find(|z| z.lo <= key && key <= z.hi)
+    }
+
+    /// Render a note held for `seconds` at `frequency`, from the layer for `velocity`.
+    pub fn render(&self, frequency: f64, seconds: f64, volume: f32, velocity: u8, envelope: Envelope, sample_rate: u32) -> Vec<f32> {
+        let midi = 69.0 + 12.0 * (frequency / 440.0).log2();
+        let zone = self.zone_at(midi.round() as i32, velocity);
+        let semitones = if zone.pitched { midi - zone.root as f64 - zone.fine_cents / 100.0 } else { 0.0 };
+        let sr = sample_rate as f64;
+        // The library's own release (string sections ring on for most of a second);
+        // otherwise a short one, longer for sustaining (looped) sounds.
+        let release = if !zone.pitched {
+            0.0
+        } else if let Some(r) = envelope.release {
+            r.clamp(0.005, 4.0)
+        } else {
+            zone.release.map(|r| r as f64).unwrap_or(if zone.looping.is_some() { 0.35 } else { 0.25 }).clamp(0.03, 2.0)
+        };
+        // A line's `attack` wins over the instrument's own.
+        let attack_time = envelope.attack.unwrap_or(zone.shape.map_or(0.002, |s| s.attack as f64)).max(0.001);
+        // An unpitched hit plays to its end, at most the longest slice kept.
+        let total = if zone.pitched { seconds + release } else { MAX_ZONE_SECONDS };
+        // Read only as much of the sample as this note plays (a loop needs up to its end).
+        let ratio = 2f64.powf(semitones / 12.0);
+        let skip = if zone.pitched { envelope.offset.max(0.0) } else { 0.0 };
+        let (mut audio, mut rate) = zone.data.get(if total.is_finite() { total * ratio + skip } else { MAX_ZONE_SECONDS });
+        if let Some((_, loop_end)) = zone.looping {
+            if audio.len() < loop_end && (total * ratio * rate as f64) as usize > audio.len() {
+                (audio, rate) = zone.data.get((loop_end + 16) as f64 / rate as f64);
+            }
+        }
+        let step = ratio * rate as f64 / sample_rate as f64;
+        // A hit never loops (it would ring for ever).
+        // A loop ending at or a few frames past the end of the audio (a compressed sample
+        // decodes a little short of its original length) ends one frame before the end,
+        // so the frame after it can still be read for interpolation.
+        let looping = zone
+            .looping
+            .map(|(a, b)| (a, if b + 1 > audio.len() && b + 1 - audio.len() <= 256 { audio.len().saturating_sub(1) } else { b }))
+            .filter(|(a, b)| zone.pitched && a + 4 < *b && *b < audio.len());
+        let gain = zone.gain * volume;
+        let mut out = Vec::new();
+        // A legato note starts past the recording's attack (never into a loop).
+        let mut position = (skip * rate as f64).min(looping.map_or(f64::MAX, |(a, _)| a as f64));
+        let mut i = 0usize;
+        loop {
+            let t = i as f64 / sr;
+            if t >= total {
+                break;
+            }
+            if let Some((start, end)) = looping {
+                while position >= end as f64 {
+                    position -= (end - start) as f64;
+                }
+            }
+            let index = position as usize;
+            if index + 1 >= audio.len() {
+                break;
+            }
+            let frac = (position - index as f64) as f32;
+            let (a, b) = (audio[index] as f32, audio[index + 1] as f32);
+            let value = (a + (b - a) * frac) / 32768.0;
+            let attack = (t / attack_time).min(1.0) * zone.shape.map_or(1.0, |s| s.level(t + skip)) as f64;
+            // After release: an exponential fade (as a room or a string dies away), cut to 0 at the end.
+            let env = if zone.pitched && t > seconds {
+                let x = (t - seconds) / release;
+                ((-4.0 * x).exp() - (-4.0f64).exp()).max(0.0) / (1.0 - (-4.0f64).exp())
+            } else {
+                1.0
+            };
+            out.push(value * gain * (attack * env) as f32);
+            position += step;
+            i += 1;
+        }
+        out
+    }
+
+    /// A one-shot copy of the zone at `key` (for drums), at its own sample rate.
+    pub fn one_shot(&self, key: i32) -> Option<(Vec<f32>, u32)> {
+        let zone = self.zone_exact(key)?;
+        Some(zone.to_f32(MAX_ZONE_SECONDS))
+    }
+}
+
+// ---- note names ----------------------------------------------------------------
+
+/// Parse a note name such as `C4`, `F#2`, `Bb-1` or `db3` (C4 = 60).
+pub fn parse_note_name(text: &str) -> Option<i32> {
+    let t = text.trim();
+    if let Ok(n) = t.parse::<i32>() {
+        return (0..=127).contains(&n).then_some(n);
+    }
+    let mut chars = t.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    let pc = match letter {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let rest: String = chars.collect();
+    let (accidental, octave) = if let Some(r) = rest.strip_prefix('#').or_else(|| rest.strip_prefix('s')) {
+        (1, r)
+    } else if let Some(r) = rest.strip_prefix('b') {
+        (-1, r)
+    } else {
+        (0, rest.as_str())
+    };
+    let octave: i32 = octave.parse().ok()?;
+    let midi = (octave + 1) * 12 + pc + accidental;
+    (0..=127).contains(&midi).then_some(midi)
+}
+
+/// Find a note name or MIDI number in a file name, preferring the last one.
+fn note_in_name(name: &str) -> Option<i32> {
+    let words: Vec<&str> = name.split([' ', '_', '.', '(', ')', ',']).filter(|w| !w.is_empty()).collect();
+    for word in words.iter().rev() {
+        // `C4`, `F#2`, `Bb3`; also inside a word like `PianoC4` (take the tail)
+        for start in 0..word.len() {
+            if !word.is_char_boundary(start) {
+                continue;
+            }
+            let tail = &word[start..];
+            if tail.chars().next().is_some_and(|c| "ABCDEFGabcdefg".contains(c)) {
+                if let Some(n) = parse_note_name(tail) {
+                    if tail.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        if let Ok(n) = word.parse::<i32>() {
+            if (21..=108).contains(&n) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+// ---- audio files ---------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Int { bits: u16, big_endian: bool },
+    Float32 { big_endian: bool },
+}
+
+struct PcmLayout {
+    data_offset: u64,
+    frames: u64,
+    channels: u16,
+    rate: u32,
+    encoding: Encoding,
+}
+
+impl PcmLayout {
+    fn bytes_per_frame(&self) -> u64 {
+        let bytes = match self.encoding {
+            Encoding::Int { bits, .. } => (bits as u64).div_ceil(8),
+            Encoding::Float32 { .. } => 4,
+        };
+        bytes * self.channels as u64
+    }
+}
+
+/// Read frames `start..end` (all of them when `end` is None) as mono f32.
+pub fn read_audio(path: &Path, start: u64, end: Option<u64>) -> Result<(Vec<f32>, u32), String> {
+    read_audio_limited(path, start, end, None)
+}
+
+/// Like [`read_audio`], reading at most `seconds` (from `start`).
+fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option<f64>) -> Result<(Vec<f32>, u32), String> {
+    let limit_end = |layout: &PcmLayout| match seconds {
+        Some(s) => {
+            let cap = start + (s * layout.rate as f64).ceil() as u64 + 1;
+            Some(end.map_or(cap, |e| e.min(cap)))
+        }
+        None => end,
+    };
+    let mut file = File::open(path).map_err(|e| format!("cannot open '{}': {}", path.display(), e))?;
+    let mut magic = [0u8; 12];
+    file.read_exact(&mut magic).map_err(|_| format!("'{}' is too short to be audio", path.display()))?;
+    if magic.starts_with(b"version https://git-lfs") {
+        return Err(format!("'{}' is a Git LFS pointer, not audio (run `git lfs pull`)", path.display()));
+    }
+    let layout = match &magic[..4] {
+        b"RIFF" => wav_layout(&mut file),
+        b"FORM" => aiff_layout(&mut file),
+        b"caff" => caf_layout(&mut file),
+        _ => Err(String::new()),
+    };
+    match layout {
+        Ok(layout) => {
+            let end = limit_end(&layout);
+            read_pcm(&mut file, &layout, start, end)
+        }
+        Err(_) => {
+            // Compressed (ALAC, AAC, MP3, FLAC): on macOS decode just this slice.
+            #[cfg(target_os = "macos")]
+            if let Ok((channels, rate)) = crate::ext_audio::read_slice(path, start, end, seconds) {
+                let count = channels.len().max(1) as f32;
+                let frames = channels.first().map_or(0, |c| c.len());
+                return Ok(((0..frames).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / count).collect(), rate));
+            }
+            let converted = convert_with_afconvert(path)?;
+            let mut file = File::open(&converted).map_err(|e| e.to_string())?;
+            file.read_exact(&mut magic).map_err(|e| e.to_string())?;
+            let layout = wav_layout(&mut file).map_err(|e| format!("cannot read converted '{}': {}", path.display(), e))?;
+            let end = limit_end(&layout);
+            read_pcm(&mut file, &layout, start, end)
+        }
+    }
+}
+
+/// Left and right of an audio file (a mono file gives the same on both), for
+/// stereo impulse responses.
+pub fn read_audio_stereo(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32), String> {
+    let mut file = File::open(path).map_err(|e| format!("cannot open '{}': {}", path.display(), e))?;
+    let mut magic = [0u8; 12];
+    file.read_exact(&mut magic).map_err(|_| format!("'{}' is too short to be audio", path.display()))?;
+    let layout = match &magic[..4] {
+        b"RIFF" => wav_layout(&mut file),
+        b"FORM" => aiff_layout(&mut file),
+        b"caff" => caf_layout(&mut file),
+        _ => Err(String::new()),
+    };
+    let (layout, mut file) = match layout {
+        Ok(l) => (l, file),
+        Err(_) => {
+            let converted = convert_with_afconvert(path)?;
+            let mut file = File::open(&converted).map_err(|e| e.to_string())?;
+            file.read_exact(&mut magic).map_err(|e| e.to_string())?;
+            (wav_layout(&mut file).map_err(|e| format!("cannot read converted '{}': {}", path.display(), e))?, file)
+        }
+    };
+    let channels = read_pcm_channels(&mut file, &layout, 0, None)?;
+    let left = channels[0].clone();
+    let right = channels.get(1).cloned().unwrap_or_else(|| left.clone());
+    Ok((left, right, layout.rate))
+}
+
+fn read_pcm(file: &mut File, layout: &PcmLayout, start: u64, end: Option<u64>) -> Result<(Vec<f32>, u32), String> {
+    let channels = read_pcm_channels(file, layout, start, end)?;
+    let count = channels.len().max(1) as f32;
+    let frames = channels.first().map_or(0, |c| c.len());
+    let mono = (0..frames).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / count).collect();
+    Ok((mono, layout.rate))
+}
+
+/// Every channel of a slice of a PCM file, separately.
+fn read_pcm_channels(file: &mut File, layout: &PcmLayout, start: u64, end: Option<u64>) -> Result<Vec<Vec<f32>>, String> {
+    let end = end.unwrap_or(layout.frames).min(layout.frames);
+    let channels = layout.channels.max(1) as usize;
+    if start >= end {
+        return Ok(vec![Vec::new(); channels]);
+    }
+    let bpf = layout.bytes_per_frame();
+    file.seek(SeekFrom::Start(layout.data_offset + start * bpf)).map_err(|e| e.to_string())?;
+    let mut raw = vec![0u8; ((end - start) * bpf) as usize];
+    let got = read_up_to(file, &mut raw).map_err(|e| e.to_string())?;
+    raw.truncate(got - got % bpf as usize);
+    let sample_bytes = bpf as usize / channels;
+    let decode = |b: &[u8]| -> f32 {
+        match layout.encoding {
+            Encoding::Int { bits, big_endian } => {
+                let mut v: i32 = 0;
+                for k in 0..sample_bytes {
+                    let byte = if big_endian { b[k] } else { b[sample_bytes - 1 - k] };
+                    v = (v << 8) | byte as i32;
+                }
+                let shift = 32 - 8 * sample_bytes as i32;
+                let v = (v << shift) >> shift; // sign-extend
+                let _ = bits;
+                v as f32 / (1u64 << (8 * sample_bytes - 1)) as f32
+            }
+            Encoding::Float32 { big_endian } => {
+                let a = [b[0], b[1], b[2], b[3]];
+                if big_endian {
+                    f32::from_be_bytes(a)
+                } else {
+                    f32::from_le_bytes(a)
+                }
+            }
+        }
+    };
+    let mut out = vec![Vec::with_capacity(raw.len() / bpf as usize); channels];
+    for frame in raw.chunks_exact(bpf as usize) {
+        for (c, sample) in frame.chunks_exact(sample_bytes).enumerate() {
+            out[c].push(decode(sample));
+        }
+    }
+    Ok(out)
+}
+
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+/// Where a 16-bit mono PCM WAV keeps its samples, for streaming it:
+/// (byte offset of the first sample, frames, sample rate).
+pub fn wav_pcm16_mono(path: &Path) -> Result<(u64, u64, u32), String> {
+    let mut file = File::open(path).map_err(|e| format!("cannot open '{}': {}", path.display(), e))?;
+    let mut magic = [0u8; 12];
+    file.read_exact(&mut magic).map_err(|_| format!("'{}' is too short to be audio", path.display()))?;
+    if &magic[..4] != b"RIFF" {
+        return Err(format!("'{}' is not a WAV file", path.display()));
+    }
+    let layout = wav_layout(&mut file)?;
+    match layout.encoding {
+        Encoding::Int { bits: 16, big_endian: false } if layout.channels == 1 => Ok((layout.data_offset, layout.frames, layout.rate)),
+        _ => Err(format!("'{}' is not 16-bit mono PCM (export the song again with salt-lang export)", path.display())),
+    }
+}
+
+fn wav_layout(file: &mut File) -> Result<PcmLayout, String> {
+    // RIFF header already read (12 bytes)
+    let (mut fmt, mut data) = (None, None);
+    loop {
+        let mut h = [0u8; 8];
+        if file.read_exact(&mut h).is_err() {
+            break;
+        }
+        let size = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as u64;
+        let pos = file.stream_position().map_err(|e| e.to_string())?;
+        match &h[..4] {
+            b"fmt " => {
+                let mut f = vec![0u8; size.min(64) as usize];
+                file.read_exact(&mut f).map_err(|e| e.to_string())?;
+                fmt = Some(f);
+            }
+            b"data" => data = Some((pos, size)),
+            _ => {}
+        }
+        file.seek(SeekFrom::Start(pos + size + size % 2)).map_err(|e| e.to_string())?;
+        if fmt.is_some() && data.is_some() {
+            break;
+        }
+    }
+    let f = fmt.ok_or("WAV without a fmt chunk")?;
+    let (offset, size) = data.ok_or("WAV without a data chunk")?;
+    let mut tag = u16::from_le_bytes([f[0], f[1]]);
+    let channels = u16::from_le_bytes([f[2], f[3]]);
+    let rate = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+    let bits = u16::from_le_bytes([f[14], f[15]]);
+    if tag == 0xFFFE && f.len() >= 26 {
+        tag = u16::from_le_bytes([f[24], f[25]]); // WAVE_FORMAT_EXTENSIBLE sub-format
+    }
+    let encoding = match (tag, bits) {
+        (1, 8..=32) => Encoding::Int { bits, big_endian: false },
+        (3, 32) => Encoding::Float32 { big_endian: false },
+        _ => return Err(format!("unsupported WAV encoding (format {}, {} bits)", tag, bits)),
+    };
+    if bits == 8 {
+        return Err("8-bit WAV is not supported".into());
+    }
+    let layout = PcmLayout { data_offset: offset, frames: 0, channels, rate, encoding };
+    let frames = size / layout.bytes_per_frame().max(1);
+    Ok(PcmLayout { frames, ..layout })
+}
+
+fn aiff_layout(file: &mut File) -> Result<PcmLayout, String> {
+    let (mut comm, mut ssnd) = (None, None);
+    loop {
+        let mut h = [0u8; 8];
+        if file.read_exact(&mut h).is_err() {
+            break;
+        }
+        let size = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as u64;
+        let pos = file.stream_position().map_err(|e| e.to_string())?;
+        match &h[..4] {
+            b"COMM" => {
+                let mut c = vec![0u8; size.min(64) as usize];
+                file.read_exact(&mut c).map_err(|e| e.to_string())?;
+                comm = Some(c);
+            }
+            b"SSND" => {
+                let mut o = [0u8; 4];
+                file.read_exact(&mut o).map_err(|e| e.to_string())?;
+                ssnd = Some(pos + 8 + u32::from_be_bytes(o) as u64);
+            }
+            _ => {}
+        }
+        file.seek(SeekFrom::Start(pos + size + size % 2)).map_err(|e| e.to_string())?;
+        if comm.is_some() && ssnd.is_some() {
+            break;
+        }
+    }
+    let c = comm.ok_or("AIFF without a COMM chunk")?;
+    let offset = ssnd.ok_or("AIFF without sound data")?;
+    let channels = u16::from_be_bytes([c[0], c[1]]);
+    let frames = u32::from_be_bytes([c[2], c[3], c[4], c[5]]) as u64;
+    let bits = u16::from_be_bytes([c[6], c[7]]);
+    let rate = extended_to_f64(&c[8..18]) as u32;
+    let compression = if c.len() >= 22 { &c[18..22] } else { b"NONE" };
+    let encoding = match compression {
+        b"NONE" | b"twos" => Encoding::Int { bits, big_endian: true },
+        b"sowt" => Encoding::Int { bits, big_endian: false },
+        b"fl32" | b"FL32" => Encoding::Float32 { big_endian: true },
+        _ => return Err("compressed AIFF".into()),
+    };
+    Ok(PcmLayout { data_offset: offset, frames, channels, rate, encoding })
+}
+
+/// 80-bit IEEE extended (AIFF sample rates).
+fn extended_to_f64(b: &[u8]) -> f64 {
+    let exponent = (((b[0] & 0x7f) as i32) << 8 | b[1] as i32) - 16383;
+    let mantissa = u64::from_be_bytes([b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]]);
+    let value = mantissa as f64 * 2f64.powi(exponent - 63);
+    if b[0] & 0x80 != 0 {
+        -value
+    } else {
+        value
+    }
+}
+
+fn caf_layout(file: &mut File) -> Result<PcmLayout, String> {
+    // 'caff' + version + flags already read (8 bytes) plus 4 more: rewind to 8.
+    file.seek(SeekFrom::Start(8)).map_err(|e| e.to_string())?;
+    let mut desc = None;
+    let mut data = None;
+    loop {
+        let mut h = [0u8; 12];
+        if file.read_exact(&mut h).is_err() {
+            break;
+        }
+        let size = i64::from_be_bytes([h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11]]);
+        let pos = file.stream_position().map_err(|e| e.to_string())?;
+        match &h[..4] {
+            b"desc" => {
+                let mut d = [0u8; 32];
+                file.read_exact(&mut d).map_err(|e| e.to_string())?;
+                desc = Some(d);
+            }
+            b"data" => {
+                let len = if size < 0 { None } else { Some(size as u64 - 4) };
+                data = Some((pos + 4, len));
+                break;
+            }
+            _ => {}
+        }
+        if size < 0 {
+            break;
+        }
+        file.seek(SeekFrom::Start(pos + size as u64)).map_err(|e| e.to_string())?;
+    }
+    let d = desc.ok_or("CAF without a desc chunk")?;
+    let (offset, len) = data.ok_or("CAF without a data chunk")?;
+    let rate = f64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]) as u32;
+    if &d[8..12] != b"lpcm" {
+        return Err("compressed CAF".into());
+    }
+    let flags = u32::from_be_bytes([d[12], d[13], d[14], d[15]]);
+    let channels = u32::from_be_bytes([d[24], d[25], d[26], d[27]]) as u16;
+    let bits = u32::from_be_bytes([d[28], d[29], d[30], d[31]]) as u16;
+    let (float, little) = (flags & 1 != 0, flags & 2 != 0);
+    let encoding = if float && bits == 32 {
+        Encoding::Float32 { big_endian: !little }
+    } else if !float {
+        Encoding::Int { bits, big_endian: !little }
+    } else {
+        return Err("64-bit float CAF".into());
+    };
+    let layout = PcmLayout { data_offset: offset, frames: 0, channels, rate, encoding };
+    let total = match len {
+        Some(l) => l,
+        None => file.metadata().map(|m| m.len()).unwrap_or(0).saturating_sub(offset),
+    };
+    let frames = total / layout.bytes_per_frame().max(1);
+    Ok(PcmLayout { frames, ..layout })
+}
+
+/// Decode any format macOS understands to a cached 16-bit WAV.
+fn convert_with_afconvert(path: &Path) -> Result<PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    if let Ok(m) = std::fs::metadata(path).and_then(|m| m.modified()) {
+        m.hash(&mut hasher);
+    }
+    let dir = std::env::temp_dir().join("salt-sample-cache");
+    let out = dir.join(format!("{:016x}.wav", hasher.finish()));
+    if out.exists() {
+        return Ok(out);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let status =
+        std::process::Command::new("afconvert").args(["-f", "WAVE", "-d", "LEI16"]).arg(path).arg(&out).status().map_err(|_| {
+            format!("'{}' is not WAV, AIFF or uncompressed CAF, and afconvert (macOS) is not available to convert it", path.display())
+        })?;
+    if !status.success() {
+        return Err(format!("could not decode '{}'", path.display()));
+    }
+    Ok(out)
+}
+
+/// Read a zone's slice of a file, at most `limit` seconds of it. Also returns
+/// whether that is the whole slice (or the longest kept).
+fn zone_from_file(path: &Path, start: u64, end: Option<u64>, limit: Option<f64>) -> Result<(Vec<f32>, u32, bool), String> {
+    let limit = limit.unwrap_or(MAX_ZONE_SECONDS).min(MAX_ZONE_SECONDS);
+    let (mut audio, rate) = read_audio_limited(path, start, end, Some(limit))?;
+    let max = (MAX_ZONE_SECONDS * rate as f64) as usize;
+    let wanted = (limit * rate as f64) as usize;
+    let complete = audio.len() < wanted || limit >= MAX_ZONE_SECONDS;
+    if audio.len() >= max {
+        audio.truncate(max);
+        let fade = (rate as usize / 5).min(audio.len());
+        let n = audio.len();
+        for k in 0..fade {
+            audio[n - fade + k] *= 1.0 - k as f32 / fade as f32;
+        }
+    }
+    Ok((audio, rate, complete))
+}
+
+/// Up to `limit` seconds of raw 16-bit mono frames `start..end` at byte `offset`.
+fn raw16_slice(path: &Path, offset: u64, start: u64, end: u64, rate: u32, limit: f64) -> Result<(Vec<f32>, u32, bool), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let limit = limit.min(MAX_ZONE_SECONDS);
+    let wanted = (limit * rate as f64).ceil() as u64;
+    let frames = (end.saturating_sub(start)).min(wanted);
+    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    file.seek(SeekFrom::Start(offset + start * 2)).map_err(|e| e.to_string())?;
+    let mut bytes = vec![0u8; frames as usize * 2];
+    file.read_exact(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let mut audio: Vec<f32> = bytes.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+    let max = (MAX_ZONE_SECONDS * rate as f64) as usize;
+    let complete = start + frames >= end || limit >= MAX_ZONE_SECONDS;
+    if audio.len() >= max {
+        audio.truncate(max);
+        let fade = (rate as usize / 5).min(audio.len());
+        let n = audio.len();
+        for k in 0..fade {
+            audio[n - fade + k] *= 1.0 - k as f32 / fade as f32;
+        }
+    }
+    Ok((audio, rate, complete))
+}
+
+/// Up to `limit` seconds of an Ogg Vorbis stream (an SF3 sample): `length` bytes
+/// at byte `offset` of `path`, decoded in memory.
+fn ogg_vorbis_slice(path: &Path, offset: u64, length: u64, limit: f64) -> Result<(Vec<f32>, u32, bool), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(length).read_to_end(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let limit = limit.min(MAX_ZONE_SECONDS);
+    let (mut audio, rate, ended) =
+        decode_ogg_vorbis(&bytes, limit).map_err(|e| format!("cannot decode a compressed sample in '{}': {}", path.display(), e))?;
+    let complete = ended || limit >= MAX_ZONE_SECONDS;
+    let max = (MAX_ZONE_SECONDS * rate as f64) as usize;
+    if audio.len() >= max {
+        audio.truncate(max);
+        let fade = (rate as usize / 5).min(audio.len());
+        let n = audio.len();
+        for k in 0..fade {
+            audio[n - fade + k] *= 1.0 - k as f32 / fade as f32;
+        }
+    }
+    Ok((audio, rate, complete))
+}
+
+/// Decode an Ogg Vorbis stream to mono (channels averaged), stopping once `seconds`
+/// are decoded. Returns the audio, its rate, and whether the stream ended.
+pub(crate) fn decode_ogg_vorbis(bytes: &[u8], seconds: f64) -> Result<(Vec<f32>, u32, bool), String> {
+    if !bytes.starts_with(b"OggS") {
+        return Err("not an Ogg Vorbis stream".to_string());
+    }
+    let mut reader = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let rate = reader.ident_hdr.audio_sample_rate;
+    if rate == 0 {
+        return Err("the stream has no sample rate".to_string());
+    }
+    let wanted = (seconds.max(0.0) * rate as f64).ceil() as usize;
+    let mut audio: Vec<f32> = Vec::new();
+    loop {
+        if audio.len() >= wanted {
+            return Ok((audio, rate, false));
+        }
+        let packet: Vec<Vec<f32>> = match reader.read_dec_packet_generic() {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                // The last page's granule position is the stream's length (the
+                // decoder trims to it only when the stream spans several pages).
+                if let Some(total) = ogg_last_granule(bytes) {
+                    audio.truncate(total as usize);
+                }
+                return Ok((audio, rate, true));
+            }
+            // A damaged tail: keep what decoded.
+            Err(_) if !audio.is_empty() => return Ok((audio, rate, true)),
+            Err(e) => return Err(e.to_string()),
+        };
+        let count = packet.len().max(1) as f32;
+        let frames = packet.iter().map(|c| c.len()).min().unwrap_or(0);
+        audio.extend((0..frames).map(|i| packet.iter().map(|c| c[i]).sum::<f32>() / count));
+    }
+}
+
+/// The granule position (for Vorbis: frames decoded) of an Ogg stream's last page.
+fn ogg_last_granule(bytes: &[u8]) -> Option<u64> {
+    let mut at = 0;
+    let mut last = None;
+    while at + 27 <= bytes.len() && &bytes[at..at + 4] == b"OggS" {
+        let segments = bytes[at + 26] as usize;
+        let table = bytes.get(at + 27..at + 27 + segments)?;
+        let granule = i64::from_le_bytes(bytes[at + 6..at + 14].try_into().ok()?);
+        if granule >= 0 {
+            last = Some(granule as u64);
+        }
+        at += 27 + segments + table.iter().map(|&s| s as usize).sum::<usize>();
+    }
+    last
+}
+
+// ---- folders of samples ----------------------------------------------------------
+
+const AUDIO_EXTENSIONS: [&str; 7] = ["wav", "aif", "aiff", "caf", "flac", "mp3", "m4a"];
+
+fn load_folder(dir: &Path) -> Result<Vec<Zone>, String> {
+    let mut found: Vec<(i32, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        if let Some(root) = note_in_name(&path.file_stem().unwrap_or_default().to_string_lossy()) {
+            found.push((root, path));
+        }
+    }
+    found.sort();
+    found.dedup_by_key(|(root, _)| *root);
+    if found.is_empty() {
+        return Err(format!("no samples named by note in '{}' (expected names like 'Piano C4.wav' or '60.wav')", dir.display()));
+    }
+    let roots: Vec<i32> = found.iter().map(|(r, _)| *r).collect();
+    let mut zones = Vec::new();
+    for (k, (root, path)) in found.iter().enumerate() {
+        let lo = if k == 0 { 0 } else { (roots[k - 1] + root) / 2 + 1 };
+        let hi = if k + 1 == roots.len() { 127 } else { (root + roots[k + 1]) / 2 };
+        zones.push(Zone {
+            root: *root,
+            lo,
+            hi,
+            fine_cents: 0.0,
+            gain: 1.0,
+            data: ZoneAudio::lazy(path.clone(), 0, None),
+            looping: None,
+            pitched: true,
+            lovel: 0,
+            hivel: 127,
+            release: None,
+            shape: None,
+        });
+    }
+    Ok(zones)
+}
+
+// ---- SFZ -------------------------------------------------------------------------
+
+/// Expand `#include "file"` (relative to the top-level file's folder) and
+/// `#define $NAME value` (substituted in everything after it).
+fn preprocess_sfz(path: &Path, root: &Path, defines: &mut Vec<(String, String)>, depth: usize) -> Result<String, String> {
+    if depth > 16 {
+        return Err(format!("'{}': #include nests too deeply", path.display()));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let mut out = String::new();
+    for raw in text.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix("#define") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+                defines.retain(|(n, _)| n != name);
+                defines.push((name.to_string(), value.trim().to_string()));
+                // longest names first, so $VEL10 is not replaced as $VEL1 + "0"
+                defines.sort_by_key(|d| std::cmp::Reverse(d.0.len()));
+            }
+            continue;
+        }
+        // `#include "file"` may appear anywhere in a line (Salamander writes
+        // `<group> #include "vel_01.txt" lovel=1 hivel=26 #include "region.txt"`);
+        // expand them in order so each file's #defines apply to what follows.
+        let mut rest = line;
+        while let Some(at) = rest.find("#include") {
+            let before = &rest[..at];
+            if !before.trim().is_empty() {
+                out.push_str(&expand_defines(before, defines));
+                out.push('\n');
+            }
+            let after = rest[at + "#include".len()..].trim_start();
+            let (file, remainder) = match after.strip_prefix('"').and_then(|a| a.find('"').map(|end| (&a[..end], &a[end + 1..]))) {
+                Some(found) => found,
+                None => {
+                    // unquoted: up to the next space
+                    let end = after.find(char::is_whitespace).unwrap_or(after.len());
+                    (&after[..end], &after[end..])
+                }
+            };
+            let file = expand_defines(&file.replace('\\', "/"), defines);
+            out.push_str(&preprocess_sfz(&root.join(file.trim()), root, defines, depth + 1)?);
+            out.push('\n');
+            rest = remainder;
+        }
+        if !rest.trim().is_empty() {
+            out.push_str(&expand_defines(rest, defines));
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+fn expand_defines(text: &str, defines: &[(String, String)]) -> String {
+    let mut expanded = text.to_string();
+    if expanded.contains('$') {
+        for (name, value) in defines {
+            expanded = expanded.replace(name.as_str(), value);
+        }
+    }
+    expanded
+}
+
+fn load_sfz(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
+    let base = path.parent().unwrap_or(Path::new("."));
+    let text = preprocess_sfz(path, base, &mut Vec::new(), 0)?;
+    let mut control: HashMap<String, String> = HashMap::new();
+    let mut global: HashMap<String, String> = HashMap::new();
+    let mut master: HashMap<String, String> = HashMap::new();
+    let mut group: HashMap<String, String> = HashMap::new();
+    let mut regions: Vec<HashMap<String, String>> = Vec::new();
+    let mut current: Option<HashMap<String, String>> = None;
+    let mut header = String::new();
+
+    let flush = |current: &mut Option<HashMap<String, String>>, regions: &mut Vec<HashMap<String, String>>| {
+        if let Some(r) = current.take() {
+            regions.push(r);
+        }
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.split("//").next().unwrap_or("");
+        let mut rest = line.trim();
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix('<') {
+                let close = after.find('>').ok_or("unclosed <header> in SFZ")?;
+                header = after[..close].to_string();
+                rest = after[close + 1..].trim_start();
+                flush(&mut current, &mut regions);
+                match header.as_str() {
+                    "group" => group.clear(),
+                    "master" => {
+                        master.clear();
+                        group.clear()
+                    }
+                    "global" => {
+                        global.clear();
+                        master.clear();
+                        group.clear()
+                    }
+                    "region" => {
+                        let mut r = global.clone();
+                        r.extend(master.clone());
+                        r.extend(group.clone());
+                        // default_path can change between <control> headers: keep the one in effect here
+                        if let Some(dp) = control.get("default_path") {
+                            r.entry("default_path".to_string()).or_insert_with(|| dp.clone());
+                        }
+                        current = Some(r);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let eq = match rest.find('=') {
+                Some(e) => e,
+                None => break,
+            };
+            let key = rest[..eq].trim().to_string();
+            let after = &rest[eq + 1..];
+            // A value runs to the next `name=` or `<header>`; sample paths may contain spaces.
+            let mut end = after.len();
+            for (i, _) in after.char_indices() {
+                let tail = &after[i..];
+                if tail.starts_with('<') && i > 0 {
+                    end = i;
+                    break;
+                }
+                if i > 0 && after.as_bytes()[i - 1] == b' ' {
+                    let word_end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(tail.len());
+                    if word_end > 0 && tail[word_end..].starts_with('=') {
+                        end = i;
+                        break;
+                    }
+                }
+            }
+            let value = after[..end].trim().to_string();
+            rest = after[end..].trim_start();
+            match (header.as_str(), current.as_mut()) {
+                ("region", Some(r)) => {
+                    r.insert(key, value);
+                }
+                ("control", _) => {
+                    control.insert(key, value);
+                }
+                ("global", _) => {
+                    global.insert(key, value);
+                }
+                ("master", _) => {
+                    master.insert(key, value);
+                }
+                ("group", _) => {
+                    group.insert(key, value);
+                }
+                _ => {}
+            }
+        }
+    }
+    flush(&mut current, &mut regions);
+
+    // Many libraries are written on Windows: `Strings\\Violin\\` means `Strings/Violin/`.
+    let fallback_path = control.get("default_path").cloned().unwrap_or_default();
+    let note = |r: &HashMap<String, String>, k: &str| r.get(k).and_then(|v| parse_note_name(v));
+    let number = |r: &HashMap<String, String>, k: &str| r.get(k).and_then(|v| v.trim().parse::<f64>().ok());
+    // Layers that only sound with a controller raised (sustain pedal down,
+    // string resonance, hammer or pedal noise) are not part of a plain note.
+    // If that leaves nothing (an organ whose stops are all controllers that
+    // start at 0), take the first layer for each key instead.
+    let gated =
+        |r: &HashMap<String, String>| r.iter().any(|(k, v)| k.starts_with("locc") && v.trim().parse::<f64>().is_ok_and(|x| x > 0.0));
+    let playable = |r: &&HashMap<String, String>| {
+        !r.get("trigger").is_some_and(|t| t != "attack" && t != "first")
+            && selection.plays(number(r, "lovel").unwrap_or(0.0) as u8, number(r, "hivel").unwrap_or(127.0) as u8)
+            && r.contains_key("sample")
+    };
+    let respect_controllers = regions.iter().filter(playable).any(|r| !gated(r));
+    let mut zones = Vec::new();
+    let mut seen_ranges = Vec::new();
+    for r in &regions {
+        if r.get("trigger").is_some_and(|t| t != "attack" && t != "first") {
+            continue; // release / legato triggers
+        }
+        let lovel = number(r, "lovel").unwrap_or(0.0) as u8;
+        let hivel = number(r, "hivel").unwrap_or(127.0) as u8;
+        if !selection.plays(lovel, hivel) {
+            continue;
+        }
+        if respect_controllers && gated(r) {
+            continue;
+        }
+        let Some(sample) = r.get("sample") else { continue };
+        let key = note(r, "key");
+        let lo = note(r, "lokey").or(key).unwrap_or(0);
+        let hi = note(r, "hikey").or(key).unwrap_or(127);
+        if !selection.wants(lo, hi) || seen_ranges.iter().filter(|r| **r == (lo, hi, lovel, hivel)).count() >= selection.per_range {
+            continue; // round robins beyond what was asked for
+        }
+        // `transpose` plays the sample N semitones higher: the same as a lower root.
+        let transpose = number(r, "transpose").unwrap_or(0.0) as i32;
+        let root = note(r, "pitch_keycenter").or(key).unwrap_or(60) - transpose;
+        let default_path = r.get("default_path").unwrap_or(&fallback_path).replace('\\', "/");
+        let file = base.join(&default_path).join(sample.replace('\\', "/"));
+        let start = number(r, "offset").unwrap_or(0.0) as u64;
+        let end = number(r, "end").map(|e| e as u64 + 1);
+        if !file.exists() {
+            return Err(format!("the sample '{}' was not found", file.display()));
+        }
+        let loop_start = number(r, "loop_start").or_else(|| number(r, "loopstart"));
+        let loop_end = number(r, "loop_end").or_else(|| number(r, "loopend"));
+        let looping = match (r.get("loop_mode").or_else(|| r.get("loopmode")).map(|s| s.as_str()), loop_start, loop_end) {
+            (Some("loop_continuous" | "loop_sustain"), Some(a), Some(b)) if b > a => {
+                // Checked against the audio's length when it is read (render ignores a loop past the end).
+                Some(((a as u64).saturating_sub(start) as usize, (b as u64).saturating_sub(start) as usize))
+            }
+            _ => None,
+        };
+        let gain = 10f32.powf(number(r, "volume").unwrap_or(0.0) as f32 / 20.0);
+        let pitched = number(r, "pitch_keytrack") != Some(0.0);
+        seen_ranges.push((lo, hi, lovel, hivel));
+        zones.push(Zone {
+            root,
+            lo,
+            hi,
+            fine_cents: -number(r, "tune").unwrap_or(0.0),
+            gain,
+            data: ZoneAudio::lazy(file, start, end),
+            looping,
+            pitched,
+            lovel,
+            hivel,
+            release: number(r, "ampeg_release").map(|v| v as f32),
+            shape: None,
+        });
+    }
+    Ok(zones)
+}
+
+// ---- Logic / EXS24 -----------------------------------------------------------------
+
+struct ExsGroup {
+    volume: i8,
+    vel_lo: u8,
+    vel_hi: u8,
+    /// Selected by a controller range (e.g. sustain pedal); usable when the controller is at rest.
+    at_rest: bool,
+    /// Plays when a key is let go (string and key noises, pedal resonance): not a note.
+    release: bool,
+    /// A playing technique other than the normal one (tapped, muted, a whole chord,
+    /// slides, harmonics, noises), told apart by its name.
+    articulation: bool,
+}
+
+/// Groups that are not notes but what happens around them: key-off and release
+/// noises, pedal noise, sympathetic resonance.
+fn is_release_group(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["key off", "keyoff", "release", "note off", "pedal", "sympath", "resonan", "noise"].iter().any(|w| n.contains(w))
+}
+
+/// Group names of playing techniques other than the plain note.
+fn is_articulation(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["tap", "mute", "chord", "slide", "harmonic", "harm ", "noise", "fx", "scrape", "squeak", "bend", "dead", "ghost", "stroke"]
+        .iter()
+        .any(|w| n.contains(w))
+        || (name.contains('_') && name.split('_').any(|t| LOGIC_TECHNIQUE_CODES.contains(&t)))
+}
+
+/// Short codes Logic's Studio instruments use in group names ("PBs_OF_DN_in_NO"):
+/// dead notes, harmonics, short and long slides, hammer-ons, pull-offs, release and
+/// fret noises, pickup hits. Matched as whole `_`-separated fields, case and all
+/// (so a horn group "HO-4L_nA_sus_f" is not a hammer-on).
+const LOGIC_TECHNIQUE_CODES: [&str; 13] = ["DN", "DNH", "NH", "SSld", "LSld", "HO", "PO", "RL", "RT", "FN", "PUH", "ON", "Sld"];
+
+/// Parse an EXS instrument. Layout (reverse engineered): a list of chunks,
+/// each an 84-byte header (u32 signature whose high byte's low nibble is the
+/// kind: 0 instrument, 1 zone, 2 group, 3 sample; u32 size; u32 id; u32;
+/// 4-byte magic "TBOS"/"JBOS" (little-endian) or "SOBT" (big-endian); 64-byte
+/// name) followed by `size` bytes of data. A set 0x80 bit in the signature's
+/// high byte flags a size field with 0x8000 set.
+fn load_exs(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
+    let b = std::fs::read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    if b.len() < 84 || !matches!(&b[16..20], b"TBOS" | b"JBOS" | b"SOBT") {
+        return Err(format!("'{}' is not an EXS instrument this version understands", path.display()));
+    }
+    let big = &b[16..20] == b"SOBT";
+    let u32_at = |o: usize| -> u32 {
+        let a = [b[o], b[o + 1], b[o + 2], b[o + 3]];
+        if big {
+            u32::from_be_bytes(a)
+        } else {
+            u32::from_le_bytes(a)
+        }
+    };
+    let c_string = |o: usize, len: usize| -> String {
+        let s = &b[o..(o + len).min(b.len())];
+        String::from_utf8_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())]).to_string()
+    };
+
+    struct RawZone {
+        key: i32,
+        fine: i8,
+        volume: i8,
+        lo: i32,
+        hi: i32,
+        vel_lo: u8,
+        vel_hi: u8,
+        start: u64,
+        end: u64,
+        loop_start: u64,
+        loop_end: u64,
+        loop_on: bool,
+        pitched: bool,
+        group: i32,
+        sample: i32,
+    }
+    let (mut zones, mut groups, mut samples) = (Vec::new(), Vec::new(), Vec::new());
+    let mut i = 0usize;
+    while i + 84 <= b.len() {
+        let signature = u32_at(i);
+        let mut size = u32_at(i + 4) as usize;
+        if (signature >> 24) & 0x80 != 0 {
+            size &= 0x7fff;
+        }
+        let kind = (signature >> 24) & 0x0f;
+        let d = i + 84;
+        if d + size > b.len() {
+            break;
+        }
+        match kind {
+            1 if size >= 96 => {
+                let opts = b[d];
+                let velocity_range = opts & 0x08 != 0;
+                zones.push(RawZone {
+                    // Byte 80 is a coarse tune in semitones (Logic 11's instruments keep
+                    // the root at C4 and tune each zone to its recorded pitch with it).
+                    key: b[d + 1] as i32 - if size > 80 { b[d + 80] as i8 as i32 } else { 0 },
+                    fine: b[d + 2] as i8,
+                    volume: b[d + 4] as i8,
+                    lo: b[d + 6] as i32,
+                    hi: b[d + 7] as i32,
+                    vel_lo: if velocity_range { b[d + 9] } else { 0 },
+                    vel_hi: if velocity_range { b[d + 10] } else { 127 },
+                    start: u32_at(d + 12) as u64,
+                    end: u32_at(d + 16) as u64,
+                    loop_start: u32_at(d + 20) as u64,
+                    loop_end: u32_at(d + 24) as u64,
+                    loop_on: b[d + 33] & 1 != 0,
+                    pitched: opts & 0x02 == 0,
+                    group: u32_at(d + 88) as i32,
+                    sample: u32_at(d + 92) as i32,
+                });
+            }
+            2 => {
+                let select = if size >= 88 { [b[d + 84], b[d + 86]] } else { [0, 0] };
+                let name = c_string(i + 20, 64);
+                groups.push(ExsGroup {
+                    articulation: is_articulation(&name),
+                    volume: b[d] as i8,
+                    vel_lo: if size > 6 { b[d + 5] } else { 0 },
+                    vel_hi: if size > 6 { b[d + 6] } else { 127 },
+                    at_rest: select[0] == 0 || select[1] == 0,
+                    release: (size > 3 && b[d + 3] & 0x10 != 0) || is_release_group(&name),
+                });
+            }
+            3 => {
+                let name = c_string(i + 20, 64);
+                let dir = if size >= 80 + 256 { c_string(d + 80, 256) } else { String::new() };
+                let long_name = if size > 336 { c_string(d + 336, 256) } else { String::new() };
+                samples.push((dir, if long_name.is_empty() { name } else { long_name }));
+            }
+            _ => {}
+        }
+        i = d + size;
+    }
+    if zones.is_empty() {
+        return Err(format!("no zones found in '{}'", path.display()));
+    }
+
+    // Resolve sample files.
+    let resolved: Vec<Option<PathBuf>> = samples.iter().map(|(dir, name)| resolve_sample(path, dir, name)).collect();
+
+    // Region boundaries per sample, to cap a zone at the next zone's start.
+    let mut starts: HashMap<i32, Vec<u64>> = HashMap::new();
+    for z in &zones {
+        starts.entry(z.sample).or_default().push(z.start);
+    }
+    for v in starts.values_mut() {
+        v.sort();
+        v.dedup();
+    }
+
+    let mut out = Vec::new();
+    // When an instrument has plain groups, its other playing techniques stay out.
+    // Not for drum kits (asked for by key): their ghost notes and muted hats are hits.
+    // Only groups that hold zones count (instruments carry empty leftover groups).
+    let used: std::collections::HashSet<i32> = zones.iter().map(|z| z.group).collect();
+    let plain_groups =
+        selection.keys.is_none() && groups.iter().enumerate().any(|(i, g)| used.contains(&(i as i32)) && !g.articulation && !g.release);
+    let mut seen: Vec<(i32, i32, u8, u8)> = Vec::new();
+    let mut missing = None;
+    // Where several zones cover the same keys and velocities, the most complete
+    // recording comes first: Logic's Studio instruments keep a short attack layer
+    // (played on top by their own engine) beside the whole note.
+    let length = |z: &RawZone| z.end.max(if z.loop_on { z.loop_end } else { 0 }).saturating_sub(z.start);
+    zones.sort_by_key(|z| std::cmp::Reverse(length(z)));
+    let group_plays =
+        |g: i32| groups.get(g as usize).filter(|_| g >= 0).is_none_or(|g| g.at_rest && !g.release && !(g.articulation && plain_groups));
+    // A group of fragments (a typical recording under a third as long as the whole
+    // notes in another group) is a layer that the instrument's engine stacks on the
+    // note, not a note: leave it out of melodic instruments.
+    let mut lengths: HashMap<i32, Vec<u64>> = HashMap::new();
+    for z in zones.iter().filter(|z| group_plays(z.group) && z.pitched) {
+        lengths.entry(z.group).or_default().push(length(z));
+    }
+    let typical: HashMap<i32, u64> = lengths
+        .into_iter()
+        .map(|(g, mut v)| {
+            v.sort();
+            (g, v[v.len() / 2])
+        })
+        .collect();
+    let longest = typical.values().copied().max().unwrap_or(0);
+    let fragment = |g: i32| selection.keys.is_none() && typical.len() > 1 && typical.get(&g).is_some_and(|t| t * 3 < longest);
+    for z in &zones {
+        if fragment(z.group) {
+            continue;
+        }
+        let group = groups.get(z.group as usize).filter(|_| z.group >= 0);
+        let (g_lo, g_hi, g_vol, g_ok) = group
+            .map_or((0, 127, 0, true), |g| (g.vel_lo, g.vel_hi, g.volume, g.at_rest && !g.release && !(g.articulation && plain_groups)));
+        // The zone plays where its own and its group's velocity ranges overlap.
+        let (lovel, hivel) = (z.vel_lo.max(g_lo), z.vel_hi.min(g_hi));
+        if !g_ok || lovel > hivel || !selection.plays(lovel, hivel) {
+            continue;
+        }
+        if !selection.wants(z.lo, z.hi) || seen.iter().filter(|r| **r == (z.lo, z.hi, lovel, hivel)).count() >= selection.per_range {
+            continue; // round robins and duplicate layers beyond what was asked for
+        }
+        let Some(Some(file)) = resolved.get(z.sample as usize) else {
+            missing = samples.get(z.sample as usize).map(|(_, n)| n.clone());
+            continue;
+        };
+        // In Logic's consolidated files the sample keeps ringing past `end`, up to
+        // the loop end; never run into the next zone's audio.
+        let mut end = z.end.max(if z.loop_end > z.start { z.loop_end } else { 0 });
+        if let Some(next) = starts.get(&z.sample).and_then(|v| v.iter().find(|s| **s > z.start)) {
+            end = end.min(*next);
+        }
+        if end <= z.start {
+            continue;
+        }
+        let looping = (z.loop_on && z.start <= z.loop_start && z.loop_start + 1000 < z.loop_end && z.loop_end <= end)
+            .then(|| ((z.loop_start - z.start) as usize, (z.loop_end - z.start) as usize));
+        seen.push((z.lo, z.hi, lovel, hivel));
+        // A zone on one key marked "pitch off" holds a recording of that key: play it
+        // as a note (with length and release), not as a drum hit. Drum kits load
+        // through load_kit and are not affected.
+        let (root, pitched) = if z.lo == z.hi && !z.pitched { (z.lo, true) } else { (z.key, z.pitched) };
+        // In a melodic instrument, a "pitch off" zone across many keys is a noise
+        // (fret squeak, pickup thump), not a note: leave it out when there are notes.
+        if !pitched && plain_groups && z.hi - z.lo > 2 {
+            continue;
+        }
+        out.push(Zone {
+            root,
+            lo: z.lo,
+            hi: z.hi,
+            fine_cents: -(z.fine as f64),
+            gain: 10f32.powf((z.volume as f32 + g_vol as f32) / 20.0),
+            data: ZoneAudio::lazy(file.clone(), z.start, Some(end)),
+            looping,
+            pitched,
+            lovel,
+            hivel,
+            release: None,
+            shape: None,
+        });
+    }
+    if out.is_empty() {
+        return Err(match missing {
+            Some(name) => format!("the sample file '{}' used by '{}' was not found", name, path.display()),
+            None => format!("no zones of '{}' play at velocity {:?}", path.display(), selection.velocities),
+        });
+    }
+    if selection.keys.is_none() {
+        retune_string_blocks(&mut out);
+    }
+    Ok(out)
+}
+
+/// Logic's Studio Bass (and guitars) lay each string out in its own block of keys,
+/// whole octaves away from where the notes sound (its engine picks the string), with
+/// gaps between the blocks. Find such blocks and move each to the pitch its
+/// recordings actually have, measured on one note per block. Other instruments
+/// (one block, or keys already at pitch) are left as they are.
+fn retune_string_blocks(zones: &mut [Zone]) {
+    let mut ranges: Vec<(i32, i32)> = zones.iter().filter(|z| z.pitched).map(|z| (z.lo, z.hi)).collect();
+    ranges.sort();
+    ranges.dedup();
+    // Blocks: runs of key ranges with gaps of more than four keys between them.
+    let mut blocks: Vec<(i32, i32)> = Vec::new();
+    for (lo, hi) in ranges {
+        match blocks.last_mut() {
+            Some(b) if lo - b.1 <= 4 => b.1 = b.1.max(hi),
+            _ => blocks.push((lo, hi)),
+        }
+    }
+    if blocks.len() < 2 {
+        return;
+    }
+    for (lo, hi) in blocks {
+        let middle = (lo + hi) / 2;
+        let probe = zones
+            .iter()
+            .filter(|z| z.pitched && lo <= z.lo && z.hi <= hi && (z.lovel..=z.hivel).contains(&DEFAULT_VELOCITY))
+            .min_by_key(|z| (z.root - middle).abs())
+            .or_else(|| zones.iter().filter(|z| z.pitched && lo <= z.lo && z.hi <= hi).min_by_key(|z| (z.root - middle).abs()));
+        let Some(probe) = probe else { continue };
+        let (audio, rate) = probe.data.get(1.0);
+        probe.data.unload();
+        let Some(sounding) = measured_midi(&audio, rate) else { continue };
+        let octaves = ((sounding - probe.root as f64) / 12.0).round() as i32;
+        if octaves == 0 {
+            continue;
+        }
+        for z in zones.iter_mut().filter(|z| lo <= z.lo && z.hi <= hi) {
+            z.root += 12 * octaves;
+            z.lo += 12 * octaves;
+            z.hi += 12 * octaves;
+        }
+    }
+}
+
+/// The pitch of a recording (as a fractional MIDI note), from the autocorrelation of
+/// a stretch well into the note (past the attack, and past the quiet start of a
+/// recording that is only a note's body). None when it has no clear pitch.
+fn measured_midi(audio: &[i16], rate: u32) -> Option<f64> {
+    let sr = rate as f64;
+    let (min_lag, max_lag) = ((sr / 1500.0) as usize, (sr / 35.0) as usize);
+    let n = (0.15 * sr) as usize;
+    let start = ((0.3 * sr) as usize).min(audio.len().saturating_sub(n + max_lag + 1));
+    if audio.len() < start + n + max_lag + 1 {
+        return None;
+    }
+    // Differences, not samples: rumble and hum below the note weigh much less.
+    let x: Vec<f64> = audio[start..start + n + max_lag + 1].windows(2).map(|w| w[1] as f64 - w[0] as f64).collect();
+    let energy: f64 = x[..n].iter().map(|v| v * v).sum::<f64>().max(1e-9);
+    let corr = |lag: usize| (0..n).map(|k| x[k] * x[k + lag]).sum::<f64>() / energy;
+    let values: Vec<f64> = (min_lag..max_lag).map(corr).collect();
+    let best = values.iter().cloned().fold(f64::MIN, f64::max);
+    if best < 0.5 {
+        return None;
+    }
+    // The first peak close to the best one (not a multiple of the period).
+    let index = values
+        .iter()
+        .enumerate()
+        .find(|(i, v)| **v > 0.9 * best && *i > 0 && *i + 1 < values.len() && **v >= values[i - 1] && **v >= values[i + 1])
+        .map(|(i, _)| i)?;
+    let lag = (min_lag + index) as f64;
+    Some(69.0 + 12.0 * (sr / lag / 440.0).log2())
+}
+
+/// Find an EXS sample: the stored folder, next to the instrument, or in the
+/// usual Logic sample folders.
+fn resolve_sample(instrument: &Path, dir: &str, name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    // An instrument in a Logic library bundle uses that bundle's samples: an older
+    // library elsewhere can hold a different file with the same name.
+    for bundle in crate::setup::logic_bundles() {
+        if instrument.starts_with(&bundle) {
+            if let Some(found) = find_file(&bundle.join("Samples"), name, 6) {
+                return Some(found);
+            }
+        }
+    }
+    let direct = Path::new(dir).join(name);
+    if !dir.is_empty() && direct.is_file() {
+        return Some(direct);
+    }
+    let beside = instrument.with_file_name(name);
+    if beside.is_file() {
+        return Some(beside);
+    }
+    let home = crate::setup::home().to_string_lossy().into_owned();
+    let mut roots = crate::setup::logic_sample_folders();
+    roots.push(PathBuf::from(&home).join("Music/Audio Music Apps/Sampler Instruments"));
+    roots.push(instrument.parent().map(Path::to_path_buf).unwrap_or_default());
+    roots.iter().find_map(|root| find_file(root, name, 6))
+}
+
+fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            subdirs.push(p);
+        } else if p.file_name().is_some_and(|n| n == name) {
+            return Some(p);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    subdirs.iter().find_map(|d| find_file(d, name, depth - 1))
+}
+
+/// Instrument files (.exs, .sfz) in the usual places, for discovery.
+pub fn find_instruments(extra_dirs: &[PathBuf], query: &str) -> Vec<PathBuf> {
+    let home = crate::setup::home().to_string_lossy().into_owned();
+    let samples_dir = std::env::var("SALT_SAMPLES").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join("Music/salt-samples"));
+    let mut roots = vec![samples_dir];
+    roots.extend(crate::setup::logic_folders());
+    roots.extend([PathBuf::from("/Library/Application Support/GarageBand/Instrument Library/Sampler/Sampler Instruments")]);
+    roots.extend(crate::setup::own_folders());
+    let extra: Vec<PathBuf> = extra_dirs.to_vec();
+    roots.extend(extra.iter().cloned());
+    let query = query.to_ascii_lowercase();
+    let mut out = Vec::new();
+    // One folder can have several names (a case-insensitive disk: ~/Documents/soundfonts
+    // and ~/Documents/SoundFonts): search each folder once.
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        if !seen.insert(folder_identity(&root)) {
+            continue;
+        }
+        collect_instruments(&root, &query, 6, &mut out);
+    }
+    // Only the sample sources chosen in setup (folders asked for explicitly always count).
+    out.retain(|p| extra.iter().any(|e| p.starts_with(e)) || crate::setup::uses(crate::setup::source_of(p)));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What makes two folder paths the same folder: the device and inode on Unix.
+pub(crate) fn folder_identity(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::metadata(path) {
+            return format!("{}:{}", m.dev(), m.ino());
+        }
+    }
+    path.to_string_lossy().to_ascii_lowercase()
+}
+
+fn collect_instruments(dir: &Path, query: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            // `includes` folders hold fragments that other .sfz files pull in, not instruments
+            let fragments = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("includes"));
+            if depth > 0 && !fragments {
+                collect_instruments(&p, query, depth - 1, out);
+            }
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exs") || e.eq_ignore_ascii_case("sfz"))
+            && (query.is_empty() || p.to_string_lossy().to_ascii_lowercase().contains(query))
+        {
+            out.push(p);
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sf2") || e.eq_ignore_ascii_case("sf3")) {
+            // A SoundFont holds many instruments: one entry per preset, `file.sf2#Preset`.
+            for preset in crate::soundfont::presets(&p).unwrap_or_default() {
+                let entry = PathBuf::from(format!("{}#{}", p.display(), preset.name));
+                if query.is_empty() || entry.to_string_lossy().to_ascii_lowercase().contains(query) {
+                    out.push(entry);
+                }
+            }
+        }
+        if out.len() >= 5000 {
+            return;
+        }
+    }
+}
+
+/// General MIDI drum keys for the built-in drum names (first match wins).
+pub const GM_DRUM_KEYS: [(&str, &[i32]); 15] = [
+    ("kick", &[36, 35]),
+    ("snare", &[38, 40]),
+    ("rim", &[37]),
+    ("clap", &[39]),
+    ("hihat", &[42, 44]),
+    ("open_hat", &[46]),
+    ("tom_low", &[43, 41, 45]),
+    ("tom_mid", &[47, 45]),
+    ("tom_high", &[48, 50]),
+    ("crash", &[49, 57]),
+    ("ride", &[51, 59]),
+    ("ride_bell", &[53]),
+    ("shaker", &[70, 82]),
+    ("tambourine", &[54]),
+    ("cowbell", &[56]),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_string_blocks_move_to_their_sounding_pitch() {
+        // Two blocks of keys with a gap: the first holds recordings an octave below
+        // its keys (as Logic's Studio Bass lays out a string), the second is at pitch.
+        let sine = |midi: f64| {
+            let f = 440.0 * 2f64.powf((midi - 69.0) / 12.0);
+            ZoneAudio::loaded(
+                (0..44_100).map(|i| (2.0 * std::f64::consts::PI * f * i as f64 / 44_100.0).sin() as f32 * 0.5).collect(),
+                44_100,
+            )
+        };
+        let zone = |root: i32, lo: i32, hi: i32, sounds: f64| Zone {
+            root,
+            lo,
+            hi,
+            fine_cents: 0.0,
+            gain: 1.0,
+            data: sine(sounds),
+            looping: None,
+            pitched: true,
+            lovel: 0,
+            hivel: 127,
+            release: None,
+            shape: None,
+        };
+        let mut zones = vec![zone(42, 40, 44, 30.0), zone(46, 45, 47, 34.0), zone(62, 60, 64, 62.0)];
+        retune_string_blocks(&mut zones);
+        assert_eq!((zones[0].root, zones[0].lo, zones[0].hi), (30, 28, 32));
+        assert_eq!((zones[1].root, zones[1].lo, zones[1].hi), (34, 33, 35));
+        assert_eq!((zones[2].root, zones[2].lo, zones[2].hi), (62, 60, 64));
+    }
+
+    #[test]
+    fn test_note_names() {
+        assert_eq!(parse_note_name("C4"), Some(60));
+        assert_eq!(parse_note_name("A4"), Some(69));
+        assert_eq!(parse_note_name("c#4"), Some(61));
+        assert_eq!(parse_note_name("Db4"), Some(61));
+        assert_eq!(parse_note_name("C-1"), Some(0));
+        assert_eq!(parse_note_name("60"), Some(60));
+        assert_eq!(note_in_name("Grand Piano C4 mf"), Some(60));
+        assert_eq!(note_in_name("harp_A#3"), Some(58));
+        assert_eq!(note_in_name("PianoC4"), Some(60));
+        assert_eq!(note_in_name("strings 67"), Some(67));
+        assert_eq!(note_in_name("kick"), None);
+    }
+
+    fn write_wav(path: &Path, freq: f64, seconds: f64) {
+        let spec = hound::WavSpec { channels: 1, sample_rate: 22_050, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..(22_050.0 * seconds) as usize {
+            let v = (2.0 * std::f64::consts::PI * freq * i as f64 / 22_050.0).sin() * 0.5;
+            w.write_sample((v * 32767.0) as i16).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn test_folder_and_sfz_instruments() {
+        let dir = std::env::temp_dir().join(format!("salt_sampler_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("tone C4.wav"), 261.63, 0.5);
+        write_wav(&dir.join("tone A4.wav"), 440.0, 0.5);
+        let folder = Sampler::load(&dir).unwrap();
+        assert_eq!(folder.zones.len(), 2);
+        assert_eq!(folder.zone(60).root, 60);
+        assert_eq!(folder.zone(70).root, 69);
+        // Playing D4 from the C4 sample: twice the pitch ratio of a whole tone.
+        let out = folder.render(293.66, 0.2, 1.0, 80, Envelope::default(), 22_050);
+        assert!(out.len() > 4000 && out.iter().all(|s| s.is_finite()));
+
+        std::fs::write(
+            dir.join("test.sfz"),
+            "<control> default_path=\n<group> lovel=0 hivel=127\n<region> sample=tone C4.wav lokey=0 hikey=64 pitch_keycenter=c4\n<region> sample=tone A4.wav key=69 lokey=65 hikey=127\n<region> sample=tone A4.wav trigger=release lokey=0 hikey=127\n",
+        )
+        .unwrap();
+        let sfz = Sampler::load(&dir.join("test.sfz")).unwrap();
+        assert_eq!(sfz.zones.len(), 2, "release triggers are skipped");
+
+        // #define, #include and <master> as used by the sfzinstruments libraries
+        std::fs::write(dir.join("regions.sfzh"), "<region> sample=$TONE lokey=0 hikey=127 pitch_keycenter=$ROOT\n").unwrap();
+        std::fs::write(
+            dir.join("defs.sfz"),
+            "#define $TONE tone A4.wav\n#define $ROOT a4\n<master> lovel=0\n<group> hivel=127 #include \"regions.sfzh\"\n<region> sample=tone C4.wav key=60 locc22=1\n",
+        )
+        .unwrap();
+        let defs = Sampler::load(&dir.join("defs.sfz")).unwrap();
+        assert_eq!(defs.zones.len(), 1);
+        assert_eq!(defs.zones[0].root, 69);
+
+        // Every layer behind a controller (an organ's stops): play the first per key.
+        std::fs::write(dir.join("organ.sfz"), "<region> sample=tone C4.wav key=60 locc16=1\n<region> sample=tone A4.wav key=60 locc17=1\n")
+            .unwrap();
+        let organ = Sampler::load(&dir.join("organ.sfz")).unwrap();
+        assert_eq!(organ.zones.len(), 1);
+        assert_eq!(sfz.zone(50).root, 60);
+        assert_eq!(sfz.zone(100).root, 69);
+
+        // Velocity layers: soft notes play the soft recording, loud notes the loud one.
+        std::fs::write(
+            dir.join("layers.sfz"),
+            "<region> sample=tone C4.wav key=60 lovel=0 hivel=62 ampeg_release=0.8\n<region> sample=tone A4.wav key=60 lovel=63 hivel=127\n",
+        )
+        .unwrap();
+        let layers = Sampler::load(&dir.join("layers.sfz")).unwrap();
+        assert!(layers.has_layers());
+        assert_eq!(layers.zones.len(), 2);
+        assert_eq!(layers.zone_at(60, 30).hivel, 62);
+        assert_eq!(layers.zone_at(60, 110).lovel, 63);
+        assert_eq!(layers.zone_at(60, 30).release, Some(0.8));
+        // The library's 0.8 s release rings on past the note; `release 0.05` cuts it short.
+        let long = layers.render(261.63, 0.1, 1.0, 30, Envelope::default(), 22_050);
+        let short = layers.render(261.63, 0.1, 1.0, 30, Envelope { attack: None, release: Some(0.05), ..Envelope::default() }, 22_050);
+        assert!(long.len() > short.len() + 5_000, "{} vs {}", long.len(), short.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Uses Logic's factory library when it is installed (skips otherwise).
+    #[test]
+    #[ignore = "needs Logic Pro's sample library"]
+    fn test_logic_exs_instruments_load_when_installed() {
+        let root = Path::new("/Library/Application Support/Logic/Sampler Instruments");
+        let piano = root.join("01 Acoustic Pianos/Steinway Grand Piano 2.exs");
+        if !piano.exists() {
+            return;
+        }
+        let sampler = Sampler::load(&piano).unwrap();
+        assert!(sampler.zones.len() >= 25, "one zone per sampled key: {}", sampler.zones.len());
+        let z = sampler.zone(60);
+        let (audio, rate) = z.data.all();
+        assert!(z.lo <= 60 && 60 <= z.hi && audio.len() > rate as usize, "a few seconds of C4");
+        let strings = root.join("09 Orchestral/09 Strings/String Ensemble.exs");
+        if strings.exists() {
+            assert!(!Sampler::load(&strings).unwrap().zones.is_empty(), "the JBOS variant loads too");
+        }
+        let kit = root.join("03 Drums & Percussion/04 Drum Kit Designer/Drum Kit Designer/Stereo/SoCal Kit.exs");
+        if kit.exists() {
+            let kit = Sampler::load(&kit).unwrap();
+            for key in [36, 38, 42, 46, 49, 51] {
+                assert!(kit.one_shot(key).is_some(), "kit key {}", key);
+            }
+        }
+    }
+
+    /// Uses Logic's SoCal kit when installed (skips otherwise).
+    #[test]
+    #[ignore = "needs Logic Pro's sample library"]
+    fn test_drum_kit_has_layers_and_round_robins_when_installed() {
+        let kit_path = Path::new("/Library/Application Support/Logic/Sampler Instruments/03 Drums & Percussion/04 Drum Kit Designer/Drum Kit Designer/Stereo/SoCal Kit.exs");
+        if !kit_path.exists() {
+            return;
+        }
+        let keys: Vec<i32> = GM_DRUM_KEYS.iter().flat_map(|(_, k)| k.iter().copied()).collect();
+        let kit = load_kit(kit_path, &keys).unwrap();
+        let rms = |a: &[i16]| (a.iter().take(4000).map(|s| (*s as f64 / 32768.0).powi(2)).sum::<f64>() / 4000.0).sqrt();
+        for (name, key) in [("kick", 36), ("snare", 38), ("hihat", 42)] {
+            let l = &kit[&key];
+            eprintln!("{}: soft {} normal {} hard {}", name, l.soft.len(), l.normal.len(), l.hard.len());
+            assert!(l.normal.len() >= 2, "{} has round robins", name);
+            assert!(
+                !Arc::ptr_eq(&l.normal[0].0, &l.normal[1].0) && l.normal[0].0[..2000] != l.normal[1].0[..2000],
+                "{} variations differ",
+                name
+            );
+            let (soft, hard) = (rms(&l.soft[0].0), rms(&l.hard[0].0));
+            eprintln!("   soft rms {:.4} hard rms {:.4}", soft, hard);
+            assert!(hard > soft * 1.5, "{}: hard hits are louder than soft ones", name);
+        }
+    }
+}

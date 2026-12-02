@@ -1,0 +1,43 @@
+@salt 1
+// Late Train: medium swing in F major.
+// Changes: Gm7 (2 4 6 8) | C7 (5 7 9 11) | Fmaj7 (1 3 5 7) | D7 (6 8s 10 12)
+
+bpm 132
+scale F_major
+swing 0.66
+reverb 0.25
+
+section head
+  sax     q.C5 eBb4 qG4 qBb4 | eA4 eBb4 eC5 eE5 hD5 | q.A4 eC5 hE5 | qF#5 qD5 h_ |
+  then    eG4 eA4 eBb4 eC5 qD5 qC5 | eBb4 eG4 eEb5 eC5 h_ | qA4 eC5 eA4 qF4 q_ | e_ eC5 eD5 eF#5 qA5 q_ |
+  epiano  octave 3 volume 0.6 q.G3 & Bb3 & D4 & F4 eG3 & Bb3 & D4 & F4 h_ | q.C4 & E4 & G4 & Bb4 eC4 & E4 & G4 & Bb4 h_ | q.F3 & A3 & C4 & E4 eF3 & A3 & C4 & E4 h_ | q.D4 & F#4 & A4 & C5 eD4 & F#4 & A4 & C5 h_ |
+  then    q.G3 & Bb3 & D4 & F4 eG3 & Bb3 & D4 & F4 h_ | q.C4 & E4 & G4 & Bb4 eC4 & E4 & G4 & Bb4 h_ | q.F3 & A3 & C4 & E4 eF3 & A3 & C4 & E4 h_ | q.D4 & F#4 & A4 & C5 eD4 & F#4 & A4 & C5 h_ |
+  upright qG2 qA2 qBb2 qB2 | qC3 qE3 qG3 qE3 | qF2 qA2 qC3 qC#3 | qD3 qF#3 qA3 qG3 |
+  then    qG2 qA2 qBb2 qB2 | qC3 qE3 qG3 qE3 | qF2 qA2 qC3 qC#3 | qD3 qF#3 qA3 qG3 |
+  ride    "x.xxx.xx"
+  hihat   "..x...x."
+  kick    "o.o.o.o."
+end_section
+
+section solo
+  vibes   eC6 eD6 eF6 eG6 qA6 eG6 eF6 | eE6 eC6 eA5 eC6 qE6 q_ | eF6 eE6 eC6 eA5 qC6 eA5 eF5 | eG5 eF#6 eA6 eC7 qA6 q_ |
+  then    eG6 eF6 eD6 eBb5 qG5 qBb5 | eC6 eE6 eG6 eBb6 qC7 qBb6 | qA6 eF6 eE6 hC6 | eD6 eF#6 eA6 eF#6 qD6 q_ |
+  epiano  octave 3 volume 0.55 e_ eG3 & Bb3 & D4 & F4 q_ e_ eG3 & Bb3 & D4 & F4 q_ | e_ eC4 & E4 & G4 & Bb4 q_ e_ eC4 & E4 & G4 & Bb4 q_ | e_ eF3 & A3 & C4 & E4 q_ e_ eF3 & A3 & C4 & E4 q_ | e_ eD4 & F#4 & A4 & C5 q_ e_ eD4 & F#4 & A4 & C5 q_ |
+  then    e_ eG3 & Bb3 & D4 & F4 q_ e_ eG3 & Bb3 & D4 & F4 q_ | e_ eC4 & E4 & G4 & Bb4 q_ e_ eC4 & E4 & G4 & Bb4 q_ | e_ eF3 & A3 & C4 & E4 q_ e_ eF3 & A3 & C4 & E4 q_ | e_ eD4 & F#4 & A4 & C5 q_ e_ eD4 & F#4 & A4 & C5 q_ |
+  upright qG2 qBb2 qD3 qC#3 | qC3 qBb2 qA2 qG2 | qF2 qG2 qA2 qC#3 | qD3 qC3 qBb2 qG#2 |
+  then    qG2 qBb2 qD3 qC#3 | qC3 qBb2 qA2 qG2 | qF2 qG2 qA2 qC#3 | qD3 qC3 qBb2 qG#2 |
+  ride    "x.xxx.xx"
+  hihat   "..x...x."
+  kick    "o.o.o.o."
+  snare   "...o...o|.o.....o"
+end_section
+
+section ending
+  sax     h.F4 q_ | w_ |
+  epiano  octave 3 volume 0.6 wF3 & A3 & C4 & E4 & G4 | w_ |
+  upright hF2 h_ | w_ |
+  ride    "x.......|........"
+  crash   "x.......|........"
+end_section
+
+play head, solo, head, ending

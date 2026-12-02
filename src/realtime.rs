@@ -1,0 +1,1388 @@
+//! Real-time playback: a song played note by note while it runs, so a game (or the
+//! live player) can change it on the fly. Tracks can be muted, soloed and faded, the
+//! song can speed up or slow down and move to another key, and a track can switch to
+//! another of the song's instruments.
+//!
+//! The song's [`Plan`](crate::music::Plan) (every hit and note with its time, feel,
+//! loudness and place in the stereo field) is played in blocks of [`BLOCK`] frames.
+//! Each note is rendered when it starts, with the tempo, key and instrument in force at
+//! that moment; drum hits are mixed as recorded. Then the mix goes through what the
+//! offline render does to the whole song: the drum-bus compressor, the duck under the
+//! kick, the hall (a streaming convolution with the same response) and the level the
+//! offline render would normalise to. With no changes the result matches the offline
+//! render (the tests check it sample by sample, within rounding).
+//!
+//! [`Performance`] does the work, a block at a time, on whatever thread calls it.
+//! [`Player`] runs a performance on its own thread and keeps a short queue of finished
+//! audio for the sound card's callback ([`Player::fill`]): the callback only copies,
+//! never waits and never allocates. Changes are heard after the queue (about 170 ms).
+//!
+//! Limits, for now:
+//! - A note already sounding keeps the tempo, key and instrument it started with.
+//! - A muted track's notes are skipped, not rendered silently: a track brought back in
+//!   comes in with its next note.
+//! - A line with `drive` (an amp) is rendered a section at a time, so changes reach it
+//!   at its next pass.
+
+use crate::music::{amp, mix_into, render_played_note, HitSound, MusicEngine, NoteEvent, Played, RenderOptions, TimelineEntry};
+use crate::sampler::SamplerRef;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Frames mixed at a time.
+pub const BLOCK: usize = 512;
+
+/// What the offline render measured about a song's mix, so real-time playback sits at
+/// the same level. Measuring renders the whole song once; a game can keep these three
+/// numbers and pass them in next time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Levels {
+    /// The drum-bus compressor's threshold and make-up gain.
+    pub drum_threshold: f32,
+    pub drum_makeup: f32,
+    /// The gain the offline render normalises by.
+    pub master_gain: f32,
+}
+
+impl Levels {
+    /// The levels of an offline render already made (with normalising on).
+    pub fn of_render(render: &crate::music::RenderedSong) -> Levels {
+        let peak = render.peak_before_normalize;
+        Levels {
+            drum_threshold: render.drum_bus.0,
+            drum_makeup: render.drum_bus.1,
+            master_gain: if peak > 1e-6 { 0.89 / peak } else { 1.0 },
+        }
+    }
+
+    /// Render the song offline once and read its levels.
+    pub fn measure(engine: &MusicEngine, sample_rate: u32, looping: bool) -> Levels {
+        Levels::of_render(&engine.render_with(sample_rate, &RenderOptions { seamless_loop: looping, ..RenderOptions::default() }))
+    }
+}
+
+/// A note as planned (see [`Played::Note`]).
+#[derive(Clone)]
+struct PlannedNote {
+    at: f64,
+    held: f64,
+    offset: f64,
+    note: NoteEvent,
+    glide: Vec<(f64, f64)>,
+    swell: Option<(f32, f32)>,
+    left: f32,
+    right: f32,
+}
+
+enum Event {
+    Hit {
+        audio: Arc<Vec<f32>>,
+        left: f32,
+        right: f32,
+    },
+    Note(Box<PlannedNote>),
+    /// A line through an amp: its notes are mixed, then distorted together.
+    Line {
+        notes: Vec<PlannedNote>,
+        drive: f32,
+        left: f32,
+        right: f32,
+    },
+    Kick,
+}
+
+struct Scheduled {
+    at: f64,
+    track: usize,
+    event: Event,
+}
+
+/// A sound being played: mono audio placed in the stereo field.
+struct Voice {
+    data: Arc<Vec<f32>>,
+    start: u64,
+    left: f32,
+    right: f32,
+    track: usize,
+    drums: bool,
+}
+
+/// A gain that glides to its target.
+#[derive(Clone, Copy)]
+struct Ramp {
+    value: f32,
+    target: f32,
+    step: f32,
+}
+
+impl Ramp {
+    fn new(value: f32) -> Ramp {
+        Ramp { value, target: value, step: 0.0 }
+    }
+
+    /// Move to `target` over `frames` (at once if that is not a finite number).
+    /// A target that is not a finite number is ignored.
+    fn set(&mut self, target: f32, frames: f32) {
+        if !target.is_finite() {
+            return;
+        }
+        self.target = target;
+        self.step = if frames.is_finite() && frames > 1.0 { (target - self.value).abs() / frames } else { f32::INFINITY };
+    }
+
+    fn next(&mut self) -> f32 {
+        if self.value != self.target {
+            if (self.target - self.value).abs() <= self.step {
+                self.value = self.target;
+            } else {
+                self.value += self.step.copysign(self.target - self.value);
+            }
+        }
+        self.value
+    }
+
+    fn silent(&self) -> bool {
+        self.value == 0.0 && self.target == 0.0
+    }
+}
+
+/// Uniformly partitioned overlap-save convolution: the hall, a block at a time, with
+/// no added latency (the dry block is complete before its reverb is worked out).
+struct Convolver {
+    /// The response's partitions, as half spectra (bins 0..=BLOCK), left and right.
+    parts: Vec<(Vec<(f64, f64)>, Vec<(f64, f64)>)>,
+    /// Spectra of the last inputs, newest at `position`.
+    history: Vec<Vec<(f64, f64)>>,
+    position: usize,
+    window: Vec<f64>,
+    scratch: Vec<(f64, f64)>,
+    sum: (Vec<(f64, f64)>, Vec<(f64, f64)>),
+}
+
+impl Convolver {
+    fn new(left: &[f32], right: &[f32]) -> Convolver {
+        let size = BLOCK * 2;
+        let count = left.len().max(right.len()).div_ceil(BLOCK).max(1);
+        let spectrum = |ir: &[f32], p: usize| {
+            let mut buffer = vec![(0.0f64, 0.0f64); size];
+            for (i, h) in ir.iter().skip(p * BLOCK).take(BLOCK).enumerate() {
+                buffer[i].0 = *h as f64;
+            }
+            crate::reverb::fft(&mut buffer, false);
+            buffer.truncate(BLOCK + 1);
+            buffer
+        };
+        Convolver {
+            parts: (0..count).map(|p| (spectrum(left, p), spectrum(right, p))).collect(),
+            history: vec![vec![(0.0, 0.0); BLOCK + 1]; count],
+            position: 0,
+            window: vec![0.0; size],
+            scratch: vec![(0.0, 0.0); size],
+            sum: (vec![(0.0, 0.0); BLOCK + 1], vec![(0.0, 0.0); BLOCK + 1]),
+        }
+    }
+
+    /// Add `wet` times the response to `mid` (one block) into `left` and `right`.
+    fn process(&mut self, mid: &[f32], left: &mut [f32], right: &mut [f32], wet: f32) {
+        let size = BLOCK * 2;
+        self.window.copy_within(BLOCK.., 0);
+        for (w, m) in self.window[BLOCK..].iter_mut().zip(mid) {
+            *w = *m as f64;
+        }
+        for (s, w) in self.scratch.iter_mut().zip(&self.window) {
+            *s = (*w, 0.0);
+        }
+        crate::reverb::fft(&mut self.scratch, false);
+        self.position = (self.position + 1) % self.history.len();
+        self.history[self.position].copy_from_slice(&self.scratch[..=BLOCK]);
+
+        let count = self.parts.len();
+        for (l, r) in self.sum.0.iter_mut().zip(self.sum.1.iter_mut()) {
+            *l = (0.0, 0.0);
+            *r = (0.0, 0.0);
+        }
+        for p in 0..count {
+            let x = &self.history[(self.position + count - p) % count];
+            let (hl, hr) = &self.parts[p];
+            for k in 0..=BLOCK {
+                let (a, b) = x[k];
+                let (c, d) = hl[k];
+                self.sum.0[k].0 += a * c - b * d;
+                self.sum.0[k].1 += a * d + b * c;
+                let (c, d) = hr[k];
+                self.sum.1[k].0 += a * c - b * d;
+                self.sum.1[k].1 += a * d + b * c;
+            }
+        }
+        for (sum, out) in [(&self.sum.0, left), (&self.sum.1, right)] {
+            // The full spectrum of a real signal, then back; the last half is the output.
+            self.scratch[..=BLOCK].copy_from_slice(&sum[..=BLOCK]);
+            for (k, s) in sum.iter().enumerate().take(BLOCK).skip(1) {
+                self.scratch[size - k] = (s.0, -s.1);
+            }
+            crate::reverb::fft(&mut self.scratch, true);
+            for (o, y) in out.iter_mut().zip(&self.scratch[BLOCK..]) {
+                *o += wet * y.0 as f32;
+            }
+        }
+    }
+}
+
+/// How a track is asked to play.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackWish {
+    pub gain: f32,
+    /// Seconds the last gain change fades over.
+    pub fade: f32,
+    pub muted: bool,
+    pub soloed: bool,
+    /// Another of the song's instruments (None: its own).
+    pub instrument: Option<String>,
+}
+
+impl Default for TrackWish {
+    fn default() -> Self {
+        TrackWish { gain: 1.0, fade: 0.0, muted: false, soloed: false, instrument: None }
+    }
+}
+
+/// The changes a performance listens to (set from any thread, read once a block).
+/// Tracks go by name, so the wishes carry over to a new version of the song.
+#[derive(Clone)]
+struct Wishes {
+    speed: f64,
+    transpose: i32,
+    volume: (f32, f32),
+    tracks: HashMap<String, TrackWish>,
+    /// A jump (seconds) and which request it was (the same place can be asked twice).
+    seek: Option<(f64, u64)>,
+    changed: u64,
+}
+
+impl Default for Wishes {
+    fn default() -> Self {
+        Wishes { speed: 1.0, transpose: 0, volume: (1.0, 0.0), tracks: HashMap::new(), seek: None, changed: 0 }
+    }
+}
+
+/// A song being played in real time. Call [`Performance::next_block`] for audio.
+pub struct Performance {
+    sample_rate: u32,
+    events: Vec<Scheduled>,
+    tracks: Vec<String>,
+    drum_tracks: Vec<bool>,
+    timeline: Vec<TimelineEntry>,
+    seconds: f64,
+    looping: bool,
+    instruments: HashMap<String, SamplerRef>,
+
+    // Where the song is: event `cursor` of pass `pass`, and how song time maps to frames.
+    cursor: usize,
+    pass: u64,
+    frame: u64,
+    anchor_frame: u64,
+    anchor_time: f64,
+    speed: f64,
+    transpose: i32,
+    overrides: Vec<Option<SamplerRef>>,
+    gains: Vec<Ramp>,
+    volume: Ramp,
+    voices: Vec<Voice>,
+    finished: bool,
+
+    // The mix.
+    levels: Levels,
+    envelope: f32,
+    attack: f32,
+    release: f32,
+    sidechain: f32,
+    kicks: Vec<f64>,
+    last_kick: Option<f64>,
+    reverb: Option<(Convolver, f32)>,
+    /// What the reverb is (amount, room), to tell whether a new version can keep its tail.
+    reverb_kind: (u32, Option<String>),
+    track_gain: Vec<Vec<f32>>,
+    bus: [Vec<f32>; 4],
+}
+
+impl Performance {
+    /// Prepare a song for real-time playback (with levels measured offline: see [`Levels`]).
+    pub fn new(engine: &MusicEngine, sample_rate: u32, levels: Levels, looping: bool) -> Performance {
+        let plan = engine.plan(sample_rate, &RenderOptions::default());
+        let mut tracks: Vec<String> = Vec::new();
+        let mut drum_tracks: Vec<bool> = Vec::new();
+        let mut track_of = |name: &str, drums: bool| match tracks.iter().position(|t| t == name) {
+            Some(i) => i,
+            None => {
+                tracks.push(name.to_string());
+                drum_tracks.push(drums);
+                tracks.len() - 1
+            }
+        };
+        let mut hit_cache: HashMap<(usize, u32), Arc<Vec<f32>>> = HashMap::new();
+        let mut events: Vec<Scheduled> = Vec::new();
+        let mut lines: HashMap<usize, Vec<PlannedNote>> = HashMap::new();
+        for item in plan.played {
+            match item {
+                Played::Hit { at, track, sound, gain, left, right } => {
+                    let audio = match sound {
+                        HitSound::Rendered(audio) => audio,
+                        HitSound::Recorded(audio, rate) => {
+                            let key = (Arc::as_ptr(&audio) as usize, rate);
+                            hit_cache.entry(key).or_insert_with(|| Arc::new(recorded_hit(&audio, rate, sample_rate))).clone()
+                        }
+                    };
+                    let track = track_of(&track, true);
+                    events.push(Scheduled { at, track, event: Event::Hit { audio, left: gain * left, right: gain * right } });
+                }
+                Played::Note { at, held, offset, note, glide, swell, line, left, right, track } => {
+                    let planned = PlannedNote { at, held, offset, note, glide, swell, left, right };
+                    match line {
+                        Some((id, _)) => lines.entry(id).or_default().push(planned),
+                        None => {
+                            let track = track_of(&track, false);
+                            events.push(Scheduled { at, track, event: Event::Note(Box::new(planned)) });
+                        }
+                    }
+                }
+                Played::Line { id, start, drive, left, right, track } => {
+                    let notes = lines.remove(&id).unwrap_or_default();
+                    if !notes.is_empty() {
+                        let track = track_of(&track, false);
+                        events.push(Scheduled { at: start, track, event: Event::Line { notes, drive, left, right } });
+                    }
+                }
+            }
+        }
+        let kick_track = tracks.iter().position(|t| t == "kick").unwrap_or(usize::MAX);
+        events.extend(plan.kicks.iter().map(|&at| Scheduled { at, track: kick_track, event: Event::Kick }));
+        events.sort_by(|a, b| a.at.total_cmp(&b.at));
+
+        let reverb_amount = if engine.reverb > 0.0 {
+            engine.reverb
+        } else if engine.room.is_some() {
+            0.4
+        } else {
+            0.0
+        };
+        let reverb = (reverb_amount > 0.0).then(|| {
+            let (left, right, wet) = crate::reverb::responses(reverb_amount, engine.room.as_deref(), sample_rate);
+            (Convolver::new(&left, &right), wet)
+        });
+        let sr = sample_rate as f32;
+        let count = tracks.len();
+        let instruments = engine.instruments.clone();
+        Performance {
+            sample_rate,
+            events,
+            tracks,
+            drum_tracks,
+            timeline: plan.timeline,
+            seconds: plan.seconds,
+            looping,
+            instruments,
+            cursor: 0,
+            pass: 0,
+            frame: 0,
+            anchor_frame: 0,
+            anchor_time: 0.0,
+            speed: 1.0,
+            transpose: 0,
+            overrides: vec![None; count],
+            gains: vec![Ramp::new(1.0); count],
+            volume: Ramp::new(1.0),
+            voices: Vec::new(),
+            finished: false,
+            levels,
+            envelope: 0.0,
+            attack: (-1.0 / (0.002 * sr)).exp(),
+            release: (-1.0 / (0.08 * sr)).exp(),
+            sidechain: engine.sidechain,
+            kicks: Vec::new(),
+            last_kick: None,
+            reverb,
+            reverb_kind: (reverb_amount.to_bits(), engine.room.as_ref().map(|r| r.name.clone())),
+            track_gain: vec![vec![1.0; BLOCK]; count],
+            bus: [vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]],
+        }
+    }
+
+    /// A performance of nothing (a placeholder).
+    fn empty(sample_rate: u32) -> Performance {
+        Performance::new(&MusicEngine::new(), sample_rate, Levels { drum_threshold: 0.0, drum_makeup: 1.0, master_gain: 1.0 }, false)
+    }
+
+    /// The song's tracks: its instrument lines (by name) and drums.
+    pub fn tracks(&self) -> &[String] {
+        &self.tracks
+    }
+
+    /// The sampled instruments the song declares (any track can switch to one).
+    pub fn instruments(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.instruments.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn timeline(&self) -> &[TimelineEntry] {
+        &self.timeline
+    }
+
+    /// Length of the song, in seconds at its own tempo.
+    pub fn seconds(&self) -> f64 {
+        self.seconds
+    }
+
+    /// Where the song is, in seconds of the song (at its own tempo) from its start.
+    pub fn position(&self) -> f64 {
+        let t = self.time_at(self.frame as f64);
+        if self.seconds > 0.0 {
+            t.rem_euclid(self.seconds)
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether a song that does not loop has played to the end and rung out.
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    fn track(&self, name: &str) -> Option<usize> {
+        self.tracks.iter().position(|t| t == name)
+    }
+
+    /// Play faster or slower (1 is the song's own tempo). Notes start at the new pace
+    /// straight away; drum hits keep their sound. A speed that is not a finite
+    /// number is ignored.
+    pub fn set_speed(&mut self, speed: f64) {
+        if !speed.is_finite() {
+            return;
+        }
+        let speed = speed.clamp(0.25, 4.0);
+        self.anchor_time = self.time_at(self.frame as f64);
+        self.anchor_frame = self.frame;
+        self.speed = speed;
+    }
+
+    /// Move every note up or down by semitones (drums stay where they are).
+    pub fn set_transpose(&mut self, semitones: i32) {
+        self.transpose = semitones.clamp(-24, 24);
+    }
+
+    /// Fade a track to a gain (1 as written, 0 silent) over `fade` seconds.
+    pub fn set_gain(&mut self, track: &str, gain: f32, fade: f32) -> bool {
+        let Some(i) = self.track(track) else { return false };
+        self.gains[i].set(gain.max(0.0), fade * self.sample_rate as f32);
+        true
+    }
+
+    /// The whole song's volume (1 as rendered).
+    pub fn set_volume(&mut self, volume: f32, fade: f32) {
+        self.volume.set(volume.max(0.0), fade * self.sample_rate as f32);
+    }
+
+    /// Play a track's notes on another of the song's instruments (None: its own).
+    pub fn set_instrument(&mut self, track: &str, instrument: Option<&str>) -> Result<(), String> {
+        let i = self.track(track).ok_or_else(|| format!("No track '{}'", track))?;
+        if self.drum_tracks[i] {
+            return Err(format!("'{}' is a drum; only instrument lines can change instrument", track));
+        }
+        self.overrides[i] = match instrument {
+            None => None,
+            Some(name) => Some(
+                self.instruments
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("No instrument '{}' in this song (it has: {})", name, self.instruments().join(", ")))?,
+            ),
+        };
+        Ok(())
+    }
+
+    /// Jump to a point of the song (seconds at its own tempo). Sounds already playing ring on.
+    /// A time that is not a finite number is ignored.
+    pub fn seek(&mut self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
+        let seconds = seconds.clamp(0.0, self.seconds.max(0.0));
+        let pass_start = self.pass as f64 * self.seconds;
+        self.cursor = self.events.partition_point(|e| e.at < seconds);
+        self.anchor_time = pass_start + seconds;
+        self.anchor_frame = self.frame;
+        self.last_kick = None;
+        self.finished = false;
+    }
+
+    /// Song time (seconds, counting passes) at an output frame.
+    fn time_at(&self, frame: f64) -> f64 {
+        self.anchor_time + (frame - self.anchor_frame as f64) * self.speed / self.sample_rate as f64
+    }
+
+    /// Output frame (fractional) at a song time.
+    fn frame_at(&self, time: f64) -> f64 {
+        self.anchor_frame as f64 + (time - self.anchor_time) / self.speed * self.sample_rate as f64
+    }
+
+    /// Fill one block: `left` and `right` are [`BLOCK`] frames long.
+    pub fn next_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        debug_assert!(left.len() == BLOCK && right.len() == BLOCK);
+        let start = self.frame;
+        let end = start + BLOCK as u64;
+        self.schedule(end);
+
+        // Each track's gain across the block; a solo or mute is just a gain.
+        for (ramp, curve) in self.gains.iter_mut().zip(self.track_gain.iter_mut()) {
+            for g in curve.iter_mut() {
+                *g = ramp.next();
+            }
+        }
+        let [music_l, music_r, drums_l, drums_r] = &mut self.bus;
+        for b in [&mut *music_l, &mut *music_r, &mut *drums_l, &mut *drums_r] {
+            b.iter_mut().for_each(|s| *s = 0.0);
+        }
+        self.voices.retain(|voice| {
+            let from = voice.start.max(start);
+            let until = (voice.start + voice.data.len() as u64).min(end);
+            let gains = self.track_gain.get(voice.track);
+            let (l, r) = if voice.drums { (&mut *drums_l, &mut *drums_r) } else { (&mut *music_l, &mut *music_r) };
+            for f in from..until {
+                let s = voice.data[(f - voice.start) as usize];
+                let i = (f - start) as usize;
+                let g = gains.map_or(1.0, |g| g[i]);
+                l[i] += s * voice.left * g;
+                r[i] += s * voice.right * g;
+            }
+            voice.start + voice.data.len() as u64 > end
+        });
+
+        // The drum-bus compressor (as offline, with the levels it measured).
+        let (threshold, makeup) = (self.levels.drum_threshold, self.levels.drum_makeup);
+        if threshold > 0.0 {
+            for i in 0..BLOCK {
+                let level = drums_l[i].abs().max(drums_r[i].abs());
+                let coeff = if level > self.envelope { self.attack } else { self.release };
+                self.envelope = coeff * self.envelope + (1.0 - coeff) * level;
+                let gain =
+                    if self.envelope > threshold { threshold * (self.envelope / threshold).powf(1.0 / 3.0) / self.envelope } else { 1.0 };
+                drums_l[i] *= gain * makeup;
+                drums_r[i] *= gain * makeup;
+            }
+        }
+
+        // The music dips under each kick (less as the kick is faded out).
+        if self.sidechain > 0.0 {
+            let depth = self.sidechain.clamp(0.0, 1.0) * 0.75;
+            let kick_gain = self.tracks.iter().position(|t| t == "kick").map(|k| &self.track_gain[k]);
+            let sr = self.sample_rate as f64;
+            let mut next = 0;
+            for i in 0..BLOCK {
+                let f = (start + i as u64) as f64;
+                while next < self.kicks.len() && self.kicks[next] <= f {
+                    self.last_kick = Some(self.kicks[next]);
+                    next += 1;
+                }
+                if let Some(k) = self.last_kick {
+                    let since = (f - k) / sr;
+                    let shape = if since < 0.005 { since / 0.005 } else { (-(since - 0.005) / 0.05).exp() };
+                    let d = depth * kick_gain.map_or(1.0, |g| g[i]).min(1.0);
+                    let duck = 1.0 - d * shape as f32;
+                    music_l[i] *= duck;
+                    music_r[i] *= duck;
+                }
+            }
+            self.kicks.drain(..next);
+        }
+
+        for i in 0..BLOCK {
+            left[i] = music_l[i] + drums_l[i];
+            right[i] = music_r[i] + drums_r[i];
+        }
+        if let Some((convolver, wet)) = &mut self.reverb {
+            let mid: Vec<f32> = left.iter().zip(right.iter()).map(|(l, r)| 0.5 * (l + r)).collect();
+            convolver.process(&mid, left, right, *wet);
+        }
+        let master = self.levels.master_gain;
+        for i in 0..BLOCK {
+            let g = master * self.volume.next();
+            left[i] = limit(left[i] * g);
+            right[i] = limit(right[i] * g);
+        }
+        self.frame = end;
+        if !self.looping && self.cursor >= self.events.len() && self.voices.is_empty() && self.time_at(end as f64) > self.seconds + 4.0 {
+            self.finished = true;
+        }
+    }
+
+    /// Start every sound that begins before `end`.
+    fn schedule(&mut self, end: u64) {
+        loop {
+            if self.cursor >= self.events.len() {
+                if !self.looping || self.events.is_empty() || self.seconds <= 0.0 {
+                    return;
+                }
+                self.cursor = 0;
+                self.pass += 1;
+            }
+            let pass_start = self.pass as f64 * self.seconds;
+            let at = pass_start + self.events[self.cursor].at;
+            let position = self.frame_at(at);
+            if position.round() >= end as f64 {
+                return;
+            }
+            let start = (position.round().max(0.0) as u64).max(self.frame);
+            let index = self.cursor;
+            self.cursor += 1;
+            let track = self.events[index].track;
+            if let Event::Kick = self.events[index].event {
+                self.kicks.push(position.max(self.frame as f64));
+                continue;
+            }
+            if self.gains[track].silent() {
+                continue;
+            }
+            let voice = match &self.events[index].event {
+                Event::Hit { audio, left, right } => Voice { data: audio.clone(), start, left: *left, right: *right, track, drums: true },
+                Event::Note(planned) => {
+                    let clock = std::time::Instant::now();
+                    let data = self.render(planned, track);
+                    if crate::music::profiling() && clock.elapsed().as_secs_f64() > 0.01 {
+                        eprintln!(
+                            "slow note: {} at {:.2}s held {:.2}s -> {} frames in {:.1} ms",
+                            self.tracks[track],
+                            planned.at,
+                            planned.held,
+                            data.len(),
+                            clock.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    Voice { data: Arc::new(data), start, left: planned.left, right: planned.right, track, drums: false }
+                }
+                Event::Line { notes, drive, left, right } => {
+                    let line_start = self.events[index].at;
+                    let mut buffer: Vec<f32> = Vec::new();
+                    let sr = self.sample_rate as f64;
+                    for planned in notes {
+                        let data = self.render(planned, track);
+                        let offset = if self.speed == 1.0 {
+                            ((planned.at * sr).round() as usize).saturating_sub((line_start * sr).round() as usize)
+                        } else {
+                            ((planned.at - line_start).max(0.0) / self.speed * sr).round() as usize
+                        };
+                        mix_into(&mut buffer, offset, &data, 1.0);
+                    }
+                    if buffer.is_empty() {
+                        continue;
+                    }
+                    amp(&mut buffer, *drive, self.sample_rate);
+                    Voice { data: Arc::new(buffer), start, left: *left, right: *right, track, drums: false }
+                }
+                Event::Kick => unreachable!(),
+            };
+            self.voices.push(voice);
+        }
+    }
+
+    /// Render a note at the current tempo, in the current key, on the track's instrument.
+    fn render(&self, planned: &PlannedNote, track: usize) -> Vec<f32> {
+        let ratio = 2f64.powf(self.transpose as f64 / 12.0);
+        let speed = self.speed;
+        if ratio == 1.0 && speed == 1.0 && self.overrides[track].is_none() {
+            return render_played_note(&planned.note, planned.held, planned.offset, &planned.glide, planned.swell, self.sample_rate);
+        }
+        let mut note = planned.note.clone();
+        note.frequency *= ratio;
+        if let Some(sampler) = &self.overrides[track] {
+            note.sampler = Some(sampler.clone());
+        }
+        let glide: Vec<(f64, f64)> = planned.glide.iter().map(|(t, f)| (t / speed, f * ratio)).collect();
+        render_played_note(&note, planned.held / speed, planned.offset, &glide, planned.swell, self.sample_rate)
+    }
+
+    fn apply(&mut self, wishes: &Wishes, seen: &mut Wishes) {
+        if wishes.speed != seen.speed {
+            self.set_speed(wishes.speed);
+        }
+        if wishes.transpose != seen.transpose {
+            self.set_transpose(wishes.transpose);
+        }
+        if wishes.volume != seen.volume {
+            self.set_volume(wishes.volume.0, wishes.volume.1);
+        }
+        let any_solo = wishes.tracks.values().any(|t| t.soloed);
+        let any_solo_before = seen.tracks.values().any(|t| t.soloed);
+        let sr = self.sample_rate as f32;
+        for i in 0..self.tracks.len() {
+            let name = self.tracks[i].clone();
+            let want = wishes.tracks.get(&name).cloned().unwrap_or_default();
+            let had = seen.tracks.get(&name).cloned().unwrap_or_default();
+            if want.gain != had.gain || want.muted != had.muted || want.soloed != had.soloed || any_solo != any_solo_before {
+                let audible = !want.muted && (!any_solo || want.soloed);
+                // Mute and solo take 20 ms (no click); a gain change takes its own fade.
+                let fade = if want.gain != had.gain { want.fade } else { 0.02 };
+                self.gains[i].set(if audible { want.gain } else { 0.0 }, fade * sr);
+            }
+            if want.instrument != had.instrument {
+                let _ = self.set_instrument(&name, want.instrument.as_deref());
+            }
+        }
+        if let Some((at, request)) = wishes.seek {
+            if seen.seek.map(|s| s.1) != Some(request) {
+                self.seek(at);
+            }
+        }
+        *seen = wishes.clone();
+    }
+
+    /// The output frame (fractional) of the next bar line at or after `frame`.
+    fn next_bar(&self, frame: f64) -> f64 {
+        let now = self.time_at(frame);
+        let position = if self.seconds > 0.0 { now.rem_euclid(self.seconds) } else { 0.0 };
+        let base = now - position;
+        let next = match self.timeline.iter().find(|e| position >= e.start && position < e.end) {
+            Some(e) => {
+                let bar = (e.end - e.start) / (e.bars * e.loops).max(1) as f64;
+                (e.start + ((position - e.start) / bar - 1e-9).ceil() * bar).min(e.end)
+            }
+            None => position,
+        };
+        self.frame_at(base + next)
+    }
+
+    /// Take over from the version of the song playing before, at output frame `switch`
+    /// (in the block about to be played): this version carries on from the same point
+    /// of the song, at the same tempo, key and track levels; sounds already playing ring
+    /// on, and so does the reverb (when the space has not changed).
+    fn take_over(&mut self, mut old: Performance, switch: f64) {
+        let sr = self.sample_rate as f64;
+        let then = if old.seconds > 0.0 { old.time_at(switch).rem_euclid(old.seconds) } else { 0.0 };
+        let position = if then < self.seconds { then } else { 0.0 };
+        self.frame = old.frame;
+        self.speed = old.speed;
+        self.transpose = old.transpose;
+        self.volume = old.volume;
+        self.anchor_frame = old.frame;
+        self.anchor_time = position - (switch - old.frame as f64) * self.speed / sr;
+        self.pass = 0;
+        // Everything from the start of this block on (a downbeat played a touch early
+        // still belongs to the new version; the old one has played up to here).
+        let from = self.anchor_time;
+        self.cursor = self.events.partition_point(|e| e.at < from - 1e-9);
+        for (i, name) in self.tracks.iter().enumerate() {
+            if let Some(j) = old.tracks.iter().position(|t| t == name) {
+                self.gains[i] = old.gains[j];
+            }
+        }
+        for mut voice in old.voices.drain(..) {
+            voice.track = old.tracks.get(voice.track).and_then(|name| self.tracks.iter().position(|t| t == name)).unwrap_or(usize::MAX);
+            self.voices.push(voice);
+        }
+        self.envelope = old.envelope;
+        self.last_kick = old.last_kick;
+        if self.reverb_kind == old.reverb_kind && self.reverb.is_some() {
+            self.reverb = old.reverb.take();
+        }
+        self.finished = false;
+    }
+}
+
+/// A soft limiter: untouched below 0.9, rounding off toward 1 above it.
+fn limit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.9 {
+        x
+    } else {
+        (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh()).copysign(x)
+    }
+}
+
+/// A recorded hit as floats at the output rate (as the offline render mixes it).
+fn recorded_hit(source: &[i16], from: u32, to: u32) -> Vec<f32> {
+    let mut out = Vec::new();
+    crate::music::mix_hit(&mut out, 0, source, from, to, 1.0);
+    out
+}
+
+/// Finished stereo audio waiting for the sound card: one writer, one reader, no locks.
+struct Queue {
+    samples: Vec<AtomicU32>,
+    read: AtomicUsize,
+    write: AtomicUsize,
+}
+
+impl Queue {
+    fn new(frames: usize) -> Queue {
+        Queue { samples: (0..frames * 2).map(|_| AtomicU32::new(0)).collect(), read: AtomicUsize::new(0), write: AtomicUsize::new(0) }
+    }
+
+    fn queued(&self) -> usize {
+        self.write.load(Ordering::Acquire).wrapping_sub(self.read.load(Ordering::Acquire))
+    }
+
+    fn free(&self) -> usize {
+        self.samples.len() - self.queued()
+    }
+
+    fn push(&self, left: &[f32], right: &[f32]) {
+        let mut w = self.write.load(Ordering::Relaxed);
+        let n = self.samples.len();
+        for (l, r) in left.iter().zip(right) {
+            self.samples[w % n].store(l.to_bits(), Ordering::Relaxed);
+            self.samples[(w + 1) % n].store(r.to_bits(), Ordering::Relaxed);
+            w = w.wrapping_add(2);
+        }
+        self.write.store(w, Ordering::Release);
+    }
+
+    /// Next (left, right), or None when the queue has run dry.
+    fn pop(&self, r: &mut usize, available: &mut usize) -> Option<(f32, f32)> {
+        if *available < 2 {
+            return None;
+        }
+        let n = self.samples.len();
+        let pair = (
+            f32::from_bits(self.samples[*r % n].load(Ordering::Relaxed)),
+            f32::from_bits(self.samples[(*r + 1) % n].load(Ordering::Relaxed)),
+        );
+        *r = r.wrapping_add(2);
+        *available -= 2;
+        Some(pair)
+    }
+}
+
+/// What a running [`Player`] reports.
+#[derive(Debug, Clone, Default)]
+pub struct PlayerStatus {
+    /// Seconds into the song (at its own tempo).
+    pub position: f64,
+    pub section: Option<String>,
+    pub speed: f64,
+    pub transpose: i32,
+    pub finished: bool,
+    /// Times the sound card asked for audio that was not ready yet.
+    pub underruns: usize,
+}
+
+/// What the song playing has: tracks, instruments and sections.
+#[derive(Clone)]
+struct SongInfo {
+    tracks: Vec<String>,
+    drum_tracks: Vec<bool>,
+    instruments: Vec<String>,
+    timeline: Vec<TimelineEntry>,
+    seconds: f64,
+}
+
+impl SongInfo {
+    fn of(performance: &Performance) -> SongInfo {
+        SongInfo {
+            tracks: performance.tracks.clone(),
+            drum_tracks: performance.drum_tracks.clone(),
+            instruments: performance.instruments(),
+            timeline: performance.timeline.clone(),
+            seconds: performance.seconds,
+        }
+    }
+}
+
+struct Shared {
+    wishes: Mutex<Wishes>,
+    /// A new version of the song, and whether to wait for a bar line to switch to it.
+    pending: Mutex<Option<(Performance, bool)>>,
+    info: Mutex<SongInfo>,
+    status: Mutex<PlayerStatus>,
+    queue: Queue,
+    running: AtomicBool,
+    paused: AtomicBool,
+    finished: AtomicBool,
+    underruns: AtomicUsize,
+}
+
+/// A [`Performance`] on its own thread, feeding the sound card through a short queue.
+pub struct Player {
+    shared: Arc<Shared>,
+    sample_rate: u32,
+    worker: Option<JoinHandle<()>>,
+}
+
+/// Frames of finished audio kept ready (about 170 ms at 48 kHz): how late a change is
+/// heard, and how long the player can be held up (a busy machine) without a gap.
+pub const QUEUE_FRAMES: usize = BLOCK * 16;
+
+impl Player {
+    /// Measure the song's levels (an offline render), then start playing it. Takes as
+    /// long as rendering the song once; pass known levels to [`Player::with_levels`] to skip it.
+    pub fn new(engine: &MusicEngine, sample_rate: u32, looping: bool) -> Player {
+        let levels = Levels::measure(engine, sample_rate, looping);
+        Player::with_levels(engine, sample_rate, levels, looping)
+    }
+
+    pub fn with_levels(engine: &MusicEngine, sample_rate: u32, levels: Levels, looping: bool) -> Player {
+        Player::start(Performance::new(engine, sample_rate, levels, looping))
+    }
+
+    /// Play a prepared performance.
+    pub fn start(performance: Performance) -> Player {
+        let sample_rate = performance.sample_rate;
+        let shared = Arc::new(Shared {
+            wishes: Mutex::new(Wishes::default()),
+            pending: Mutex::new(None),
+            info: Mutex::new(SongInfo::of(&performance)),
+            status: Mutex::new(PlayerStatus { speed: 1.0, ..PlayerStatus::default() }),
+            queue: Queue::new(QUEUE_FRAMES),
+            running: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            underruns: AtomicUsize::new(0),
+        });
+        let worker_shared = shared.clone();
+        let worker = std::thread::Builder::new()
+            .name("salt-realtime".to_string())
+            .spawn(move || work(performance, worker_shared))
+            .expect("cannot start the real-time player thread");
+        Player { shared, sample_rate, worker: Some(worker) }
+    }
+
+    /// Switch to a new version of the song (an edit): at the next bar line, or straight
+    /// away. It carries on from the same point, with the same controls.
+    pub fn replace(&self, performance: Performance, at_bar: bool) {
+        *self.shared.info.lock().unwrap_or_else(PoisonError::into_inner) = SongInfo::of(&performance);
+        *self.shared.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some((performance, at_bar));
+    }
+
+    /// Copy audio into the sound card's buffer (interleaved, any channel count). Never
+    /// blocks: if the queue has run dry it plays silence and counts an underrun.
+    pub fn fill(&self, out: &mut [f32], channels: usize) {
+        let channels = channels.max(1);
+        let queue = &self.shared.queue;
+        let paused = self.shared.paused.load(Ordering::Relaxed);
+        let mut r = queue.read.load(Ordering::Relaxed);
+        let mut available = queue.queued();
+        let mut ran_dry = false;
+        for frame in out.chunks_mut(channels) {
+            let (l, r_) = if paused {
+                (0.0, 0.0)
+            } else {
+                match queue.pop(&mut r, &mut available) {
+                    Some(pair) => pair,
+                    None => {
+                        ran_dry = true;
+                        (0.0, 0.0)
+                    }
+                }
+            };
+            match frame.len() {
+                1 => frame[0] = 0.5 * (l + r_),
+                _ => {
+                    frame[0] = l;
+                    frame[1] = r_;
+                    frame[2..].iter_mut().for_each(|s| *s = 0.5 * (l + r_));
+                }
+            }
+        }
+        queue.read.store(r, Ordering::Release);
+        if ran_dry && !self.shared.finished.load(Ordering::Relaxed) {
+            self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn wish(&self, change: impl FnOnce(&mut Wishes)) {
+        let mut wishes = self.shared.wishes.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut wishes);
+        wishes.changed += 1;
+    }
+
+    fn info(&self) -> SongInfo {
+        self.shared.info.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn change_track(&self, track: &str, change: impl FnOnce(&mut TrackWish)) -> Result<(), String> {
+        let info = self.info();
+        if !info.tracks.iter().any(|t| t == track) {
+            return Err(format!("No track '{}' (tracks: {})", track, info.tracks.join(", ")));
+        }
+        self.wish(|w| change(w.tracks.entry(track.to_string()).or_default()));
+        Ok(())
+    }
+
+    /// The song's tracks: its instrument lines (by name) and drums.
+    pub fn tracks(&self) -> Vec<String> {
+        self.info().tracks
+    }
+
+    /// Whether a track is a drum (drums cannot change instrument).
+    pub fn is_drum(&self, track: &str) -> bool {
+        let info = self.info();
+        info.tracks.iter().position(|t| t == track).is_some_and(|i| info.drum_tracks[i])
+    }
+
+    /// The sampled instruments the song declares (any instrument line can switch to one).
+    pub fn instruments(&self) -> Vec<String> {
+        self.info().instruments
+    }
+
+    pub fn timeline(&self) -> Vec<TimelineEntry> {
+        self.info().timeline
+    }
+
+    /// Length of the song, in seconds at its own tempo.
+    pub fn seconds(&self) -> f64 {
+        self.info().seconds
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Play faster or slower (1 is the song's own tempo). A speed that is not a
+    /// finite number is ignored.
+    pub fn set_speed(&self, speed: f64) {
+        if !speed.is_finite() {
+            return;
+        }
+        self.wish(|w| w.speed = speed.clamp(0.25, 4.0));
+    }
+
+    /// Move every note up or down by semitones.
+    pub fn set_transpose(&self, semitones: i32) {
+        self.wish(|w| w.transpose = semitones.clamp(-24, 24));
+    }
+
+    /// The whole song's volume (1 as rendered), faded over `fade` seconds. A volume
+    /// that is not a finite number is ignored; so is a fade that is not (no fade).
+    pub fn set_volume(&self, volume: f32, fade: f32) {
+        if !volume.is_finite() {
+            return;
+        }
+        let fade = if fade.is_finite() { fade.max(0.0) } else { 0.0 };
+        self.wish(|w| w.volume = (volume.max(0.0), fade));
+    }
+
+    /// Fade a track to a gain (1 as written) over `fade` seconds. Both must be
+    /// finite numbers.
+    pub fn set_gain(&self, track: &str, gain: f32, fade: f32) -> Result<(), String> {
+        if !gain.is_finite() || !fade.is_finite() {
+            return Err(format!("A gain and fade need finite numbers (got {} and {})", gain, fade));
+        }
+        self.change_track(track, |t| {
+            t.gain = gain.max(0.0);
+            t.fade = fade.max(0.0);
+        })
+    }
+
+    pub fn mute(&self, track: &str, muted: bool) -> Result<(), String> {
+        self.change_track(track, |t| t.muted = muted)
+    }
+
+    pub fn solo(&self, track: &str, soloed: bool) -> Result<(), String> {
+        self.change_track(track, |t| t.soloed = soloed)
+    }
+
+    /// Play a track's notes on another of the song's instruments (None: its own).
+    pub fn set_instrument(&self, track: &str, instrument: Option<&str>) -> Result<(), String> {
+        let info = self.info();
+        if self.is_drum(track) {
+            return Err(format!("'{}' is a drum; only instrument lines can change instrument", track));
+        }
+        if let Some(name) = instrument {
+            if !info.instruments.iter().any(|n| n == name) {
+                return Err(format!("No instrument '{}' in this song (it has: {})", name, info.instruments.join(", ")));
+            }
+        }
+        self.change_track(track, |t| t.instrument = instrument.map(str::to_string))
+    }
+
+    /// Jump to the first time a section plays.
+    pub fn go_to(&self, section: &str) -> Result<(), String> {
+        let at = self
+            .info()
+            .timeline
+            .iter()
+            .find(|e| e.section == section)
+            .map(|e| e.start)
+            .ok_or_else(|| format!("No section '{}'", section))?;
+        self.seek(at);
+        Ok(())
+    }
+
+    /// Jump to a point of the song (seconds at its own tempo). A time that is not a
+    /// finite number is ignored.
+    pub fn seek(&self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
+        self.wish(|w| w.seek = Some((seconds, w.changed)));
+    }
+
+    pub fn pause(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire)
+    }
+
+    pub fn status(&self) -> PlayerStatus {
+        let mut status = self.shared.status.lock().map(|s| s.clone()).unwrap_or_default();
+        status.underruns = self.shared.underruns.load(Ordering::Relaxed);
+        status
+    }
+
+    /// Every track and how it is asked to play.
+    pub fn track_settings(&self) -> Vec<(String, TrackWish)> {
+        let tracks = self.tracks();
+        let w = self.shared.wishes.lock().unwrap_or_else(PoisonError::into_inner);
+        tracks
+            .into_iter()
+            .map(|t| {
+                let wish = w.tracks.get(&t).cloned().unwrap_or_default();
+                (t, wish)
+            })
+            .collect()
+    }
+
+    /// The tempo factor and transpose asked for.
+    pub fn speed_and_transpose(&self) -> (f64, i32) {
+        let w = self.shared.wishes.lock().unwrap_or_else(PoisonError::into_inner);
+        (w.speed, w.transpose)
+    }
+}
+
+/// The player's thread: keep the queue topped up, a block at a time.
+fn work(mut performance: Performance, shared: Arc<Shared>) {
+    let mut seen = Wishes::default();
+    let (mut left, mut right) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    while shared.running.load(Ordering::Acquire) {
+        if shared.queue.free() < BLOCK * 2 || shared.paused.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        // A new version of the song takes over at its bar line (or now).
+        let mut adopted = false;
+        if let Ok(mut pending) = shared.pending.try_lock() {
+            if let Some((_, at_bar)) = pending.as_ref() {
+                let here = performance.frame as f64;
+                let switch = if *at_bar { performance.next_bar(here) } else { here };
+                if switch < here + BLOCK as f64 {
+                    let (mut next, _) = pending.take().unwrap();
+                    let old = std::mem::replace(&mut performance, Performance::empty(next.sample_rate));
+                    next.take_over(old, switch.max(here));
+                    performance = next;
+                    adopted = true;
+                }
+            }
+        }
+        let latest = shared.wishes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if adopted {
+            // The new version hears every wish again (by track name).
+            let mut neutral = Wishes {
+                speed: performance.speed,
+                transpose: performance.transpose,
+                volume: latest.volume,
+                seek: latest.seek,
+                ..Wishes::default()
+            };
+            performance.apply(&latest, &mut neutral);
+            seen = latest;
+        } else if latest.changed != seen.changed {
+            performance.apply(&latest, &mut seen);
+        }
+        performance.next_block(&mut left, &mut right);
+        shared.queue.push(&left, &right);
+        if let Ok(mut status) = shared.status.try_lock() {
+            // What the listener hears now is a queue's length behind.
+            let behind = shared.queue.queued() as f64 / 2.0 / performance.sample_rate as f64 * performance.speed;
+            let position = (performance.position() - behind).rem_euclid(performance.seconds.max(1e-9));
+            status.position = position;
+            status.section = performance.timeline.iter().find(|e| position >= e.start && position < e.end).map(|e| e.section.clone());
+            status.speed = performance.speed;
+            status.transpose = performance.transpose;
+            status.finished = performance.finished;
+        }
+        if performance.finished {
+            shared.finished.store(true, Ordering::Release);
+            // Let the queue drain, then stop working.
+            while shared.running.load(Ordering::Acquire) && shared.queue.queued() > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            break;
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.shared.running.store(false, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile(source: &str) -> MusicEngine {
+        let compiled = crate::driver::compile_with(source, None, false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        compiled.song
+    }
+
+    fn perform(performance: &mut Performance, frames: usize) -> (Vec<f32>, Vec<f32>) {
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        while left.len() < frames {
+            performance.next_block(&mut l, &mut r);
+            left.extend_from_slice(&l);
+            right.extend_from_slice(&r);
+        }
+        left.truncate(frames);
+        right.truncate(frames);
+        (left, right)
+    }
+
+    const SONG: &str = "@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nsidechain 0.5\nhumanize 0.3\nsection a\n  piano octave 4 qD4 qF4 qA4 qC5 | h{Dm7} h{Gm7} |\n  bass octave 2 hD2 hA1 | hG1 hA1 |\n  kick \"x...x...x...x...\"\n  snare \"....x.......x...\"\n  hihat \"x.x.x.x.x.x.x.x.\"\nend\nplay a\n";
+
+    #[test]
+    fn test_unchanged_performance_matches_the_offline_render() {
+        let engine = compile(SONG);
+        let rate = 22_050;
+        let offline = engine.render_with(rate, &RenderOptions { seamless_loop: false, ..RenderOptions::default() });
+        let levels = Levels::measure(&engine, rate, false);
+        let mut performance = Performance::new(&engine, rate, levels, false);
+        let frames = offline.left.len();
+        let (left, right) = perform(&mut performance, frames);
+        let worst =
+            offline.left.iter().zip(&left).chain(offline.right.iter().zip(&right)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        // The offline render fades out its last 50 ms; compare up to there.
+        let fade = (rate as f64 * 0.05) as usize;
+        let until = (offline.arrangement_seconds * rate as f64) as usize - fade;
+        let worst_body = offline.left[..until].iter().zip(&left[..until]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst_body < 1e-4, "largest difference {} (whole song {})", worst_body, worst);
+    }
+
+    #[test]
+    fn test_muting_a_track_takes_it_out() {
+        let engine = compile(SONG);
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, true);
+        let mut all = Performance::new(&engine, rate, levels, true);
+        let mut no_bass = Performance::new(&engine, rate, levels, true);
+        assert!(no_bass.tracks().iter().any(|t| t == "bass"), "{:?}", no_bass.tracks());
+        no_bass.set_gain("bass", 0.0, 0.0);
+        let (a, _) = perform(&mut all, rate as usize);
+        let (b, _) = perform(&mut no_bass, rate as usize);
+        let energy = |x: &[f32]| x.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
+        assert!(energy(&b) < energy(&a) * 0.9, "{} vs {}", energy(&b), energy(&a));
+    }
+
+    #[test]
+    fn test_transpose_raises_the_pitch() {
+        let engine = compile("@salt 1\ntempo 120\nsection a\n  sine wA4 |\nend\nplay a\n");
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, false);
+        let mut up = Performance::new(&engine, rate, levels, false);
+        up.set_transpose(12);
+        let (left, _) = perform(&mut up, rate as usize);
+        // Count zero crossings over half a second in the middle of the note.
+        let window = &left[rate as usize / 4..rate as usize * 3 / 4];
+        let crossings = window.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        let hz = crossings as f64 / 2.0 / 0.5;
+        assert!((hz - 880.0).abs() < 20.0, "{} Hz", hz);
+    }
+
+    #[test]
+    fn test_faster_speed_reaches_later_notes_sooner() {
+        let engine = compile(SONG);
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, true);
+        let mut fast = Performance::new(&engine, rate, levels, true);
+        fast.set_speed(2.0);
+        perform(&mut fast, rate as usize);
+        assert!((fast.position() - 2.0).abs() < 0.05, "{}", fast.position());
+    }
+
+    #[test]
+    fn test_numbers_that_are_not_finite_change_nothing() {
+        let engine = compile(SONG);
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, true);
+        let mut performance = Performance::new(&engine, rate, levels, true);
+        performance.set_speed(f64::NAN);
+        performance.seek(f64::INFINITY);
+        performance.set_volume(f32::NAN, 1.0);
+        performance.set_volume(1.0, f32::NAN);
+        performance.set_gain("bass", f32::INFINITY, f32::NAN);
+        let (left, right) = perform(&mut performance, rate as usize);
+        assert!(left.iter().chain(&right).all(|s| s.is_finite()) && left.iter().any(|s| s.abs() > 0.01));
+        assert!((performance.position() - 1.0).abs() < 0.05, "{}", performance.position());
+    }
+
+    #[test]
+    fn test_looping_comes_back_to_the_start() {
+        let engine = compile(SONG);
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, true);
+        let mut performance = Performance::new(&engine, rate, levels, true);
+        let length = performance.seconds();
+        perform(&mut performance, (rate as f64 * (length + 0.5)) as usize);
+        assert!((performance.position() - 0.5).abs() < 0.05, "{}", performance.position());
+        assert!(!performance.finished());
+    }
+
+    #[test]
+    fn test_streaming_convolution_matches_the_offline_one() {
+        let ir: Vec<f32> = (0..3000).map(|i| (i as f32 * 0.37).sin() * (-(i as f32) / 800.0).exp()).collect();
+        let input: Vec<f32> = (0..BLOCK * 10).map(|i| ((i * 7919) % 13) as f32 / 13.0 - 0.5).collect();
+        let mut expected = vec![0.0f32; input.len()];
+        crate::reverb::convolve_add(&input, &ir, &mut expected, 0.5);
+        let mut convolver = Convolver::new(&ir, &ir);
+        let mut got = Vec::new();
+        for block in input.chunks(BLOCK) {
+            let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            convolver.process(block, &mut l, &mut r, 0.5);
+            got.extend_from_slice(&l);
+        }
+        let worst = expected.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "{}", worst);
+    }
+
+    #[test]
+    fn test_a_new_version_takes_over_at_the_bar_line() {
+        let rate = 22_050;
+        let first = compile(SONG);
+        let second = compile(&SONG.replace("qD4 qF4", "qE4 qG4"));
+        let levels = Levels::measure(&first, rate, true);
+        let mut playing = Performance::new(&first, rate, levels, true);
+        playing.set_gain("bass", 0.5, 0.0);
+        perform(&mut playing, rate as usize / 2);
+        // A bar at 120 bpm is 2 seconds.
+        let bar = playing.next_bar(playing.frame as f64);
+        assert!((bar / rate as f64 - 2.0).abs() < 0.01, "{}", bar / rate as f64);
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        while bar >= (playing.frame + BLOCK as u64) as f64 {
+            playing.next_block(&mut l, &mut r);
+        }
+        let ringing = playing.voices.len();
+        let mut next = Performance::new(&second, rate, levels, true);
+        next.take_over(playing, bar);
+        assert!(ringing > 0 && next.voices.len() == ringing);
+        assert!((next.time_at(bar) - 2.0).abs() < 1e-6);
+        let bass = next.tracks().iter().position(|t| t == "bass").unwrap();
+        assert_eq!(next.gains[bass].target, 0.5, "track levels carry over");
+        // The new version's first notes of bar 2 start on the bar line.
+        next.next_block(&mut l, &mut r);
+        assert!(next.voices.iter().any(|v| (v.start as f64 - bar).abs() < rate as f64 * 0.01));
+    }
+
+    #[test]
+    fn test_limiter_leaves_normal_levels_alone() {
+        assert_eq!(limit(0.89), 0.89);
+        assert!(limit(3.0) <= 1.0 && limit(-3.0) >= -1.0 && limit(0.95) < 0.95);
+    }
+}

@@ -1,0 +1,23 @@
+// this is a comment
+// the BPM determines the beats per minute
+bpm 140
+
+// the time signature determines how many beats per bar
+time_signature 4/4
+
+// the section keyword can be followed by any identifier for the user to make it easy to find and play a section
+section intro
+
+    // the kick keyword, which can be called with @, the & indicates that the kick will play on beats 1 and 3
+    kick @ 1 & 3
+    // the hi_hat keyword, which can be called with @, the : indicates that the hi-hat will play on beats 1 to 4
+    hihat @ 1:4
+    // the snare keyword, which can be called with @, it will only play on the 3rd beat
+    snare @ 3
+    // the loop keyword, indicating that this loop will play 4 times
+    loop 4
+
+// the end keyword, ending the section
+end_section
+
+// there is no start keyword needed, the song will play by itself as the user will type in the IDE that we will create

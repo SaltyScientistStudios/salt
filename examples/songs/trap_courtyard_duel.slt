@@ -1,0 +1,85 @@
+@salt 1
+// Courtyard Duel: half-time trap for a duel, built on a sliding 808.
+// The 808 plays where the kick plays and slides up an octave on every chord; the
+// snare lands on beat 3 (half-time); hi-hats roll in 16th-note triplets.
+// Strings stab once, then leave a bar of air; the bell melody rests between phrases.
+// Chords, two bars each: Dm | Bb | Gm | A
+// Degrees in D minor: D=1 E=2 F=3 G=4 A=5 Bb=6 C=7 (C#=7s); +7 is an octave up.
+
+bpm 140
+scale D_minor
+reverb 0.25
+sidechain 0.2
+
+instrument spic  = "~/Music/salt-samples/VSCO-2-CE/ViolinEnsSpic.sfz" or strings
+instrument harp_ = "~/Music/salt-samples/VSCO-2-CE/Harp.sfz" or harp tune +10
+drumkit "/Library/Application Support/Logic/Sampler Instruments/03 Drums & Percussion/04 Drum Kit Designer/Drum Kit Designer/Stereo/SoCal Kit.exs"
+
+// ---- 808: on the kick, sliding up an octave ----
+phrase b808_dm = q.D1 qD1 ~ q.D2 | hD1 h_ |
+phrase b808_bb = q.Bb1 qBb1 ~ q.Bb2 | hBb1 h_ |
+phrase b808_gm = q.G1 qG1 ~ q.G2 | hG1 h_ |
+phrase b808_a  = q.A1 qA1 ~ q.A2 | hA1 qA1 ~ qC#2 |
+
+// ---- drums (two bars each) ----
+phrase kick_ab   = "x.....x...x.....|x..............."
+phrase kick_turn = "x.....x...x.....|x.......x...x..."
+phrase snare_ht  = "........X.......|........X......o"
+phrase hats      = "x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x."
+phrase hats_roll = "x.x.x.x.x.x.x.x.|x.....x.....x.....xxxxxx"
+phrase open      = "..............x.|................"
+
+// ---- strings: one stab, then a bar of air ----
+phrase stab_dm = e_ eD4 & F4 & A4 e_ eD4 & F4 & A4 q_ e_ eD4 & F4 & A4 | w_ |
+phrase stab_bb = e_ eD4 & F4 & Bb4 e_ eD4 & F4 & Bb4 q_ e_ eD4 & F4 & Bb4 | w_ |
+phrase stab_gm = e_ eD4 & G4 & Bb4 e_ eD4 & G4 & Bb4 q_ e_ eD4 & G4 & Bb4 | w_ |
+phrase stab_a  = e_ eC#4 & E4 & A4 e_ eC#4 & E4 & A4 q_ e_ eC#4 & E4 & A4 | w_ |
+
+// ---- melody ----
+phrase tune    = hA5 qG5 qF5 | w_ | hBb5 qA5 qG5 | w_ | hG5 qF5 qE5 | w_ | qA5 qC#6 qE6 qD6 | wA5 |
+phrase answer  = hD6 qC6 qA5 | w_ | hD6 qC6 qBb5 | w_ | hBb5 qA5 qG5 | w_ | qA5 qC#6 qE6 qA6 | wA6 |
+
+// ---- breakdown harp ----
+phrase harp_b = eD3 eF3 eA3 eD4 eF4 eD4 eA3 eF3 | eD3 eF3 eA3 eD4 h_ | eBb3 eD4 eF4 eBb4 eD5 eBb4 eF4 eD4 | eBb3 eD4 eF4 eBb4 h_ | eG3 eBb3 eD4 eG4 eBb4 eG4 eD4 eBb3 | eG3 eBb3 eD4 eG4 h_ | eA3 eC#4 eE4 eA4 eC5 eA4 eE4 eC#4 | eA3 eC#4 eE4 eA4 h_ |
+
+section intro
+  808   b808_dm b808_bb
+  hihat hats hats_roll
+end_section
+
+section a
+  808   b808_dm b808_bb b808_gm b808_a
+  spic  octave 4 volume 0.6 stab_dm stab_bb stab_gm stab_a
+  bell  octave 5 volume 0.6 tune
+  kick  kick_ab kick_ab kick_ab kick_turn
+  snare snare_ht*4
+  hihat hats hats_roll hats hats_roll
+  open_hat open*4
+end_section
+
+section b
+  808   wD1 | wD1 | wBb1 | wBb1 | wG1 | wG1 | wA1 | hA1 h_ |
+  harp_ octave 3 volume 0.7 harp_b
+  bell  octave 5 volume 0.5 w_ | w_ | answer
+  kick  "x...............|................"*4
+  rim   "........x.......|........x......."*4
+end_section
+
+section a2
+  808   b808_dm b808_bb b808_gm b808_a
+  spic  octave 4 volume 0.6 stab_dm stab_bb stab_gm stab_a
+  bell  octave 5 volume 0.6 answer
+  kick  kick_ab kick_ab kick_ab kick_turn
+  snare snare_ht*4
+  hihat hats_roll*4
+  open_hat open*4
+  crash "X..............."
+end_section
+
+section outro
+  808   hD2 ~ hD1 | w_ |
+  kick  "x...............|................"
+  crash "X...............|................"
+end_section
+
+play intro, a, b, a2, outro

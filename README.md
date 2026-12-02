@@ -1,0 +1,340 @@
+# salt
+
+**An AI-friendly music language and audio engine for games, and for anything else that needs music.**
+
+Salt songs are plain text (`.slt` files). They compile with precise, compiler-style errors, render
+to WAV, play in a live player that swaps in every edit at the next bar, and run inside games as a
+dynamic music engine. An MCP server lets AI coding agents (Claude Code, Codex, Claude Desktop) write,
+check, analyse and render music and game audio, and an "ears" tool (`analyze_song`) tells an agent
+that cannot hear what its song sounds like.
+
+```salt
+@salt 1
+tempo 96
+key A minor
+reverb 0.3
+
+section verse
+  flute  q.A5 eC6 qE6 D6 | hC6 B5 | q.A5 eC6 qE6 G6 | wA5 |
+  piano  p h{Am} h{F} | h{C} h{G} | h{Am} h{F} | w{Am} |
+  bass   hA2 F2 | hC3 G2 | hA2 F2 | wA2 |
+  kick   "x.......x.x....."
+  snare  "....x.......x..."
+  hihat  "x.x.x.x.x.x.x.x."
+end
+
+play verse*2
+```
+
+Save it as `hello.slt`, then:
+
+```bash
+salt-lang play hello.slt     # play it once
+salt-lang live hello.slt     # loop it with a web player at http://127.0.0.1:7878/; every save swaps in at the next bar
+salt-lang render hello.slt   # write hello.wav
+```
+
+Without sample libraries every instrument uses salt's own synthesized sounds; with them, the same
+song plays sampled instruments ([Samples and licensing](#samples-and-licensing)). Complete songs are in
+[`examples/songs/`](examples/songs/): three game themes made only from sounds a game may ship
+(an adventure main theme, a village loop with intensity layers, an SNES-style battle theme) and
+seven genres (lo-fi, rock, orchestral, chiptune, trap, funk, jazz); and the whole language is in
+[docs/LANGUAGE.md](docs/LANGUAGE.md).
+
+## Contents
+
+- [Requirements and platforms](#requirements-and-platforms)
+- [Install](#install)
+- [Use it from an AI agent](#use-it-from-an-ai-agent)
+- [Two ways to play music in a game](#two-ways-to-play-music-in-a-game)
+- [Samples and licensing](#samples-and-licensing)
+- [Command line](#command-line)
+- [Environment variables](#environment-variables)
+- [Performance](#performance)
+- [Architecture](#architecture)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Requirements and platforms
+
+- **Rust 1.88 or later** to build.
+- **macOS, Linux and Windows.** The `playback` feature (sound output, used by the CLI, the live
+  player and the MCP server) goes through [cpal](https://crates.io/crates/cpal): on Linux it needs
+  the ALSA development headers and `pkg-config` (`sudo apt install libasound2-dev pkg-config` on
+  Debian and Ubuntu, `sudo dnf install alsa-lib-devel pkgconf-pkg-config` on Fedora). A game built
+  with `default-features = false` needs neither.
+- **macOS only:** reading Logic Pro's and GarageBand's sample libraries and Logic's recorded rooms
+  (`room "Prince Hall"`), and decoding compressed audio other than `.sf3` SoundFonts (ALAC CAF, AAC,
+  MP3, FLAC) through AudioToolbox, with `afconvert` as the fallback. Everywhere, salt reads WAV,
+  AIFF, uncompressed CAF, SFZ, `.sf2` and `.sf3` SoundFonts itself.
+- **For `salt-lang setup download`:** `git` (VSCO 2, Salamander, Sonatina), `curl` and a `tar` that
+  can unpack `.7z` archives (the shippable set). That is bsdtar (libarchive), the `tar` of macOS;
+  GNU tar, the usual `tar` on Linux, cannot unpack `.7z`, so put libarchive's `bsdtar` first on your
+  PATH as `tar`, or unpack those two archives yourself.
+
+## Install
+
+The command line tool, with the live player and the MCP server:
+
+```bash
+cargo install salt-lang
+```
+
+As a library in a game (the crate is `salt-lang`, the library is `salt`):
+
+```toml
+[dependencies]
+salt-lang = { version = "0.1", default-features = false }
+```
+
+```rust
+use salt::game::{GameMusic, When};
+```
+
+The `playback` feature (on by default) opens the sound card through cpal. Games feed salt's audio
+into their own mixer instead, so they turn it off with `default-features = false`: then salt never
+touches the audio device and needs no system audio libraries. For Unity, Godot and C, build the
+native library from this repository with `cargo build --release --no-default-features`
+(see [docs/GAMES.md](docs/GAMES.md)).
+
+## Use it from an AI agent
+
+`salt-lang mcp` is an MCP server over stdio. Install `salt-lang` first (`cargo install salt-lang`),
+then add it to your agent:
+
+| Agent | How |
+| --- | --- |
+| Claude Code (plugin) | `/plugin install salt --marketplace SaltyScientistStudios/salt` (Claude Code 2.1.275 or later). On older versions: `/plugin marketplace add SaltyScientistStudios/salt`, then `/plugin install salt@salt` |
+| Claude Code (MCP only) | `claude mcp add --transport stdio salt --scope user -- salt-lang mcp` |
+| OpenAI Codex | `codex mcp add salt -- salt-lang mcp`, or in `~/.codex/config.toml`: `[mcp_servers.salt]` with `command = "salt-lang"` and `args = ["mcp"]` |
+| Claude Desktop | in `claude_desktop_config.json`: `{"mcpServers":{"salt":{"command":"salt-lang","args":["mcp"]}}}` |
+
+The Claude Code plugin needs `salt-lang` on your PATH. It adds the MCP server and a skill that
+teaches the agent the workflow: write, check, analyze, play, render.
+
+Then ask for music: "write a calm exploration theme for my game, with a tense layer for when
+enemies are near". The agent's tools:
+
+| Tool | What it does |
+| --- | --- |
+| `salt_reference` | The language reference, with advice on writing songs that sound good |
+| `song_examples` | Complete example songs by genre, to use as templates |
+| `setup_samples` | Which sample libraries are here and in use; choose them, or download the free ones (asks you first) |
+| `instrument_catalog` | Recommended sampled instruments that are installed, with roles, measured tuning, a declaration to copy, and which may ship in a game |
+| `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets) |
+| `check_song` | Compile without playing: errors with suggestions, or the arrangement |
+| `analyze_song` | The "ears": the loudness arc, the chords that sound in each bar, clashes, sour melody notes, the melody's shape, tuning, grating sounds and the balance of the mix |
+| `show_notes` | One section bar by bar: every part's notes by name, with the chord |
+| `mix_levels` | How loud each part is in each section, and what buries the tune |
+| `check_tuning` | How far an instrument is from A440, and the `tune` that fixes it |
+| `play_song` | Play in the live player; call again after each edit to hot-swap it at the next bar |
+| `control_player` | Stop, resume, restart, jump to a section, volume |
+| `player_status` | Position, section, version, errors from the latest edit |
+| `render_song` | Write a WAV; with no song given, renders exactly what is playing |
+
+mcp-name: io.github.SaltyScientistStudios/salt
+
+More in [docs/MCP.md](docs/MCP.md): Codex and Claude Desktop setup, the workflow, and adding your
+own instruments to the catalog.
+
+## Two ways to play music in a game
+
+| | `salt::game::GameMusic` | `salt::realtime::Player` |
+| --- | --- | --- |
+| How | Each section is rendered ahead, once per intensity layer (stems), then mixed | The song is played note by note as it runs |
+| Changes during play | Switch sections on the next beat, bar or section end; intensity layers fade in and out; stingers on top | Mute, solo and gain per track, speed, transpose, switch a line to another instrument, jump to a section; an edited song swaps in at the next bar |
+| Output | Mono (every channel gets the same signal) | Stereo |
+| Cost | About 30 ms of CPU per minute of audio; rendered sections in memory, or streamed from disk | About 3% of one core (orchestral song with hall reverb, Apple M-series); the song's samples in memory |
+| What ships | `.slt` files and samples that may ship, or audio exported with `salt-lang export` (any library) | `.slt` files and the raw samples, so only libraries that may ship |
+| Languages | Rust, C (`include/salt.h`), C# for Unity and Godot (`bindings/csharp`) | Rust |
+
+`GameMusic` is described in [docs/GAMES.md](docs/GAMES.md). `Player` in a Rust game:
+
+```rust
+use salt::realtime::{Levels, Performance, Player};
+use std::sync::Arc;
+
+let source = std::fs::read_to_string("assets/music/theme.slt")?;
+let compiled = salt::driver::compile_with(&source, Some("assets/music".into()), false, Some("theme.slt".into()), true);
+if !compiled.ok() {
+    return Err(compiled.errors.join("\n\n").into());
+}
+let levels = Levels::measure(&compiled.song, 48_000, true); // renders once: keep these numbers
+let player = Arc::new(Player::with_levels(&compiled.song, 48_000, levels, true)); // or Player::new(&song, rate, looping)
+
+// In the audio callback (never blocks or allocates): interleaved, any channel count.
+player.fill(&mut buffer, 2);
+
+// From game code, any thread:
+player.go_to("battle")?;                 // jump to a section
+player.set_speed(1.1);                   // 10% faster
+player.set_transpose(2);                 // up a whole step
+player.set_gain("strings", 0.0, 1.5)?;   // fade a line out over 1.5 s
+player.mute("snare", true)?;             // drums are tracks named per drum: kick, snare, hihat, ...
+player.set_instrument("melody", Some("oboe"))?; // another instrument the song declares
+
+// A new version of the song (an edit, or a variation) swaps in at the next bar:
+let edited = salt::driver::compile_with(&new_source, Some("assets/music".into()), false, None, true);
+player.replace(Performance::new(&edited.song, 48_000, levels, true), true);
+```
+
+Tracks are the song's instrument lines by name, plus one per drum (`player.tracks()` lists them).
+Changes are heard after the player's queue, about 170 ms.
+
+## Samples and licensing
+
+Salt ships no samples. It plays sampled instruments from libraries you have or download, and falls
+back to its own synthesized sounds for anything missing. Choose once:
+
+```bash
+salt-lang setup                              # what is on this machine, and what is in use
+salt-lang setup use shippable,vsco,logic     # choose the sources (builtin: synthesized only)
+salt-lang setup download shippable,vsco      # fetch free libraries into ~/Music/salt-samples
+```
+
+The MCP tool `setup_samples` does the same, and asks you before choosing or downloading anything.
+
+| Source | What it is | License | May ship inside a game |
+| --- | --- | --- | --- |
+| `shippable` | The shippable set: FreePats (upright piano, concert harp, clarinet, nylon guitar) and MuseScore_General (a whole General MIDI set with drum kits), about 140 MB. In listening tests as good as Logic's library. | FreePats CC0; MuseScore_General MIT | Yes: put MuseScore_General's license notice in the game's credits |
+| `vsco` | VSCO 2 Community Edition: an orchestra, about 3.2 GB | CC0 | Yes |
+| `salamander` | Salamander Grand Piano, about 0.75 GB | CC BY 3.0 | Yes: credit Alexander Holm |
+| `sonatina` | Sonatina Symphonic Orchestra: solo strings, choir, celesta, about 1.5 GB | CC Sampling Plus 1.0 | No: rendered music only |
+| `logic` | Logic Pro's library (macOS, if you own Logic). Logic 11's `Logic Pro Library.bundle` is found in `~/Music` or on another drive (or set `SALT_LOGIC_LIBRARY`); Settings > Sound Library downloads the full library, about 72 GB. | Apple's license | No: rendered music only |
+| `garageband` | GarageBand's smaller library (macOS; Logic's covers it) | Apple's license | No: rendered music only |
+| `own` | Your own `.sfz` files, SoundFonts (`.sf2`, `.sf3`) or folders of samples named by note, in `~/Music/Samples`, `~/Samples`, `~/Documents/soundfonts` or `~/Library/Audio/Sounds/Banks` | Yours to check | No: rendered music only |
+| `builtin` | Salt's synthesized sounds | Part of salt | Yes |
+
+The rule: **music a game plays live ships the raw samples.** A game that plays songs as scripts
+(`GameMusic` loading `.slt` files, or `realtime::Player`) carries the sample files inside it, so it
+may use only libraries marked "may ship" (`instrument_catalog` marks their instruments `[ships]`)
+and built-in sounds. Everything else is for music rendered to audio (`salt-lang render`,
+`salt-lang export`): the rendered music is yours to ship, the samples are not. Put the
+MuseScore_General license notice and the Salamander credit in the game's credits when you use them.
+Never use ripped game audio. Check each library's license yourself; this table is a guide, not
+legal advice.
+
+Reason's sounds come packed in ReFills, which salt cannot open; samples exported from Reason as WAV
+files (one per note) work as a folder instrument.
+
+## Command line
+
+```text
+salt-lang <song.slt>                         play a song once
+salt-lang play <song.slt> [--loop]           play once, or loop until Ctrl-C
+salt-lang live <song.slt> [--port N]         live player with a web page; reloads when the file is saved
+salt-lang render <song.slt> [-o out.wav] [--loop] [--rate 44100] [--profile]
+                                             write a WAV (--loop: exact-length seamless loop for games;
+                                             --profile: where time and memory go)
+salt-lang check <song.slt>                   report errors and show the arrangement
+salt-lang analyze <song.slt>                 what the song sounds like: arc, chords, clashes, melody, tuning
+salt-lang notes <song.slt> <section> [from] [to]   a section's notes by name, bar by bar, with chords
+salt-lang levels <song.slt>                  how loud each part is in each section, and what buries the tune
+salt-lang score <song.slt> [-o song.musicxml]  sheet music to open in MuseScore (drums left out)
+salt-lang upgrade <song.slt> [-o out.slt | --in-place]
+                                             bring a song up to the current language, checked to play the same
+salt-lang game <song.slt>                    try a song as game music: switch sections, intensity, stingers
+salt-lang perform <song.slt> [--bench]       play in real time and change it as it plays:
+                                             mute, solo, gain, speed, transpose, instrument
+salt-lang export <song.slt> [-o dir] [--rate 48000]
+                                             render each section and layer for a game to ship
+salt-lang tuning <instrument file>           measure how far an instrument is from A440
+salt-lang instruments [query] [--check]      list sampled instruments; --check loads each
+salt-lang catalog                            recommended sampled instruments that are installed
+salt-lang setup                              which sample libraries are here and in use
+salt-lang setup use <sources>                choose the sample sources (builtin: none)
+salt-lang setup download <libraries>         download free libraries
+salt-lang mcp                                run the MCP server (stdio) with the live player
+salt-lang                                    interactive prompt (a blank line plays what you typed)
+```
+
+`--no-samples` on any command uses only salt's built-in sounds (each sampled instrument plays its
+`or <builtin>` fallback; `drumkit` is skipped).
+
+The live player's page has play/stop, a section timeline you can click to jump, the source with an
+Apply button (Ctrl/⌘+Enter) and any errors. An edit with errors is not applied; the previous version
+keeps playing. Tick **Live controls** to play the song in real time with per-track mute, solo, level
+and instrument, and speed and key changes, heard within about 0.2 s.
+
+`python3 scripts/encode-ogg.py song.wav song.ogg` (needs the `soundfile` Python package) encodes a
+render to Ogg Vorbis at a tenth of the size, still looping seamlessly.
+
+## Environment variables
+
+| Variable | What it does |
+| --- | --- |
+| `SALT_SAMPLES` | Where free libraries are downloaded and found. Default `~/Music/salt-samples` |
+| `SALT_CONFIG` | The config file (the chosen sample sources). Default `~/.config/salt/config.json`; your own `catalog.json` sits beside it |
+| `SALT_NO_SAMPLES` | Set (to anything but `0`) for the samples-free version, like `--no-samples` |
+| `SALT_PROFILE` | Set to print where render time goes (`render --profile` sets it) |
+| `SALT_LOGIC_LIBRARY` | A Logic Pro library bundle somewhere other than `~/Music` or the root of a drive (macOS) |
+| `SALT_PORT` | The live player's port. Default 7878 |
+| `NO_COLOR` | Turn off coloured error messages |
+
+The defaults are under `$HOME`. On Windows, where `HOME` is often not set, set `SALT_SAMPLES`
+and `SALT_CONFIG`.
+
+## Performance
+
+Release build on an Apple M-series Mac, with the samples the songs name installed:
+
+| Song | Audio | Offline render | Peak memory |
+| --- | --- | --- | --- |
+| `orchestral_great_hall` (VSCO orchestra, Salamander piano) | 102 s | 0.6 s | 100 MB |
+| `lofi_rainy_window` (Salamander, VSCO, Logic drum kit) | 140 s | 2.2 s | 162 MB |
+| `rock_gravel_road` (Logic bass and drum kit) | 84 s | 0.8 s | 85 MB |
+| `chiptune_megabolt_stage` (built-in sounds) | 78 s | 0.2 s | 91 MB |
+
+Samples are read when a note first needs them, only as far as the notes play, and kept as 16-bit;
+a drum kit loads only the drums the song uses. Most of the peak is the whole-song mix buffers of
+an offline render. In a game, `GameMusic` holds `orchestral_great_hall` in about 10 MB once it is
+rendered (55 MB at the peak while rendering), or under 1 MB streamed from disk;
+`cargo run --release --no-default-features --example game_memory -- song.slt` measures your songs.
+
+## Architecture
+
+The `salt` library (`src/lib.rs`) and the `salt-lang` binary (`src/main.rs`):
+
+| Module | What it does |
+| --- | --- |
+| `scanner` | Source text to tokens; the language version |
+| `parser` | Tokens to bytecode, with error messages and suggestions |
+| `chunk` | The bytecode (16-bit operands, string table) |
+| `vm` | Runs the bytecode and builds the song |
+| `driver` | The compile pipeline shared by the CLI, the MCP server and games |
+| `error` | Compiler-style error reports |
+| `music` | Song model, instruments, drum synthesis, the offline renderer, WAV output |
+| `sampler` | Sampled instruments (EXS, SFZ, folders) and audio file reading |
+| `soundfont` | SoundFonts (`.sf2`, `.sf3`) |
+| `ext_audio` | Compressed audio through macOS AudioToolbox (macOS only) |
+| `reverb` | The hall reverb and recorded rooms (impulse responses) |
+| `snes` | The Super Nintendo sound chip (`snes N`) |
+| `realtime` | Note-by-note playback with live changes (`Player`, `Performance`) |
+| `game` | The game music player (`GameMusic`): sections, layers, stingers, export and streaming |
+| `ffi` | The C API behind `include/salt.h` |
+| `analysis` | `analyze_song`, `mix_levels`, tuning, the instrument catalog |
+| `score` | MusicXML sheet music |
+| `upgrade` | Moves songs to the current language version |
+| `setup` | Sample sources, the config file and downloads |
+| `live` | The looping live player with hot swapping (`playback` feature) |
+| `web` | The live player's web page (`playback` feature) |
+| `mcp` | The MCP server (`playback` feature) |
+
+## Contributing
+
+Issues and pull requests are welcome at <https://github.com/SaltyScientistStudios/salt>. Before sending a change:
+
+```bash
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+salt by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.

@@ -1,0 +1,99 @@
+@salt 1
+// Megabolt Stage: an NES-style action stage theme in E minor.
+// The B melody breathes, the lead bends into notes the way NES leads do,
+// and the triangle bass slides up an octave on each turnaround.
+// Form: intro, A, B, A (with a harmony line), B, C (bridge), A up a whole step, outro.
+// A: Em | C | D | B      B: Am | Em | C | D | Am | Em | C | B
+// C: G | D | Am | B (twice)
+// Degrees in E minor: E=1 F#=2 G=3 A=4 B=5 C=6 D=7 (D#=7s), up an octave: +7
+
+bpm 168
+scale E_minor
+
+// ---- melody ----
+phrase call     = e1 e1 e5 e1 e8 e1 e7 e5 | q6 e5 e3 q5 q_ |
+phrase answer   = e7 e7 e9 e7 e11 e9 e7 e6 | q.5 e7s ~ h5 |
+phrase landing  = e7 e7 e9 e7 e11 e9 e7 e6 | w5 |
+phrase climb    = hA4 q_ eG4 eA4 | hB4 qG4 q_ | q.C5 eB4 qG4 qE4 | hF#4 h_ |
+phrase climb2   = hA4 q_ eB4 eC5 | hE5 qD5 q_ | qC5 qE5 qG5 qE5 | hD#5 ~ hB4 |
+phrase bridge   = w_ | h_ qD5 qF#5 | h.A5 qB5 | wD#5 |
+phrase bridge2  = hG5 hB5 | qD6 qA5 hF#5 | qA5 qB5 hC6 | wB5 |
+
+// ---- bass ----
+phrase bass_a   = e1 e1 e8 e1 e1 e8 e1 e8 | e6 e6 e13 e6 e6 e13 e6 e13 | e7 e7 e14 e7 e7 e14 e7 e14 | e5 e5 e12 e5 e5 e12 e5 ~ e12 |
+phrase bass_b   = qA2 qA2 eA2 eA3 qA2 | qE2 qE2 eE2 eE3 qE2 | qC3 qC3 eC3 eC4 qC3 | qD3 qD3 eD3 eD4 qD3 |
+phrase bass_b2  = qA2 qA2 eA2 eA3 qA2 | qE2 qE2 eE2 eE3 qE2 | qC3 qC3 eC3 eC4 qC3 | qB2 qB2 eB2 eB3 qB2 |
+phrase bass_c   = hG2 hG3 | hD3 hD4 | hA2 hA3 | hB2 hB3 |
+
+// ---- drums ----
+phrase groove   = "x.....x.x......."
+phrase back     = "....X.......X..."
+phrase fill     = "....x...x.x.xxxx"
+phrase hats     = "x.x.x.x.x.x.x.x."
+phrase half     = "x.......x......."
+
+section intro
+  triangle octave 2 bass_a
+  kick  half*3 groove
+  hihat hats*2 "x.x.x.x.xxxxxxxx" hats
+  snare "................"*3 fill
+end_section
+
+section a
+  square  call answer call landing
+  triangle octave 2 bass_a*2
+  kick  groove*8
+  snare back*7 fill
+  hihat hats*8
+end_section
+
+section b
+  square  climb climb2
+  square  octave 4 volume 0.35 hE4 & G4 hE4 & G4 | hE4 & G4 hE4 & G4 | hG4 & B4 hG4 & B4 | hF#4 & A4 hF#4 & A4 | hE4 & G4 hE4 & G4 | hE4 & G4 hE4 & G4 | hG4 & B4 hG4 & B4 | hD#4 & F#4 hD#4 & F#4 |
+  triangle octave 2 bass_b bass_b2
+  kick  groove*8
+  snare back*7 fill
+  hihat hats*8
+end_section
+
+section a_harmony
+  square  call answer call landing
+  square  octave 5 volume 0.4 call-2 answer-2 call-2 landing-2
+  triangle octave 2 bass_a*2
+  kick  groove*8
+  snare back*7 fill
+  hihat hats*8
+  crash "x..............."
+end_section
+
+section c
+  square  bridge bridge2
+  square  octave 4 volume 0.3 sG4 sB4 sD5 sG5 sG4 sB4 sD5 sG5 sG4 sB4 sD5 sG5 sG4 sB4 sD5 sG5 | sD5 sF#5 sA5 sD6 sD5 sF#5 sA5 sD6 sD5 sF#5 sA5 sD6 sD5 sF#5 sA5 sD6 | sA4 sC5 sE5 sA5 sA4 sC5 sE5 sA5 sA4 sC5 sE5 sA5 sA4 sC5 sE5 sA5 | sB4 sD#5 sF#5 sB5 sB4 sD#5 sF#5 sB5 sB4 sD#5 sF#5 sB5 sB4 sD#5 sF#5 sB5 |
+  then    sG4 sB4 sD5 sG5 sG4 sB4 sD5 sG5 sG4 sB4 sD5 sG5 sG4 sB4 sD5 sG5 | sD5 sF#5 sA5 sD6 sD5 sF#5 sA5 sD6 sD5 sF#5 sA5 sD6 sD5 sF#5 sA5 sD6 | sA4 sC5 sE5 sA5 sA4 sC5 sE5 sA5 sA4 sC5 sE5 sA5 sA4 sC5 sE5 sA5 | sB4 sD#5 sF#5 sB5 sB4 sD#5 sF#5 sB5 sB4 sD#5 sF#5 sB5 sB4 sD#5 sF#5 sB5 |
+  triangle octave 2 bass_c*2
+  kick  half*7 groove
+  snare "................"*3 "....x.......x..." "................"*3 fill
+  hihat "x...x...x...x..."*8
+end_section
+
+section a_final
+  scale Fs_minor
+  square  call answer call landing
+  square  octave 5 volume 0.4 call-2 answer-2 call-2 landing-2
+  triangle octave 2 bass_a*2
+  kick  groove*8
+  snare back*7 fill
+  hihat hats*8
+  crash "x..............."
+end_section
+
+section outro
+  scale Fs_minor
+  square  eF#4 eF#4 eC#5 eF#4 eF#5 eF#4 eE5 eC#5 | wF#4 & C#5 & F#5 |
+  triangle octave 2 eF#2 eF#2 eF#3 eF#2 eF#2 eF#3 eF#2 eF#3 | wF#2 |
+  kick  groove "x..............."
+  snare back "x..............."
+  crash "................|x..............."
+end_section
+
+play intro, a, b, a_harmony, b, c, a_final, outro

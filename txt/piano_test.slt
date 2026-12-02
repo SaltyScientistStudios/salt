@@ -1,0 +1,9 @@
+bpm 120
+time_signature 4/4
+
+section melody
+q1 q5 q.4 e.5
+h2 w3
+end_section
+
+play melody 

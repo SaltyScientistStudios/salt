@@ -1,0 +1,15 @@
+{
+  "name": "salt",
+  "description": "Salt: an AI-friendly music language and audio engine. Write, hear, check and render music and game audio from Claude.",
+  "owner": {
+    "name": "Salty Scientist Studios",
+    "url": "https://github.com/SaltyScientistStudios"
+  },
+  "plugins": [
+    {
+      "name": "salt",
+      "source": "./",
+      "description": "Write, hear, check and render music with salt: the salt MCP server (needs `cargo install salt-lang`) and a skill that teaches the workflow."
+    }
+  ]
+}

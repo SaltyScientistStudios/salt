@@ -1,0 +1,17 @@
+bpm 120
+time_signature 4/4
+
+section melody
+q1 q5 q.4 e.5
+h2 w3
+q_ h_ e_
+q.1 h.2 w.3 e.4
+end_section
+
+section rhythm
+kick @ 1,3
+snare @ 2,4
+hihat @ 1,2,3,4
+end_section
+
+play melody, rhythm
