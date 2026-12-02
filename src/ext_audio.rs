@@ -117,6 +117,9 @@ pub fn read_slice(path: &Path, start: u64, end: Option<u64>, max_seconds: Option
             return Err(fail("read the length of", status));
         }
         let channels = format.channels_per_frame.max(1);
+        if channels > 64 {
+            return Err(format!("'{}' claims {} channels", path.display(), channels));
+        }
         // Decode to interleaved 32-bit floats at the file's own rate.
         let client = AudioStreamBasicDescription {
             sample_rate: format.sample_rate,
@@ -144,7 +147,8 @@ pub fn read_slice(path: &Path, start: u64, end: Option<u64>, max_seconds: Option
         if let Some(seconds) = max_seconds {
             wanted = wanted.min((seconds * format.sample_rate).ceil() as u64 + 1);
         }
-        let mut out = vec![Vec::with_capacity(wanted as usize); channels as usize];
+        // The header's length is a claim, not a promise: grow with what really decodes.
+        let mut out = vec![Vec::with_capacity(wanted.min(1 << 22) as usize); channels as usize];
         if wanted == 0 {
             return Ok((out, format.sample_rate as u32));
         }

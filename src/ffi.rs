@@ -8,23 +8,44 @@
 //! the audio thread.
 
 use crate::game::{GameMusic, When};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_float, c_int, CStr, CString};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
+use std::thread::ThreadId;
 
 /// A player for C callers: a [`GameMusic`] plus the text it hands back across the
 /// C interface (the last error, the status line). Create one with
 /// [`salt_music_new`] and free it with [`salt_music_free`].
 pub struct SaltMusic {
     music: GameMusic,
-    last_error: Mutex<CString>,
-    status_text: Mutex<CString>,
+    last_error: Texts,
+    status_text: Texts,
+}
+
+/// Text handed to C, one string per calling thread: a pointer one thread holds stays valid
+/// while other threads fail or ask for the status, until that thread's next call.
+#[derive(Default)]
+struct Texts(Mutex<HashMap<ThreadId, CString>>);
+
+impl Texts {
+    fn set(&self, text: String) -> *const c_char {
+        let mut texts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = texts.entry(std::thread::current().id()).or_default();
+        *slot = CString::new(text.replace('\0', " ")).unwrap_or_default();
+        slot.as_ptr()
+    }
+
+    fn get(&self) -> *const c_char {
+        let mut texts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        texts.entry(std::thread::current().id()).or_default().as_ptr()
+    }
 }
 
 impl SaltMusic {
     fn fail(&self, message: String) -> c_int {
-        *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = CString::new(message.replace('\0', " ")).unwrap_or_default();
+        self.last_error.set(message);
         -1
     }
 
@@ -82,8 +103,8 @@ pub extern "C" fn salt_music_new(sample_rate: u32) -> *mut SaltMusic {
     guard(std::ptr::null_mut(), || {
         Box::into_raw(Box::new(SaltMusic {
             music: GameMusic::new(sample_rate.max(8_000)),
-            last_error: Mutex::new(CString::default()),
-            status_text: Mutex::new(CString::default()),
+            last_error: Texts::default(),
+            status_text: Texts::default(),
         }))
     })
 }
@@ -330,8 +351,8 @@ pub unsafe extern "C" fn salt_music_fill(m: *mut SaltMusic, out: *mut c_float, f
 }
 
 /// What is playing, as `song/section bar beat` (e.g. `school/duel 3 2`), or an
-/// empty string when stopped. Valid until the next call on this player. NULL
-/// for a NULL player.
+/// empty string when stopped. Valid until this thread's next call on this player.
+/// NULL for a NULL player.
 ///
 /// # Safety
 /// `m` must come from `salt_music_new`.
@@ -344,20 +365,19 @@ pub unsafe extern "C" fn salt_music_status(m: *mut SaltMusic) -> *const c_char {
             (Some(song), Some(section)) => format!("{}/{} {} {}", song, section, s.bar, s.beat),
             _ => String::new(),
         };
-        let mut slot = p.status_text.lock().unwrap_or_else(PoisonError::into_inner);
-        *slot = CString::new(text).unwrap_or_default();
-        slot.as_ptr()
+        p.status_text.set(text)
     })
 }
 
-/// The last error message (empty if none). Valid until the next failing call.
+/// The last error of a call this thread made (empty if none). Valid until this thread's next
+/// failing call on this player.
 ///
 /// # Safety
 /// `m` must come from `salt_music_new`.
 #[no_mangle]
 pub unsafe extern "C" fn salt_music_last_error(m: *mut SaltMusic) -> *const c_char {
     match player(m) {
-        Some(p) => guard(c"salt: internal error".as_ptr(), || p.last_error.lock().unwrap_or_else(PoisonError::into_inner).as_ptr()),
+        Some(p) => guard(c"salt: internal error".as_ptr(), || p.last_error.get()),
         None => c"salt: no player (NULL)".as_ptr(),
     }
 }

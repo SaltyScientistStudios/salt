@@ -35,6 +35,9 @@ use std::time::Duration;
 /// Frames mixed at a time.
 pub const BLOCK: usize = 512;
 
+/// The most `humanize` moves a note or hit ahead of the beat (seconds), with a margin.
+const HUMANIZE_EARLY: f64 = 0.015;
+
 /// What the offline render measured about a song's mix, so real-time playback sits at
 /// the same level. Measuring renders the whole song once; a game can keep these three
 /// numbers and pass them in next time.
@@ -511,7 +514,8 @@ impl Performance {
         }
         let seconds = seconds.clamp(0.0, self.seconds.max(0.0));
         let pass_start = self.pass as f64 * self.seconds;
-        self.cursor = self.events.partition_point(|e| e.at < seconds);
+        // `humanize` moves a downbeat up to 12 ms early: it still belongs to the place jumped to.
+        self.cursor = self.events.partition_point(|e| e.at < seconds - HUMANIZE_EARLY);
         self.anchor_time = pass_start + seconds;
         self.anchor_frame = self.frame;
         self.last_kick = None;
@@ -639,7 +643,9 @@ impl Performance {
             self.cursor += 1;
             let track = self.events[index].track;
             if let Event::Kick = self.events[index].event {
-                self.kicks.push(position.max(self.frame as f64));
+                if self.sidechain > 0.0 {
+                    self.kicks.push(position.max(self.frame as f64));
+                }
                 continue;
             }
             if self.gains[track].silent() {
@@ -760,7 +766,7 @@ impl Performance {
     fn take_over(&mut self, mut old: Performance, switch: f64) {
         let sr = self.sample_rate as f64;
         let then = if old.seconds > 0.0 { old.time_at(switch).rem_euclid(old.seconds) } else { 0.0 };
-        let position = if then < self.seconds { then } else { 0.0 };
+        let position = same_place(&old.timeline, &self.timeline, then).unwrap_or(if then < self.seconds { then } else { 0.0 });
         self.frame = old.frame;
         self.speed = old.speed;
         self.transpose = old.transpose;
@@ -788,6 +794,29 @@ impl Performance {
         }
         self.finished = false;
     }
+}
+
+/// The time in the `new` version of a song at the same bar and beat as `at` in the
+/// `old` one (the same pass of the same section), so an edited tempo or a longer
+/// section keeps the music on the beat. None when the section is not in the new version.
+pub(crate) fn same_place(old: &[TimelineEntry], new: &[TimelineEntry], at: f64) -> Option<f64> {
+    let k = old.iter().position(|e| at >= e.start && at < e.end)?;
+    let section = &old[k].section;
+    // The same pass of that section (the second chorus stays the second chorus).
+    let pass = old[..k].iter().filter(|e| e.section == *section).count();
+    let e = new.iter().filter(|e| e.section == *section).nth(pass)?;
+    let bar = |e: &TimelineEntry| (e.end - e.start) / (e.bars * e.loops).max(1) as f64;
+    let bars_in = (at - old[k].start) / bar(&old[k]);
+    let position = e.start + bars_in * bar(e);
+    let total = new.last().map_or(0.0, |l| l.end);
+    // A section that got shorter: carry on from its end.
+    Some(if position < e.end {
+        position
+    } else if e.end < total {
+        e.end
+    } else {
+        0.0
+    })
 }
 
 /// A soft limiter: untouched below 0.9, rounding off toward 1 above it.
@@ -1384,5 +1413,52 @@ mod tests {
     fn test_limiter_leaves_normal_levels_alone() {
         assert_eq!(limit(0.89), 0.89);
         assert!(limit(3.0) <= 1.0 && limit(-3.0) >= -1.0 && limit(0.95) < 0.95);
+    }
+
+    #[test]
+    fn test_jumping_to_a_section_keeps_its_humanized_downbeat() {
+        let engine = compile(
+            "@salt 1\nhumanize 1\nsection a\n  piano w_ |\nend\nsection b\n  piano wC4 |\n  strings wE4 |\n  organ wG4 |\n  bass wC2 |\n  flute wC5 |\n  brass wG3 |\n  kick \"x...\"\n  crash \"x...\"\nend\nplay a, b\n",
+        );
+        let rate = 22_050;
+        let mut performance = Performance::new(&engine, rate, Levels::measure(&engine, rate, true), true);
+        let start = performance.timeline().iter().find(|e| e.section == "b").unwrap().start;
+        let near = |e: &&Scheduled| (e.at - start).abs() < 0.05 && !matches!(e.event, Event::Kick);
+        let downbeat = performance.events.iter().filter(near).count();
+        assert!(performance.events.iter().filter(near).any(|e| e.at < start), "humanize moves some of them early");
+        performance.seek(start);
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        performance.next_block(&mut l, &mut r);
+        assert_eq!(performance.voices.len(), downbeat);
+    }
+
+    #[test]
+    fn test_a_tempo_edit_carries_on_at_the_same_bar() {
+        let rate = 22_050;
+        let song = |tempo: u32| compile(&format!("@salt 1\ntempo {}\nsection a\n  sine wA4 | wA4 | wA4 | wA4 |\nend\n", tempo));
+        let (first, second) = (song(120), song(100));
+        let levels = Levels::measure(&first, rate, true);
+        let mut playing = Performance::new(&first, rate, levels, true);
+        perform(&mut playing, rate as usize / 2);
+        let bar = playing.next_bar(playing.frame as f64);
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        while bar >= (playing.frame + BLOCK as u64) as f64 {
+            playing.next_block(&mut l, &mut r);
+        }
+        let mut next = Performance::new(&second, rate, levels, true);
+        next.take_over(playing, bar);
+        // Bar 2 starts at 2 s at 120 bpm, and at 2.4 s at 100 bpm.
+        assert!((next.time_at(bar) - 2.4).abs() < 1e-6, "{}", next.time_at(bar));
+        next.next_block(&mut l, &mut r);
+        assert!(next.voices.iter().any(|v| (v.start as f64 - bar).abs() < rate as f64 * 0.01), "bar 2 starts on the bar line");
+    }
+
+    #[test]
+    fn test_no_kicks_are_kept_without_a_sidechain() {
+        let engine = compile("@salt 1\nsection a\n  kick \"x.x.x.x.\"\nend\n");
+        let rate = 22_050;
+        let mut performance = Performance::new(&engine, rate, Levels::measure(&engine, rate, true), true);
+        perform(&mut performance, rate as usize * 5);
+        assert!(performance.kicks.is_empty());
     }
 }

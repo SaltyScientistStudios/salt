@@ -79,7 +79,16 @@ impl Server {
             "tools/call" => {
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match self.call_tool(name, &args) {
+                // A bug in one tool call (a damaged sample file, say) must not end the session.
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.call_tool(name, &args))).unwrap_or_else(|panic| {
+                        Err(format!(
+                            "salt hit an internal error: {}. Please report it at {}/issues",
+                            panic_text(&panic),
+                            env!("CARGO_PKG_REPOSITORY")
+                        ))
+                    });
+                Ok(match outcome {
                     Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
                     Err(text) => json!({"content": [{"type": "text", "text": text}], "isError": true}),
                 })
@@ -300,7 +309,7 @@ impl Server {
             .or_else(|| path.as_ref().map(|p| p.with_extension("wav")))
             .ok_or("Pass `output`: where to write the .wav file")?;
         let looping = args.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
-        let rate = args.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(music::DEFAULT_SAMPLE_RATE as u64) as u32;
+        let rate = driver::sample_rate(args.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(music::DEFAULT_SAMPLE_RATE as u64))?;
 
         let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
         if !compiled.ok() {
@@ -894,6 +903,15 @@ drums that do not interact; an intro that only plays the tune once on a soft ins
         drums = music::drum_names().join(", "),
         modes = Scale::mode_names().iter().filter(|m| !matches!(**m, "ionian" | "aeolian")).cloned().collect::<Vec<_>>().join(", "),
     )
+}
+
+/// The message a panic carried, for an error the client can show.
+fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic".into())
 }
 
 #[cfg(test)]

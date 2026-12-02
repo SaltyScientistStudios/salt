@@ -6,9 +6,16 @@ use crate::live::LivePlayer;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const DEFAULT_PORT: u16 = 7878;
+
+/// Connections served at once; more wait until one closes.
+const MAX_CONNECTIONS: usize = 16;
+/// Request line and headers together.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Start the web page in a background thread; returns its URL.
 pub fn serve(player: Arc<LivePlayer>, port: Option<u16>) -> Result<String, String> {
@@ -20,10 +27,17 @@ pub fn serve(player: Arc<LivePlayer>, port: Option<u16>) -> Result<String, Strin
                 std::thread::Builder::new()
                     .name("salt-web".into())
                     .spawn(move || {
+                        let open = Arc::new(AtomicUsize::new(0));
                         for stream in listener.incoming().flatten() {
+                            if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                                continue;
+                            }
+                            open.fetch_add(1, Ordering::SeqCst);
                             let player = player.clone();
+                            let open = open.clone();
                             std::thread::spawn(move || {
-                                let _ = handle(stream, &player);
+                                let _ = handle(stream, &player, candidate);
+                                open.fetch_sub(1, Ordering::SeqCst);
                             });
                         }
                     })
@@ -36,8 +50,20 @@ pub fn serve(player: Arc<LivePlayer>, port: Option<u16>) -> Result<String, Strin
     Err(format!("no free port from {}: {}", first, last_error))
 }
 
-fn handle(stream: TcpStream, player: &LivePlayer) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+/// Whether a request may be served. Only the page itself may use the player: the Host must be
+/// exactly this server (a page on another name that resolves here, DNS rebinding, is refused),
+/// and a POST must carry `X-Salt: 1`, a header another site's page cannot send without a CORS
+/// preflight this server never answers, and no foreign `Origin`.
+fn allowed(method: &str, host: Option<&str>, origin: Option<&str>, x_salt: bool, port: u16) -> bool {
+    let ours = |h: &str| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}");
+    let host_ok = host.is_some_and(ours);
+    let origin_ok = origin.is_none_or(|o| o.strip_prefix("http://").is_some_and(ours));
+    host_ok && (method == "GET" || (x_salt && origin_ok))
+}
+
+fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = BufReader::new(stream.try_clone()?).take(MAX_HEADER_BYTES as u64);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
     let mut parts = request_line.split_whitespace();
@@ -45,31 +71,40 @@ fn handle(stream: TcpStream, player: &LivePlayer) -> std::io::Result<()> {
     let target = parts.next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
-    let mut host_ok = true;
+    let (mut host, mut origin, mut x_salt) = (None, None, false);
+    let mut complete = false;
     loop {
         let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 || header == "\r\n" || header == "\n" {
+        if reader.read_line(&mut header)? == 0 {
+            break;
+        }
+        if header == "\r\n" || header == "\n" {
+            complete = true;
             break;
         }
         let lower = header.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0);
-        }
-        if let Some(v) = lower.strip_prefix("host:") {
-            // Refuse requests that arrive under another host name (DNS rebinding).
-            let host = v.trim();
-            host_ok = host.starts_with("127.0.0.1") || host.starts_with("localhost");
+        let (name, value) = lower.split_once(':').map(|(n, v)| (n.trim(), v.trim())).unwrap_or(("", ""));
+        match name {
+            "content-length" => content_length = value.parse().unwrap_or(0),
+            "host" => host = Some(value.to_string()),
+            "origin" => origin = Some(value.to_string()),
+            "x-salt" => x_salt = value == "1",
+            _ => {}
         }
     }
+    let mut out = stream;
+    if !complete {
+        return respond(&mut out, "431 Request Header Fields Too Large", "text/plain", "headers too large");
+    }
+    if !allowed(&method, host.as_deref(), origin.as_deref(), x_salt, port) {
+        return respond(&mut out, "403 Forbidden", "text/plain", "forbidden");
+    }
+    let mut reader = reader.into_inner();
     let mut body = vec![0u8; content_length.min(1 << 20)];
     reader.read_exact(&mut body)?;
     let body = String::from_utf8_lossy(&body).to_string();
 
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-    let mut out = stream;
-    if !host_ok {
-        return respond(&mut out, "403 Forbidden", "text/plain", "forbidden");
-    }
     match (method.as_str(), path) {
         ("GET", "/") => respond(&mut out, "200 OK", "text/html; charset=utf-8", PAGE),
         ("GET", "/api/state") => respond(&mut out, "200 OK", "application/json", &state_json(player)),
@@ -313,7 +348,8 @@ let state = null, shownVersion = -1, dirty = false, segKey = "";
 const fmt = t => { const m = Math.floor(t / 60), s = t - m * 60; return m + ":" + s.toFixed(1).padStart(4, "0"); };
 
 async function call(path, body) {
-  const r = await fetch(path, { method: body === undefined && path === "/api/state" ? "GET" : "POST", body });
+  const get = body === undefined && path === "/api/state";
+  const r = await fetch(path, get ? {} : { method: "POST", body, headers: { "X-Salt": "1" } });
   render(await r.json());
 }
 
@@ -351,7 +387,7 @@ function render(s) {
 }
 
 let trackKey = "", preparing = false, dragging = null;
-const control = q => fetch("/api/control?" + q, { method: "POST" }).then(r => r.ok ? r.json().then(render) : r.text().then(t => { $("rthint").textContent = t; }));
+const control = q => fetch("/api/control?" + q, { method: "POST", headers: { "X-Salt": "1" } }).then(r => r.ok ? r.json().then(render) : r.text().then(t => { $("rthint").textContent = t; }));
 function renderLive(rt) {
   $("rt").checked = rt.on;
   $("rtcontrols").hidden = !rt.ready;
@@ -415,3 +451,26 @@ call("/api/state");
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::allowed;
+
+    #[test]
+    fn test_only_the_page_itself_may_use_the_player() {
+        let host = Some("127.0.0.1:7878");
+        assert!(allowed("GET", host, None, false, 7878));
+        assert!(allowed("GET", Some("localhost:7878"), None, false, 7878));
+        assert!(allowed("POST", host, Some("http://127.0.0.1:7878"), true, 7878));
+        assert!(allowed("POST", host, None, true, 7878));
+        // DNS rebinding: another name, or a name that only starts like ours.
+        assert!(!allowed("GET", Some("localhost.attacker.example:7878"), None, false, 7878));
+        assert!(!allowed("GET", Some("127.0.0.1.nip.io:7878"), None, false, 7878));
+        assert!(!allowed("GET", Some("127.0.0.1:9999"), None, false, 7878));
+        assert!(!allowed("GET", None, None, false, 7878));
+        // Another site's page posting blind: no X-Salt header, or a foreign Origin.
+        assert!(!allowed("POST", host, Some("https://evil.example"), false, 7878));
+        assert!(!allowed("POST", host, Some("https://evil.example"), true, 7878));
+        assert!(!allowed("POST", host, None, false, 7878));
+    }
+}

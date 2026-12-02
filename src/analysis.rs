@@ -394,12 +394,14 @@ fn drum_hits(members: &[&Section], beats_per_bar: f64, bars: usize) -> Vec<(Stri
     let section_beats = bars as f64 * beats_per_bar;
     let mut hits = Vec::new();
     for member in members {
-        let pattern_beats = crate::music::drum_pattern_bars(member) as f64 * beats_per_bar;
         for (drum, events) in &member.instrument_events {
             let gains = member.instrument_gains.get(drum);
+            // Each drum line repeats over its own written bars, as it plays.
+            let periods = crate::music::drum_hit_bars(member, drum);
             for (k, &(beat, division)) in events.iter().enumerate() {
                 let offset = (beat - 1.0) * beats_per_bar / division.max(1.0);
                 let gain = gains.and_then(|g| g.get(k)).copied().unwrap_or(1.0);
+                let pattern_beats = periods.get(k).copied().unwrap_or(1) as f64 * beats_per_bar;
                 let mut start = 0.0;
                 while start + offset < section_beats - 1e-9 {
                     hits.push((drum.clone(), start + offset, gain));

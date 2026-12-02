@@ -396,7 +396,8 @@ struct State {
     stingers: Vec<Instance>,
     pending: Option<Pending>,
     pending_stingers: Vec<(String, String, When)>,
-    queue: VecDeque<String>,
+    /// Sections to play next: (song, section).
+    queue: VecDeque<(String, String)>,
     flow: Flow,
     intensity: f32,
     layer_gains: [f32; 10],
@@ -509,7 +510,8 @@ impl GameMusic {
         let ready = self.ready.clone();
         let name = name.to_string();
         std::thread::spawn(move || {
-            let data = render_song(&engine, sample_rate);
+            // A panic (a damaged sample file, say) leaves the song unloaded instead of loading forever.
+            let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_song(&engine, sample_rate))).ok();
             // Only the rendered sections are needed from here: let the samples go.
             drop(engine);
             crate::sampler::release_unused();
@@ -517,7 +519,9 @@ impl GameMusic {
             // A newer version of this song may have been loaded meanwhile.
             if state.loading.get(&name) == Some(&generation) {
                 state.loading.remove(&name);
-                state.songs.insert(name, Arc::new(data));
+                if let Some(data) = data {
+                    state.songs.insert(name, Arc::new(data));
+                }
             }
             ready.notify_all();
         });
@@ -655,6 +659,7 @@ impl GameMusic {
             state.pending = None;
         }
         state.pending_stingers.retain(|(s, _, _)| s != song);
+        state.queue.retain(|(s, _)| s != song);
         let fade = (0.05 * state.sample_rate as f64) as usize;
         if state.current.as_ref().is_some_and(|c| c.song == song) {
             let mut current = state.current.take().unwrap();
@@ -735,8 +740,8 @@ impl GameMusic {
     /// sections play in turn; the last one repeats.
     pub fn then(&self, section: &str) -> Result<(), String> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_, section) = state.resolve(section)?;
-        state.queue.push_back(section);
+        let target = state.resolve(section)?;
+        state.queue.push_back(target);
         state.flow = Flow::Loop;
         Ok(())
     }
@@ -874,8 +879,9 @@ impl State {
     fn at_switch_point(&self, when: When) -> bool {
         match (&self.current, when) {
             (None, _) | (_, When::Now) => true,
-            (Some(i), When::NextBeat) => i.pos % i.section.beat.max(1) == 0,
-            (Some(i), When::NextBar) => i.pos % i.section.bar.max(1) == 0,
+            // The section's end is a bar line too (bar lengths are rounded to samples).
+            (Some(i), When::NextBeat) => (i.pos % i.section.bar.max(1)) % i.section.beat.max(1) == 0 || i.pos == i.section.body,
+            (Some(i), When::NextBar) => i.pos % i.section.bar.max(1) == 0 || i.pos == i.section.body,
             (Some(i), When::SectionEnd) => i.pos >= i.section.body,
         }
     }
@@ -908,21 +914,21 @@ impl State {
                 }
             }
         }
-        // The current section reached its end: what comes next.
+        // The current section reached its end: what comes next. A switch still waiting
+        // (for its moment, or for its song to finish rendering) leaves the music going.
         let reached_end = self.current.as_ref().is_some_and(|c| c.pos >= c.section.body && !c.ended);
-        if reached_end && self.pending.is_none() {
+        if reached_end {
             let current = self.current.as_ref().unwrap();
-            let song = current.song.clone();
-            let next = if let Some(section) = self.queue.pop_front() {
-                Some((section, None))
+            let next = if let Some((song, section)) = self.queue.pop_front() {
+                Some((song, section, None))
             } else if self.flow == Flow::Song {
-                let order = self.infos.get(&song).map(|i| i.order.clone()).unwrap_or_default();
+                let order = self.infos.get(&current.song).map(|i| i.order.clone()).unwrap_or_default();
                 let index = current.order_index.map_or(0, |i| (i + 1) % order.len().max(1));
-                order.get(index).cloned().map(|s| (s, Some(index)))
+                order.get(index).cloned().map(|s| (current.song.clone(), s, Some(index)))
             } else {
-                Some((current.section.name.clone(), None))
+                Some((current.song.clone(), current.section.name.clone(), None))
             };
-            if let Some((section, index)) = next {
+            if let Some((song, section, index)) = next {
                 // Not a cut: the old copy rings on as a tail.
                 if let Some(c) = self.current.as_mut() {
                     c.ended = true;
@@ -1145,7 +1151,9 @@ fn render_song(engine: &MusicEngine, sample_rate: u32) -> SongData {
         let scale = if section_peak > 1e-6 { 0.99 / section_peak } else { 1.0 };
         let stems = stems.into_iter().map(|(layer, audio)| (layer, Stem::Memory(Arc::new(to_i16(&audio, scale))))).collect();
         let bar = (timing.bar_seconds * sr).round() as usize;
-        let beat = (timing.bar_seconds / timing.beats_per_bar.max(1e-9) * sr).round() as usize;
+        // A beat of the time signature: a quarter in 4/4, an eighth in 6/8 and 7/8.
+        let beats = engine.sections.get(&name).map_or(4.0, |s| s.time_signature.0).max(1.0);
+        let beat = (timing.bar_seconds / beats * sr).round() as usize;
         let body = (timing.seconds() * sr).round() as usize;
         rendered_sections.push((RenderedSection { name, body, bar, beat, stems, length, level: 1.0 }, section_peak));
     }
@@ -1365,5 +1373,49 @@ play calm, duel
         let error = other_rate.load_streamed("school", &dir).unwrap_err();
         assert!(error.contains("--rate 16000"), "{}", error);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_switch_waiting_for_its_song_keeps_the_music_going() {
+        let music = player();
+        music.go_to("school/calm", When::Now, 0.01).unwrap();
+        run(&music, 0.5);
+        // Asked for a song that is still rendering: calm keeps looping meanwhile.
+        music.state.lock().unwrap().pending =
+            Some(Pending { song: "still_rendering".into(), section: "x".into(), when: When::NextBar, fade: 100, flow: Flow::Loop });
+        let audio = run(&music, 4.0);
+        let late = &audio[8_000 * 2..];
+        assert!(late.iter().any(|s| s.abs() > 0.01), "calm plays on after its end");
+        assert_eq!(music.status().section.as_deref(), Some("calm"));
+    }
+
+    #[test]
+    fn test_then_plays_a_section_of_another_song() {
+        let music = player();
+        music.load_song_with("other", "@salt 1\nsection boss\n  square wC5 |\nend\n", None, false).unwrap();
+        assert!(music.wait_until_ready("other", Duration::from_secs(20)));
+        music.go_to("school/calm", When::Now, 0.01).unwrap();
+        run(&music, 0.5);
+        music.then("other/boss").unwrap();
+        run(&music, 2.0);
+        let status = music.status();
+        assert_eq!((status.song.as_deref(), status.section.as_deref()), (Some("other"), Some("boss")));
+    }
+
+    #[test]
+    fn test_next_beat_follows_the_beats_of_each_bar() {
+        // 7/8 at 120 bpm: a bar is 1.75 s of seven eighth-note beats (0.25 s each).
+        let music = GameMusic::new(8_000);
+        let song = "@salt 1\ntime_signature 7/8\nsection calm\n  sine eC4 _ _ _ _ _ _ | e_ _ _ _ _ _ eC4 |\nend\nsection hit\n  square sC6 _ _ _ _ _ _ _ _ _ _ _ _ _ |\nend\n";
+        music.load_song_with("s", song, None, false).unwrap();
+        assert!(music.wait_until_ready("s", Duration::from_secs(20)));
+        music.go_to("s/calm", When::Now, 0.0001).unwrap();
+        run(&music, 1.7);
+        music.stinger("hit", When::NextBeat).unwrap();
+        let audio = run(&music, 0.5);
+        let first = audio.iter().position(|s| s.abs() > 0.02).unwrap();
+        // The next beat is bar 2's downbeat at 1.75 s (not 2.0 s, a quarter-note grid from the start).
+        assert!((1.7 + first as f64 / 8_000.0 - 1.75).abs() < 0.002, "{}", first);
+        assert_eq!(music.status().beat, 2, "2.2 s is the second eighth of bar 2");
     }
 }

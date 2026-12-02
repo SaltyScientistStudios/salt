@@ -104,7 +104,8 @@ music.fill(&mut interleaved_buffer, channels);                 // mono: every ch
   0.1 to 1.5 s per song with sampled instruments. `is_ready` and `wait_until_ready` tell
   when it is done. Playing only mixes those buffers (about 30 ms of CPU per minute of
   48 kHz audio).
-- `status()` returns the song, section, bar and beat, for syncing gameplay to the music.
+- `status()` returns the song, section, bar and beat, for syncing gameplay to the music. Beats
+  are the time signature's (quarters in 4/4, eighths in 6/8 and 7/8), as `NextBeat` uses them.
 - Memory, for songs loaded as scripts: a song is its sections rendered as 16-bit audio, one
   buffer per layer. `examples/songs/orchestral_great_hall.slt` (100 s of sections, VSCO
   orchestra) holds about 10 MB once rendered, and needs about 55 MB at the peak while it

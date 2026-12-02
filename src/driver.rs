@@ -231,6 +231,21 @@ pub fn arrangement_notes(song: &MusicEngine) -> Vec<String> {
 /// Longest song `compile` accepts.
 pub const MAX_SONG_SECONDS: f64 = 30.0 * 60.0;
 
+/// The sample rates salt renders at.
+pub const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+
+/// A sample rate someone asked for, refused when out of range.
+pub fn sample_rate(rate: u64) -> Result<u32, String> {
+    u32::try_from(rate).ok().filter(|r| SAMPLE_RATES.contains(r)).ok_or_else(|| {
+        format!(
+            "A sample rate of {} Hz is out of range: use {} to {} (44100 or 48000 for most uses)",
+            rate,
+            SAMPLE_RATES.start(),
+            SAMPLE_RATES.end()
+        )
+    })
+}
+
 /// A human readable overview: tempo, arrangement and length.
 pub fn summary(song: &MusicEngine) -> String {
     let mut out = String::new();

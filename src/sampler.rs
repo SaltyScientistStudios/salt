@@ -751,6 +751,21 @@ struct PcmLayout {
 }
 
 impl PcmLayout {
+    /// Refuse what no real file has, and trust no frame count beyond the bytes the file holds:
+    /// a damaged or hostile header must not crash or exhaust memory.
+    fn checked(self, file: &File) -> Result<PcmLayout, String> {
+        let bits_ok = match self.encoding {
+            Encoding::Int { bits, .. } => (8..=32).contains(&bits),
+            Encoding::Float32 { .. } => true,
+        };
+        if !bits_ok || !(1..=64).contains(&self.channels) || !(1..=768_000).contains(&self.rate) {
+            return Err(format!("unsupported audio layout ({} channels at {} Hz)", self.channels, self.rate));
+        }
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let frames = self.frames.min(size.saturating_sub(self.data_offset) / self.bytes_per_frame());
+        Ok(PcmLayout { frames, ..self })
+    }
+
     fn bytes_per_frame(&self) -> u64 {
         let bytes = match self.encoding {
             Encoding::Int { bits, .. } => (bits as u64).div_ceil(8),
@@ -943,6 +958,9 @@ fn wav_layout(file: &mut File) -> Result<PcmLayout, String> {
     }
     let f = fmt.ok_or("WAV without a fmt chunk")?;
     let (offset, size) = data.ok_or("WAV without a data chunk")?;
+    if f.len() < 16 {
+        return Err("WAV with a damaged fmt chunk".into());
+    }
     let mut tag = u16::from_le_bytes([f[0], f[1]]);
     let channels = u16::from_le_bytes([f[2], f[3]]);
     let rate = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
@@ -960,7 +978,7 @@ fn wav_layout(file: &mut File) -> Result<PcmLayout, String> {
     }
     let layout = PcmLayout { data_offset: offset, frames: 0, channels, rate, encoding };
     let frames = size / layout.bytes_per_frame().max(1);
-    Ok(PcmLayout { frames, ..layout })
+    PcmLayout { frames, ..layout }.checked(file)
 }
 
 fn aiff_layout(file: &mut File) -> Result<PcmLayout, String> {
@@ -992,6 +1010,9 @@ fn aiff_layout(file: &mut File) -> Result<PcmLayout, String> {
     }
     let c = comm.ok_or("AIFF without a COMM chunk")?;
     let offset = ssnd.ok_or("AIFF without sound data")?;
+    if c.len() < 18 {
+        return Err("AIFF with a damaged COMM chunk".into());
+    }
     let channels = u16::from_be_bytes([c[0], c[1]]);
     let frames = u32::from_be_bytes([c[2], c[3], c[4], c[5]]) as u64;
     let bits = u16::from_be_bytes([c[6], c[7]]);
@@ -1003,7 +1024,7 @@ fn aiff_layout(file: &mut File) -> Result<PcmLayout, String> {
         b"fl32" | b"FL32" => Encoding::Float32 { big_endian: true },
         _ => return Err("compressed AIFF".into()),
     };
-    Ok(PcmLayout { data_offset: offset, frames, channels, rate, encoding })
+    PcmLayout { data_offset: offset, frames, channels, rate, encoding }.checked(file)
 }
 
 /// 80-bit IEEE extended (AIFF sample rates).
@@ -1037,7 +1058,7 @@ fn caf_layout(file: &mut File) -> Result<PcmLayout, String> {
                 desc = Some(d);
             }
             b"data" => {
-                let len = if size < 0 { None } else { Some(size as u64 - 4) };
+                let len = if size < 0 { None } else { Some((size as u64).saturating_sub(4)) };
                 data = Some((pos + 4, len));
                 break;
             }
@@ -1071,7 +1092,7 @@ fn caf_layout(file: &mut File) -> Result<PcmLayout, String> {
         None => file.metadata().map(|m| m.len()).unwrap_or(0).saturating_sub(offset),
     };
     let frames = total / layout.bytes_per_frame().max(1);
-    Ok(PcmLayout { frames, ..layout })
+    PcmLayout { frames, ..layout }.checked(file)
 }
 
 /// Decode any format macOS understands to a cached 16-bit WAV.
@@ -1621,7 +1642,7 @@ fn load_exs(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
                 let name = c_string(i + 20, 64);
                 groups.push(ExsGroup {
                     articulation: is_articulation(&name),
-                    volume: b[d] as i8,
+                    volume: if size > 0 { b[d] as i8 } else { 0 },
                     vel_lo: if size > 6 { b[d + 5] } else { 0 },
                     vel_hi: if size > 6 { b[d + 6] } else { 127 },
                     at_rest: select[0] == 0 || select[1] == 0,

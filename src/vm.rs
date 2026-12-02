@@ -521,6 +521,11 @@ impl VM {
                     let division = if c[i + 1] > 0.0 { Some(c[i + 1]) } else { None };
                     self.hit_full(&instrument, c[i], division, c[i + 2] as f32, line);
                 }
+                x if x == OpCode::OpPatternBars as u8 => {
+                    let instrument = Self::string(chunk, arg);
+                    let bars = chunk.constants[chunk.read_index(arg + OPERAND_BYTES)];
+                    self.music_engine.set_pattern_bars(&instrument, line, bars as usize);
+                }
                 x if x == OpCode::OpDefineSample as u8 => {
                     let name = Self::string(chunk, arg);
                     let file = Self::string(chunk, arg + OPERAND_BYTES);
@@ -856,7 +861,7 @@ impl VM {
             self.warn(format!("Instrument '{}' has no sample; its hits are silent", instrument));
         }
         let layer = self.hit_layer.unwrap_or(self.voice.layer);
-        self.music_engine.add_hit_in_layer(instrument, beat, division, gain, layer);
+        self.music_engine.add_hit_in_layer(instrument, beat, division, gain, layer, line);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -929,6 +934,8 @@ impl VM {
         let cursor = self.cursors.entry(section).or_insert(0.0);
         let start = *cursor;
         *cursor += duration;
+        let written = *cursor;
+        self.music_engine.extend_written(written);
 
         match pitch {
             Some(Some(midi)) if glide && self.slide_into(start, duration, midi) => {

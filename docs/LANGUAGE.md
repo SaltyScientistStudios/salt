@@ -64,8 +64,8 @@ end_section            // `end` and `end_section` are the same
 play intro, verse*2, intro    // without `play`, sections play in the order written
 ```
 
-A section lasts as many whole bars as its longest line. Shorter drum patterns repeat to fill it;
-melodic lines do not repeat, so write them out to the full length (with `then` or phrases).
+A section lasts as many whole bars as its longest line, silent bars at the end included. Shorter drum
+patterns repeat to fill it, each over the bars it was written in; melodic lines do not repeat, so write them out to the full length (with `then` or phrases).
 
 ## Melody
 

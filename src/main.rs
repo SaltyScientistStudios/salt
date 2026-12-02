@@ -273,10 +273,26 @@ fn cmd_notes(path: &Path, rest: &[String]) -> i32 {
 
 /// Render a song's sections and layers to WAV files plus a manifest, for games
 /// that ship rendered audio (GameMusic::load_rendered).
+/// `--rate N`, checked; `default` without it.
+fn rate_option(rest: &[String], default: u32) -> Result<u32, String> {
+    match option(rest, "--rate") {
+        None => Ok(default),
+        Some(r) => {
+            r.parse::<u64>().map_err(|_| format!("--rate needs a whole number of Hz, not '{}'", r)).and_then(salt::driver::sample_rate)
+        }
+    }
+}
+
 fn cmd_export(path: &Path, rest: &[String]) -> i32 {
     let Some(compiled) = load(path, false) else { return 65 };
     let dir = option(rest, "-o").map(PathBuf::from).unwrap_or_else(|| path.with_extension(""));
-    let rate = option(rest, "--rate").and_then(|r| r.parse().ok()).unwrap_or(48_000);
+    let rate = match rate_option(rest, 48_000) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 64;
+        }
+    };
     match salt::game::export_song(&compiled.song, rate, &dir) {
         Ok(files) => {
             let bytes: u64 = files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
@@ -727,7 +743,13 @@ fn cmd_render(path: &Path, rest: &[String]) -> i32 {
         eprintln!("profile: compile and load {:.3}s; {}", clock.elapsed().as_secs_f64(), heap_report());
     }
     let output = option(rest, "-o").or_else(|| option(rest, "--output")).map(PathBuf::from).unwrap_or_else(|| path.with_extension("wav"));
-    let rate = option(rest, "--rate").and_then(|r| r.parse().ok()).unwrap_or(music::DEFAULT_SAMPLE_RATE);
+    let rate = match rate_option(rest, music::DEFAULT_SAMPLE_RATE) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 64;
+        }
+    };
     let looping = rest.iter().any(|a| a == "--loop");
     let rendered = compiled.song.render(rate, looping);
     if profiling {

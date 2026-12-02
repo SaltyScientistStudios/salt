@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Where a free library comes from.
 pub enum Fetch {
-    /// A git repository at a tag or branch (cloned without its history).
+    /// A git repository at a tag or commit (fetched without its history).
     Git { repo: &'static str, git_ref: &'static str },
     /// Files, each saved into a subfolder; archives (.7z, .tar.xz, .zip) are unpacked there.
     Files(&'static [(&'static str, &'static str)]),
@@ -64,7 +64,7 @@ pub const FREE_LIBRARIES: [FreeLibrary; 4] = [
         id: "salamander",
         name: "Salamander Grand Piano",
         folder: "SalamanderGrandPiano",
-        fetch: Fetch::Git { repo: "sfzinstruments/SalamanderGrandPiano", git_ref: "master" },
+        fetch: Fetch::Git { repo: "sfzinstruments/SalamanderGrandPiano", git_ref: "3382bf9496bba2486f5ab0de55a264d1dfc38404" },
         bytes: 750_000_000,
         license: "CC BY 3.0 (credit Alexander Holm)",
         covers: "a Yamaha grand piano, 16 velocity layers",
@@ -475,20 +475,30 @@ fn fetch(repo: &str, git_ref: &str, folder: &Path) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     if folder.exists() {
-        // A partial earlier attempt: start again.
-        std::fs::remove_dir_all(folder).map_err(|e| format!("Cannot clear {}: {}", folder.display(), e))?;
+        // Not salt's (salt's own carry .salt-fetched): never delete what someone put there.
+        return Err(format!("{} already exists; move it away to download it again", folder.display()));
     }
-    let output = std::process::Command::new("git")
-        .args(["clone", "--quiet", "--depth", "1", "--branch", git_ref, &format!("https://github.com/{}.git", repo)])
-        .arg(folder)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    // Clone beside the folder and move it into place when complete, so a failed attempt
+    // leaves only salt's own leftovers behind.
+    let partial = folder.with_extension("partial");
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial).map_err(|e| format!("Cannot clear {}: {}", partial.display(), e))?;
+    }
+    // Fetching one ref works for a tag and for a commit, so a library can be pinned exactly.
+    std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
+    let url = format!("https://github.com/{}.git", repo);
+    for args in
+        [vec!["init", "--quiet"], vec!["fetch", "--quiet", "--depth", "1", &url, git_ref], vec!["checkout", "--quiet", "FETCH_HEAD"]]
+    {
+        let output = std::process::Command::new("git").arg("-C").arg(&partial).args(&args).output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
     }
     // Keep only the samples: the git history would double the disk space.
-    let _ = std::fs::remove_dir_all(folder.join(".git"));
-    std::fs::write(folder.join(".salt-fetched"), format!("{} {}\n", repo, git_ref)).map_err(|e| e.to_string())
+    let _ = std::fs::remove_dir_all(partial.join(".git"));
+    std::fs::write(partial.join(".salt-fetched"), format!("{} {}\n", repo, git_ref)).map_err(|e| e.to_string())?;
+    std::fs::rename(&partial, folder).map_err(|e| format!("Cannot move {} into place: {}", partial.display(), e))
 }
 
 /// Download files into subfolders of `folder` (with curl), unpacking archives (with
@@ -500,7 +510,9 @@ fn fetch_files(files: &[(&str, &str)], folder: &Path) -> Result<(), String> {
         let name = url.rsplit('/').next().unwrap_or("download");
         let file = dir.join(name);
         let output = std::process::Command::new("curl")
-            .args(["--silent", "--show-error", "--fail", "--location", "--max-time", "900", "--output"])
+            .args(["--silent", "--show-error", "--fail", "--location", "--max-time", "900"])
+            // https only, redirects included (the tests serve local files).
+            .args(["--proto", if url.starts_with("file://") { "=file" } else { "=https" }, "--proto-redir", "=https", "--output"])
             .arg(&file)
             .arg(url)
             .output()

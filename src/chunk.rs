@@ -83,6 +83,8 @@ pub enum OpCode {
     OpTranspose = 0x85,
     /// `snes N`: the SNES sound chip's character on the following notes.
     OpSnes = 0x86,
+    /// A drum line's pattern lasts N bars, silent ones included: the line repeats over them.
+    OpPatternBars = 0x87,
 }
 
 impl OpCode {
@@ -90,7 +92,7 @@ impl OpCode {
     pub fn operand_count(byte: u8) -> usize {
         match byte {
             0x01 | 0x10 | 0x20..=0x24 | 0x32 | 0x33 | 0x41 => 0,
-            0x54 | 0x60 => 2,
+            0x54 | 0x60 | 0x87 => 2,
             0x78 => 4,
             _ => 1,
         }
@@ -317,6 +319,16 @@ impl Chunk {
         self.constants.extend_from_slice(&[beat, division.unwrap_or(-1.0), gain]);
         self.write_index(first, line);
         first
+    }
+
+    /// How many bars a drum line's pattern lasts. Operands: instrument name, then the bars.
+    pub fn add_pattern_bars(&mut self, instrument: &str, bars: usize, line: u64) -> usize {
+        self.write_opcode(OpCode::OpPatternBars, line);
+        let name = self.intern(instrument);
+        self.write_index(name, line);
+        let index = self.push_constant(bars as f64);
+        self.write_index(index, line);
+        index
     }
 
     pub fn add_section_time_signature(&mut self, time_signature: &str, line: u64) -> usize {

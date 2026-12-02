@@ -39,6 +39,8 @@ enum {
 };
 
 SaltMusic *salt_music_new(uint32_t sample_rate);
+/* Free the player. No other call on it may be running or follow, salt_music_fill on the
+ * audio thread included: stop the audio callback first. */
 void salt_music_free(SaltMusic *music);
 
 /* Load or replace a song. base_dir (may be NULL): where sample paths in the song are
@@ -79,8 +81,11 @@ void salt_music_stop(SaltMusic *music, float fade_seconds);
  * channel of a frame). Never fails; call it from the audio callback. */
 void salt_music_fill(SaltMusic *music, float *out, size_t frames, uint32_t channels);
 
-/* "song/section bar beat", or "" when stopped. Valid until the next call. */
+/* "song/section bar beat", or "" when stopped. Each thread gets its own string, valid
+ * until that thread's next call to salt_music_status on this player. */
 const char *salt_music_status(SaltMusic *music);
+/* The last error of a call made on this thread (each thread keeps its own), valid until
+ * that thread's next failing call on this player. */
 const char *salt_music_last_error(SaltMusic *music);
 
 #ifdef __cplusplus

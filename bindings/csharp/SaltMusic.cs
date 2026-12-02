@@ -44,6 +44,7 @@ namespace Salt
         [DllImport(Lib)] static extern IntPtr salt_music_last_error(IntPtr m);
 
         IntPtr handle;
+        readonly object gate = new object();
 
         public SaltMusic(int sampleRate) { handle = salt_music_new((uint)sampleRate); }
 
@@ -96,12 +97,21 @@ namespace Salt
         /// <summary>Fill an interleaved buffer (call from the audio thread). Mono: every channel gets the same signal.</summary>
         public unsafe void Fill(float[] data, int channels)
         {
-            fixed (float* p = data) salt_music_fill(handle, p, (UIntPtr)(data.Length / Math.Max(1, channels)), (uint)channels);
+            if (channels <= 0) throw new ArgumentOutOfRangeException(nameof(channels));
+            // The audio thread fills while the game thread may dispose: never free the player under a fill.
+            lock (gate)
+            {
+                if (handle == IntPtr.Zero) { Array.Clear(data, 0, data.Length); return; }
+                fixed (float* p = data) salt_music_fill(handle, p, (UIntPtr)(data.Length / channels), (uint)channels);
+            }
         }
 
         public void Dispose()
         {
-            if (handle != IntPtr.Zero) { salt_music_free(handle); handle = IntPtr.Zero; }
+            lock (gate)
+            {
+                if (handle != IntPtr.Zero) { salt_music_free(handle); handle = IntPtr.Zero; }
+            }
             GC.SuppressFinalize(this);
         }
 

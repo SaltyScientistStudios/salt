@@ -479,6 +479,13 @@ pub struct Section {
     pub instrument_gains: HashMap<String, Vec<f32>>,
     /// Intensity layer of each hit (parallel to `instrument_events`).
     pub instrument_layers: HashMap<String, Vec<u8>>,
+    /// Source line of each hit (parallel to `instrument_events`): the hits of one
+    /// drum line repeat together, whatever the other drums do.
+    pub instrument_lines: HashMap<String, Vec<u64>>,
+    /// Bars a drum pattern was written over (silent bars included), by instrument and line.
+    pub pattern_bars: HashMap<(String, u64), usize>,
+    /// Beats the notes and rests of this line were written over.
+    pub written_beats: f64,
     pub notes: Vec<NoteEvent>,
     pub loop_amount: usize,
     pub time_signature: (f64, f64), // numerator, denominator
@@ -503,6 +510,9 @@ impl Section {
             instrument_events: HashMap::new(),
             instrument_gains: HashMap::new(),
             instrument_layers: HashMap::new(),
+            instrument_lines: HashMap::new(),
+            pattern_bars: HashMap::new(),
+            written_beats: 0.0,
             notes: Vec::new(),
             loop_amount: 1,
             time_signature,
@@ -855,15 +865,32 @@ impl MusicEngine {
 
     /// A drum hit. `division` is steps per bar; None uses the section's.
     pub fn add_hit(&mut self, instrument: &str, beat: f64, division: Option<f64>, gain: f32) {
-        self.add_hit_in_layer(instrument, beat, division, gain, 0);
+        self.add_hit_in_layer(instrument, beat, division, gain, 0, 0);
     }
 
-    pub fn add_hit_in_layer(&mut self, instrument: &str, beat: f64, division: Option<f64>, gain: f32, layer: u8) {
+    /// A drum hit written on source `line` (hits of one line repeat together).
+    pub fn add_hit_in_layer(&mut self, instrument: &str, beat: f64, division: Option<f64>, gain: f32, layer: u8, line: u64) {
         if let Some(section) = self.current_mut() {
             let division = division.or(section.division).unwrap_or(section.time_signature.0);
             section.instrument_events.entry(instrument.to_string()).or_default().push((beat, division));
             section.instrument_gains.entry(instrument.to_string()).or_default().push(gain);
             section.instrument_layers.entry(instrument.to_string()).or_default().push(layer);
+            section.instrument_lines.entry(instrument.to_string()).or_default().push(line);
+        }
+    }
+
+    /// A drum pattern on source `line` was written over `bars` bars.
+    pub fn set_pattern_bars(&mut self, instrument: &str, line: u64, bars: usize) {
+        if let Some(section) = self.current_mut() {
+            let entry = section.pattern_bars.entry((instrument.to_string(), line)).or_default();
+            *entry = (*entry).max(bars);
+        }
+    }
+
+    /// The current line has been written up to `beats` (notes and rests).
+    pub fn extend_written(&mut self, beats: f64) {
+        if let Some(section) = self.current_mut() {
+            section.written_beats = section.written_beats.max(beats);
         }
     }
 
@@ -928,10 +955,8 @@ impl MusicEngine {
         let mut bars = 1usize;
         for member in &members {
             bars = bars.max(drum_pattern_bars(member));
-            for note in &member.notes {
-                let end_bars = ((note.start + note.duration) / beats_per_bar - 1e-9).ceil();
-                bars = bars.max(end_bars.max(1.0) as usize);
-            }
+            let written = member.notes.iter().map(|n| n.start + n.duration).fold(member.written_beats, f64::max);
+            bars = bars.max((written / beats_per_bar - 1e-9).ceil().max(1.0) as usize);
         }
 
         Some(GroupLayout {
@@ -1039,7 +1064,6 @@ impl MusicEngine {
                 for member in &layout.members {
                     // Drums: the pattern repeats every `pattern_bars` bars.
                     // Positions are in quarter-note beats so swing can bend them.
-                    let pattern_beats = drum_pattern_bars(member) as f64 * layout.beats_per_bar;
                     let section_beats = layout.bars as f64 * layout.beats_per_bar;
                     let mut instruments: Vec<&String> = member.instrument_events.keys().collect();
                     instruments.sort();
@@ -1058,7 +1082,9 @@ impl MusicEngine {
                         }
                         let gains = member.instrument_gains.get(instrument);
                         let hit_layers = member.instrument_layers.get(instrument);
+                        let periods = drum_hit_bars(member, instrument);
                         for (k, &(beat, division)) in member.instrument_events[instrument].iter().enumerate() {
+                            let pattern_beats = periods[k] as f64 * layout.beats_per_bar;
                             let gain = gains.and_then(|g| g.get(k)).copied().unwrap_or(1.0);
                             let hit_layer = hit_layers.and_then(|l| l.get(k)).copied().unwrap_or(0);
                             let audible = wants(hit_layer);
@@ -1067,7 +1093,7 @@ impl MusicEngine {
                             let offset = (beat - 1.0) * layout.beats_per_bar / division.max(1.0);
                             let mut repeat_start = 0.0;
                             while repeat_start + offset < section_beats - 1e-9 {
-                                let position = swing_beat(repeat_start + offset, layout.swing);
+                                let position = swing_in_bar(repeat_start + offset, layout.swing, layout.beats_per_bar);
                                 let mut at = iteration_start + position * beat_seconds;
                                 let mut feel = 1.0f32;
                                 if layout.humanize > 0.0 {
@@ -1150,8 +1176,8 @@ impl MusicEngine {
                         if !wants(note.layer) {
                             continue;
                         }
-                        let start = swing_beat(note.start, layout.swing);
-                        let end = swing_beat(note.start + note.duration, layout.swing);
+                        let start = swing_in_bar(note.start, layout.swing, layout.beats_per_bar);
+                        let end = swing_in_bar(note.start + note.duration, layout.swing, layout.beats_per_bar);
                         let mut at = iteration_start + start * beat_seconds;
                         let mut held = (end - start) * beat_seconds;
                         let mut note = note.clone();
@@ -1179,7 +1205,9 @@ impl MusicEngine {
                         let glide: Vec<(f64, f64)> = note
                             .glide
                             .iter()
-                            .map(|(beats, f)| ((swing_beat(note.start + beats, layout.swing) - start) * beat_seconds, *f))
+                            .map(|(beats, f)| {
+                                ((swing_in_bar(note.start + beats, layout.swing, layout.beats_per_bar) - start) * beat_seconds, *f)
+                            })
                             .collect();
                         let swell = ((note.velocity_end - note.velocity).abs() > 0.5).then(|| {
                             // A swell or fade across the note (a hairpin over a long note).
@@ -1462,6 +1490,13 @@ pub fn swing_beat(beat: f64, swing: f64) -> f64 {
     whole + bent
 }
 
+/// [`swing_beat`] counted from the bar line, so a bar that starts between beats
+/// (the second bar of 7/8) starts on time.
+fn swing_in_bar(beat: f64, swing: f64, beats_per_bar: f64) -> f64 {
+    let bar = ((beat + 1e-9) / beats_per_bar).floor() * beats_per_bar;
+    bar + swing_beat(beat - bar, swing)
+}
+
 /// Length of one bar in quarter notes: 4 in 4/4, 3 in 3/4 and 6/8, 3.5 in 7/8.
 /// (BPM always counts quarter notes.)
 pub fn quarters_per_bar(time_signature: (f64, f64)) -> f64 {
@@ -1475,13 +1510,37 @@ pub fn quarters_per_bar(time_signature: (f64, f64)) -> f64 {
 
 /// How many bars a section's drum pattern spans (at least 1).
 pub(crate) fn drum_pattern_bars(section: &Section) -> usize {
+    let written = section.pattern_bars.values().copied();
     section
         .instrument_events
         .values()
         .flatten()
         .map(|&(beat, division)| (((beat - 1.0) / division.max(1.0)).floor() as usize) + 1)
+        .chain(written)
         .max()
         .unwrap_or(1)
+}
+
+/// The bars each hit of `instrument` repeats over: its line's written pattern length,
+/// or (for a beat list) the bar of the line's last hit.
+pub(crate) fn drum_hit_bars(section: &Section, instrument: &str) -> Vec<usize> {
+    let Some(events) = section.instrument_events.get(instrument) else { return Vec::new() };
+    let lines = section.instrument_lines.get(instrument);
+    let line_of = |k: usize| lines.and_then(|l| l.get(k)).copied().unwrap_or(0);
+    let mut per_line: HashMap<u64, usize> = HashMap::new();
+    for (k, &(beat, division)) in events.iter().enumerate() {
+        let bar = ((beat - 1.0) / division.max(1.0)).floor() as usize + 1;
+        let entry = per_line.entry(line_of(k)).or_insert(1);
+        *entry = (*entry).max(bar);
+    }
+    for ((name, line), bars) in &section.pattern_bars {
+        if name == instrument {
+            if let Some(entry) = per_line.get_mut(line) {
+                *entry = (*entry).max(*bars);
+            }
+        }
+    }
+    (0..events.len()).map(|k| per_line[&line_of(k)]).collect()
 }
 
 // ---- WAV output -------------------------------------------------------------
@@ -2906,5 +2965,54 @@ mod tests {
         assert_eq!(legato_links(&plucked).0, vec![false, false], "plucked notes are not joined");
         let chord = vec![note(0.0, Wave::Strings), note(0.0, Wave::Strings), note(1.0, Wave::Strings)];
         assert_eq!(legato_links(&chord).0, vec![false, false, false], "chords are not legato lines");
+    }
+
+    fn compiled(source: &str) -> MusicEngine {
+        let compiled = crate::driver::compile_with(source, None, false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        compiled.song
+    }
+
+    /// When `track` plays (hits and notes), in seconds to the millisecond.
+    fn times_of(engine: &MusicEngine, track: &str) -> Vec<f64> {
+        let plan = engine.plan(22_050, &RenderOptions::default());
+        let mut times: Vec<f64> = plan
+            .played
+            .iter()
+            .filter_map(|p| match p {
+                Played::Hit { at, track: t, .. } | Played::Note { at, track: t, .. } if t == track => Some((at * 1000.0).round() / 1000.0),
+                _ => None,
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        times
+    }
+
+    #[test]
+    fn test_each_drum_line_repeats_over_its_own_written_bars() {
+        // 120 bpm: a bar is 2 s. The kick fills every bar; the crash, written over four
+        // bars with three silent ones, plays once.
+        let engine = compiled("@salt 1\nsection a\n  kick \"x...\"\n  crash \"....|....|....|x...\"\n  ride \"x...|....\"\nend\n");
+        assert_eq!(engine.section_timing("a").unwrap().bars, 4);
+        assert_eq!(times_of(&engine, "kick"), vec![0.0, 2.0, 4.0, 6.0]);
+        assert_eq!(times_of(&engine, "crash"), vec![6.0]);
+        assert_eq!(times_of(&engine, "ride"), vec![0.0, 4.0]);
+    }
+
+    #[test]
+    fn test_trailing_rests_count_toward_the_section() {
+        let engine = compiled("@salt 1\nsection a\n  piano wC4 | w_ |\nend\nsection b\n  kick \"x...|....|....\"\nend\n");
+        assert_eq!(engine.section_timing("a").unwrap().bars, 2);
+        assert_eq!(engine.section_timing("b").unwrap().bars, 3);
+    }
+
+    #[test]
+    fn test_swing_keeps_every_bar_line_in_odd_meters() {
+        // 7/8 at 120 bpm: bars start at 0, 1.75 and 3.5 s.
+        let engine = compiled(
+            "@salt 1\nswing 0.66\ntime_signature 7/8\nsection a\n  piano qC4 qE4 qG4 eC5 | qC4 qE4 qG4 eC5 |\n  kick \"x......\"\nend\n",
+        );
+        assert_eq!(times_of(&engine, "kick"), vec![0.0, 1.75]);
+        assert_eq!(times_of(&engine, "piano"), vec![0.0, 0.5, 1.0, 1.5, 1.75, 2.25, 2.75, 3.25]);
     }
 }

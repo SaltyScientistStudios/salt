@@ -24,6 +24,9 @@ struct Track {
     bar_starts: Vec<usize>,
     /// (section, start sample, end sample)
     sections: Vec<(String, usize, usize)>,
+    /// When each section plays, to carry on at the same bar in a new version.
+    timeline: Vec<crate::music::TimelineEntry>,
+    sample_rate: u32,
 }
 
 impl Track {
@@ -51,12 +54,19 @@ impl Track {
         } else {
             (song.samples.iter().map(|s| to_i16(*s)).collect(), 1)
         };
-        Track { pcm: Arc::new(pcm), channels, bar_starts, sections }
+        Track { pcm: Arc::new(pcm), channels, bar_starts, sections, timeline: song.timeline.clone(), sample_rate: song.sample_rate }
     }
 
     /// Length in frames.
     fn len(&self) -> usize {
         self.pcm.len() / self.channels.max(1)
+    }
+
+    /// The frame of `next` at the same bar and beat as `position` here (the same frame
+    /// if that section is not in `next`).
+    fn same_place_in(&self, next: &Track, position: usize) -> usize {
+        let sr = self.sample_rate as f64;
+        crate::realtime::same_place(&self.timeline, &next.timeline, position as f64 / sr).map_or(position, |s| (s * sr).round() as usize)
     }
 
     /// (left, right) at a frame.
@@ -430,6 +440,7 @@ fn open_stream(transport: Arc<Mutex<Transport>>) -> Result<(cpal::Stream, u32), 
                             let on_bar = t.track.as_ref().unwrap().bar_starts.binary_search(&t.position).is_ok();
                             if t.swap_now || on_bar {
                                 let next = t.pending.take().unwrap();
+                                t.position = t.track.as_ref().unwrap().same_place_in(&next, t.position);
                                 if t.position >= next.len() {
                                     t.position = 0;
                                 }

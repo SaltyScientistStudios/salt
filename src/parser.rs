@@ -70,6 +70,8 @@ pub struct Parser<'a> {
     hit_layer_open: bool,
     /// Parsing the notes of a `phrase` definition.
     defining_phrase: bool,
+    /// Lines of phrase definitions that had errors: using the phrase does not repeat them.
+    faulty_phrase_lines: std::collections::HashSet<usize>,
     /// Beats in the bar being written, and its number, for `|` checks.
     bar_length: f64,
     bar_number: usize,
@@ -104,6 +106,7 @@ impl<'a> Parser<'a> {
             line_dynamic: 80.0,
             hit_layer_open: false,
             defining_phrase: false,
+            faulty_phrase_lines: std::collections::HashSet::new(),
             section_token: 0,
             source: source.to_string(),
             source_address: source.as_ptr() as usize,
@@ -775,6 +778,7 @@ impl<'a> Parser<'a> {
                 chunk.add_hit_full(instrument, beat, Some(division), gain, line as u64);
             }
         }
+        chunk.add_pattern_bars(instrument, bars.len(), line as u64);
     }
 
     /// `synth [@] notes...`: one melodic voice. Each synth line starts at the
@@ -843,7 +847,7 @@ impl<'a> Parser<'a> {
         };
         chunk.add_section(&voice, line as u64);
         let errors_before = self.error_reporter.count();
-        if self.parse_notes_until_end_of_line(chunk) == 0 && self.error_reporter.count() == errors_before {
+        if self.continue_notes_to_end_of_line(chunk) == 0 && self.error_reporter.count() == errors_before {
             self.error_at(line as u64, "Expected notes after 'then'".to_string());
         }
         chunk.add_end_section(line as u64);
@@ -868,6 +872,12 @@ impl<'a> Parser<'a> {
         self.bar_number = 1;
         self.bar_start = None;
         self.bar_poisoned = false;
+        self.continue_notes_to_end_of_line(chunk)
+    }
+
+    /// Like [`Self::parse_notes_until_end_of_line`], for a `then` line: a bar the line
+    /// before left open carries on into this one.
+    fn continue_notes_to_end_of_line(&mut self, chunk: &mut Chunk) -> usize {
         self.glide_pending = false;
         self.hairpin = None;
         self.line_dynamic = 80.0;
@@ -1384,6 +1394,9 @@ impl<'a> Parser<'a> {
         self.defining_phrase = true;
         let notes = self.parse_notes_until_end_of_line(&mut scratch);
         self.defining_phrase = false;
+        if self.error_reporter.count() > errors_before {
+            self.faulty_phrase_lines.insert(line as usize);
+        }
         let to = self.current;
         if notes == 0 && self.error_reporter.count() == errors_before {
             self.error_at(line, format!("Expected notes after 'phrase {} =', like: q1 q3 h5 |", name));
@@ -1873,6 +1886,9 @@ impl<'a> Parser<'a> {
     /// the token being looked at, or just after the previous one for
     /// "expected ..." errors at the end of a line.
     fn report(&mut self, mut error: Error) {
+        if !self.defining_phrase && self.faulty_phrase_lines.contains(&error.line) {
+            return;
+        }
         if error.column.is_none() {
             let line = error.line;
             let on_line = |t: &&Token| t.line == line && !matches!(t.token_type, TokenType::NewLine | TokenType::EOF);
@@ -2795,6 +2811,24 @@ mod tests {
         let (chunk, errors) = parse_source(source);
         assert!(errors.is_empty(), "{:?}", errors);
         assert_eq!(count_opcode_occurrences(&chunk, 0x54), 3 * 2 + 8);
+        // And how many bars the whole pattern lasts.
+        assert_eq!(count_opcode_occurrences(&chunk, 0x87), 1);
+    }
+
+    #[test]
+    fn test_a_bar_carries_on_into_a_then_line() {
+        let (_, errors) = parse_source("section a\n  piano wC4 | hD4\n  then hE4 | wF4 |\nend\n");
+        assert!(errors.is_empty(), "{:?}", errors);
+        let (_, errors) = parse_source("section a\n  piano wC4 |\n  then hE4 |\nend\n");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("Bar 2 is 2 beats"), "{}", errors[0]);
+    }
+
+    #[test]
+    fn test_a_mistake_in_a_phrase_is_reported_once() {
+        let (_, errors) =
+            parse_source("phrase hook = qC4 D4 E4 |\nphrase d = q1 4s |\nsection a\n  piano wC4 |\n  then hook\n  piano d\nend\n");
+        assert_eq!(errors.len(), 3, "{:?}", errors);
     }
 
     #[test]
