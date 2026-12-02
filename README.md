@@ -110,8 +110,9 @@ then add it to your agent:
 | OpenAI Codex | `codex mcp add salt -- salt-lang mcp`, or in `~/.codex/config.toml`: `[mcp_servers.salt]` with `command = "salt-lang"` and `args = ["mcp"]` |
 | Claude Desktop | in `claude_desktop_config.json`: `{"mcpServers":{"salt":{"command":"salt-lang","args":["mcp"]}}}` |
 
-The Claude Code plugin needs `salt-lang` on your PATH. It adds the MCP server and a skill that
-teaches the agent the workflow: write, check, analyze, play, render.
+The Claude Code plugin adds a skill that teaches the agent the workflow: write, check, analyze,
+play, render. It uses the MCP tools when the server is added (the line below it in the table), and
+otherwise runs `salt-lang` on your PATH directly.
 
 Then ask for music: "write a calm exploration theme for my game, with a tense layer for when
 enemies are near". The agent's tools:
@@ -140,8 +141,8 @@ own instruments to the catalog.
 
 ## What salt runs and connects to
 
-The Claude Code plugin runs one program: `salt-lang mcp`, which you install yourself with
-`cargo install salt-lang` (the plugin contains no code of its own besides its skill, a text file).
+The Claude Code plugin contains only text (its skill); the agent runs `salt-lang`, which you install
+yourself with `cargo install salt-lang`, as `salt-lang mcp` or as plain commands.
 salt collects nothing: no accounts, analytics, telemetry or crash reports.
 
 - **Files:** the tools read the songs and sample libraries you name and write the WAV files you ask for.

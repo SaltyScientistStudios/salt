@@ -33,8 +33,8 @@ On older versions, in two steps:
 /plugin install salt@salt
 ```
 
-The plugin adds the MCP server and a skill that teaches the workflow below
-(write, check, analyze, play, render). It runs the `salt-lang` on your PATH.
+The plugin adds a skill that teaches the workflow below (write, check, analyze, play, render). With
+the MCP server added (next), the agent uses its tools; without it, it runs `salt-lang` on your PATH.
 
 Or add only the MCP server:
 

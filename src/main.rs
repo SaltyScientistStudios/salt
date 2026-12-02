@@ -75,6 +75,8 @@ Usage:
   salt-lang setup download shippable,vsco   download free libraries: shippable (FreePats and MuseScore_General,
                                              may ship in a game), vsco (VSCO 2), salamander (piano), sonatina
   salt-lang catalog                          recommended sampled instruments that are installed
+  salt-lang reference                        the language reference, with advice on writing songs that sound good
+  salt-lang examples [name]                  example songs by genre; with a name, the song itself (> song.slt)
   salt-lang export <song.slt> [-o dir] [--rate 48000]
                                              render each section and layer for a game to ship (no samples needed)
   salt-lang instruments [query] [--check]    list sampled instruments (Logic .exs, .sfz); --check loads each
@@ -126,6 +128,11 @@ fn main() {
             println!("{}", salt::analysis::catalog());
             0
         }
+        Some("reference") => {
+            println!("{}", mcp::reference());
+            0
+        }
+        Some("examples") => cmd_examples(args.get(1).map(String::as_str)),
         Some(file) if !file.starts_with('-') && args.len() == 1 => cmd_play(Path::new(file), false),
         _ => {
             eprintln!("{}", USAGE);
@@ -273,6 +280,28 @@ fn cmd_notes(path: &Path, rest: &[String]) -> i32 {
 
 /// Render a song's sections and layers to WAV files plus a manifest, for games
 /// that ship rendered audio (GameMusic::load_rendered).
+/// The example songs: a list, or one song's source to start from.
+fn cmd_examples(name: Option<&str>) -> i32 {
+    match name {
+        None => {
+            for (name, description, _) in mcp::EXAMPLES {
+                println!("{:<10} {}", name, description);
+            }
+            0
+        }
+        Some(name) => match mcp::EXAMPLES.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+            Some((_, _, source)) => {
+                print!("{}", source);
+                0
+            }
+            None => {
+                eprintln!("No example '{}'. Examples: {}", name, mcp::EXAMPLES.iter().map(|(n, _, _)| *n).collect::<Vec<_>>().join(", "));
+                64
+            }
+        },
+    }
+}
+
 /// `--rate N`, checked; `default` without it.
 fn rate_option(rest: &[String], default: u32) -> Result<u32, String> {
     match option(rest, "--rate") {

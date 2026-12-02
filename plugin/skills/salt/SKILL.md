@@ -1,0 +1,63 @@
+---
+name: salt
+description: Write, play, check and render music with salt, a text music language and audio engine for games. Use when the user wants a song, game music (themes, loops, battle or menu music, adaptive layers), a jingle or sound for an app, or wants to edit, analyse, balance or export a .slt file.
+---
+
+# Writing music with salt
+
+Salt songs are text (`.slt` files). You cannot hear them, so salt gives you tools that listen for you.
+They come from the `salt-lang` program, which the user installs with `cargo install salt-lang`
+(Rust's installer; see https://rustup.rs if they don't have it).
+
+Use salt one of two ways:
+
+- **MCP tools** (`salt_reference`, `check_song`, `play_song` and the rest), when the `salt` MCP server
+  is connected. The user can add it once with
+  `claude mcp add --transport stdio salt --scope user -- salt-lang mcp`.
+- **The command line**, when it isn't: run `salt-lang` with the commands below. Check first with
+  `salt-lang --help`; if it is missing, tell the user how to install it and stop.
+
+| Step | MCP tool | Command line |
+| --- | --- | --- |
+| Samples | `setup_samples` | `salt-lang setup`, `salt-lang setup use <sources>`, `salt-lang setup download <libraries>` |
+| Language | `salt_reference` | `salt-lang reference` |
+| Examples | `song_examples` | `salt-lang examples`, then `salt-lang examples <name> > song.slt` |
+| Instruments | `instrument_catalog`, `find_instruments` | `salt-lang catalog`, `salt-lang instruments <query>` |
+| Check | `check_song` | `salt-lang check song.slt` |
+| Listen | `analyze_song`, `mix_levels`, `show_notes` | `salt-lang analyze song.slt`, `salt-lang levels song.slt`, `salt-lang notes song.slt <section>` |
+| Tuning | `check_tuning` | `salt-lang tuning <instrument file>` |
+| Play | `play_song` | `salt-lang live song.slt` (run it in the background; it reloads when the file is saved and prints the player's URL) |
+| Export | `render_song` | `salt-lang render song.slt -o song.wav [--loop]` |
+
+## Workflow
+
+1. **Samples, once.** Look at what is set up (`setup_samples` or `salt-lang setup`). If nothing is
+   chosen, tell the user what was found (Logic Pro or GarageBand libraries, the free libraries salt can
+   download, their own SoundFonts) and ask which to use. Download only with their OK, and say the
+   size. Built-in synthesized sounds always work.
+2. **Learn the language.** Read the reference once, and the example closest to the request (game
+   themes: adventure, village, battle; or lofi, rock, orchestral, chiptune, trap, funk, jazz) as a
+   template.
+3. **Choose instruments** from the catalog (measured tuning, a declaration line to copy). Give every
+   sampled instrument a built-in fallback: `instrument flute = "..." or flute`.
+4. **Plan, then write.** Form (intro, A, B, A', bridge, climax, ending), chords per section, one short
+   motif the song develops. Write the song to a `.slt` file in the user's project.
+5. **Check** until there are no errors and no "Arrangement:" notes.
+6. **Listen through the tools.** Analyze after every significant change: compare its chords with what
+   you meant, fix clashes and sour melody notes, keep the loudest section late, give the melody rests.
+   Balance with the levels report and `volume` on lines until the tune leads. Show the notes of bars
+   that look wrong.
+7. **Let the user hear it.** Start the live player once and give the user its URL; it swaps each saved
+   version in at the next bar line.
+8. **Export.** Render to WAV: `--loop` (or `loop: true`) for seamless background music, without it for
+   a version that rings out.
+
+## Game music
+
+- Sections are game states that loop until the game switches; `layer N` parts come in as intensity
+  rises. Write sections as whole-bar loops with a calm, complete layer 0.
+- Music a game plays live (`salt::realtime::Player`) ships its raw samples inside the game. Use only
+  instruments the catalog marks **[ships]** (the `ship_*` set, VSCO, Salamander) or built-in sounds.
+  Logic, GarageBand, Sonatina and the user's own SoundFonts are for music rendered to WAV. Never use
+  ripped game audio.
+- `snes 1` gives any song the sound of the Super Nintendo's sound chip.
