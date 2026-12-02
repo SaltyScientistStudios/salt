@@ -1,0 +1,48 @@
+name: Feature request
+description: An idea for the language, the sounds, the tools or the game engine.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ideas are welcome. Start with what you were trying to make: that tells us more than a finished
+        design does.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to do
+      description: The music, game or workflow, and where salt gets in the way or falls short.
+      placeholder: My battle music should speed up when the boss is low on health, but tempo is fixed per section.
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: How it could work. A few lines of .slt or a sketch of the API helps, if you have one.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Part of salt
+      multiple: true
+      options:
+        - The language (.slt)
+        - Sounds and sample libraries
+        - Analysis (analyze, levels, notes, check)
+        - Live player
+        - MCP server or Claude Code plugin
+        - Game engine (Rust crate, C library, Unity, Godot)
+        - Export and rendering
+        - Documentation
+        - Something else
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: What you do now
+      description: How you work around it today, if you do.

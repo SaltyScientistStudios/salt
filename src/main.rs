@@ -81,6 +81,7 @@ Usage:
                                              render each section and layer for a game to ship (no samples needed)
   salt-lang instruments [query] [--check]    list sampled instruments (Logic .exs, .sfz); --check loads each
   salt-lang mcp                              run the MCP server (stdio) with the live player
+  salt-lang --version                        which version this is
   salt-lang                                  interactive prompt (blank line plays what you typed)
 
 Add --no-samples to any command to use only salt's built-in sounds (each sampled
@@ -97,6 +98,10 @@ fn main() {
         None => run_prompt(),
         Some("-h" | "--help" | "help") => {
             println!("{}", USAGE);
+            0
+        }
+        Some("-V" | "--version" | "version") => {
+            println!("salt-lang {}", env!("CARGO_PKG_VERSION"));
             0
         }
         Some("mcp") => mcp::serve(),

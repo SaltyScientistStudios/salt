@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: The language reference
+    url: https://github.com/SaltyScientistStudios/salt/blob/main/docs/LANGUAGE.md
+    about: How to write songs, instruments, drums, layers and game music in salt.
+  - name: Email
+    url: https://salty-scientist-studios.com/salt/
+    about: For anything you'd rather not post in public, write to contact@salty-scientist-studios.com.

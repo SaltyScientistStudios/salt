@@ -1,0 +1,84 @@
+name: Bug report
+description: salt does something wrong, crashes, or sounds wrong.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. The more of the fields below you fill in, the faster it gets fixed.
+        Please don't attach sample libraries or recordings made from them (Logic, GarageBand or
+        other commercial sounds): describe the instrument, or check whether it happens with
+        `--no-samples` too.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, and what salt did. Paste error messages as text.
+      placeholder: |
+        I ran `salt-lang render theme.slt` and it stopped with:
+        error: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      placeholder: A WAV of the whole song, with the strings coming in at bar 9.
+    validations:
+      required: true
+
+  - type: textarea
+    id: song
+    attributes:
+      label: The song
+      description: The smallest .slt that shows the problem. It's often a few lines once you cut the rest.
+      render: salt
+
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      description: How you were using salt.
+      multiple: true
+      options:
+        - Command line (salt-lang)
+        - Live player (web page)
+        - MCP server (Claude Code, Codex, Claude Desktop, ...)
+        - Claude Code plugin
+        - Rust crate in a game
+        - C library, Unity or Godot
+        - Something else
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: salt version
+      description: "`salt-lang --version` (salt 1.0.3 and older: `cargo install --list | grep salt-lang`), or the version in your Cargo.toml."
+      placeholder: salt-lang 1.0.4
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 26.1 on Apple silicon, Ubuntu 24.04, Windows 11
+    validations:
+      required: true
+
+  - type: textarea
+    id: samples
+    attributes:
+      label: Sample libraries
+      description: "For sound problems: the output of `salt-lang setup`, and whether it also happens with `--no-samples`."
+      render: text
+
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Screenshots, what you already tried, or how often it happens.
