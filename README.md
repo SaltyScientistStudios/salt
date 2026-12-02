@@ -322,13 +322,8 @@ The `salt` library (`src/lib.rs`) and the `salt-lang` binary (`src/main.rs`):
 
 ## Contributing
 
-Issues and pull requests are welcome at <https://github.com/SaltyScientistStudios/salt>. Before sending a change:
-
-```bash
-cargo fmt
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
+Bug reports and ideas are welcome as issues at <https://github.com/SaltyScientistStudios/salt/issues>.
+The repository does not take pull requests.
 
 ## License
 
