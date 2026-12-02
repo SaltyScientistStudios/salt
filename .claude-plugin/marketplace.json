@@ -7,7 +7,7 @@
   },
   "plugins": [
     {
-      "name": "salt",
+      "name": "salt-lang",
       "source": "./plugin",
       "description": "Write, hear, check and render music with salt: a skill that teaches Claude the workflow, using the salt-lang program (cargo install salt-lang) or its MCP server."
     }

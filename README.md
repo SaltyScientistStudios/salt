@@ -105,7 +105,7 @@ then add it to your agent:
 
 | Agent | How |
 | --- | --- |
-| Claude Code (plugin) | `/plugin install salt --marketplace SaltyScientistStudios/salt` (Claude Code 2.1.275 or later). On older versions: `/plugin marketplace add SaltyScientistStudios/salt`, then `/plugin install salt@salt` |
+| Claude Code (plugin) | `/plugin install salt-lang --marketplace SaltyScientistStudios/salt` (Claude Code 2.1.275 or later). On older versions: `/plugin marketplace add SaltyScientistStudios/salt`, then `/plugin install salt-lang@salt` |
 | Claude Code (MCP only) | `claude mcp add --transport stdio salt --scope user -- salt-lang mcp` |
 | OpenAI Codex | `codex mcp add salt -- salt-lang mcp`, or in `~/.codex/config.toml`: `[mcp_servers.salt]` with `command = "salt-lang"` and `args = ["mcp"]` |
 | Claude Desktop | in `claude_desktop_config.json`: `{"mcpServers":{"salt":{"command":"salt-lang","args":["mcp"]}}}` |

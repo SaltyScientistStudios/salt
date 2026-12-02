@@ -23,14 +23,14 @@ cargo install salt-lang
 Plugin (Claude Code 2.1.275 or later):
 
 ```text
-/plugin install salt --marketplace SaltyScientistStudios/salt
+/plugin install salt-lang --marketplace SaltyScientistStudios/salt
 ```
 
 On older versions, in two steps:
 
 ```text
 /plugin marketplace add SaltyScientistStudios/salt
-/plugin install salt@salt
+/plugin install salt-lang@salt
 ```
 
 The plugin adds a skill that teaches the workflow below (write, check, analyze, play, render). With
