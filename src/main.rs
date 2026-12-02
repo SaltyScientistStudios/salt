@@ -72,7 +72,8 @@ Usage:
   salt-lang tuning <instrument file>         measure how far an instrument is from A440
   salt-lang setup                            which sample libraries are here and in use
   salt-lang setup use logic,vsco,salamander  choose the sample sources to use (builtin: none)
-  salt-lang setup download vsco,salamander   download free libraries (VSCO 2, Salamander piano, Sonatina)
+  salt-lang setup download shippable,vsco   download free libraries: shippable (FreePats and MuseScore_General,
+                                             may ship in a game), vsco (VSCO 2), salamander (piano), sonatina
   salt-lang catalog                          recommended sampled instruments that are installed
   salt-lang export <song.slt> [-o dir] [--rate 48000]
                                              render each section and layer for a game to ship (no samples needed)
