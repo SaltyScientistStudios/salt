@@ -46,6 +46,7 @@ seven genres (lo-fi, rock, orchestral, chiptune, trap, funk, jazz); and the whol
 - [Requirements and platforms](#requirements-and-platforms)
 - [Install](#install)
 - [Use it from an AI agent](#use-it-from-an-ai-agent)
+- [What salt runs and connects to](#what-salt-runs-and-connects-to)
 - [Two ways to play music in a game](#two-ways-to-play-music-in-a-game)
 - [Samples and licensing](#samples-and-licensing)
 - [Command line](#command-line)
@@ -136,6 +137,22 @@ mcp-name: io.github.SaltyScientistStudios/salt
 
 More in [docs/MCP.md](docs/MCP.md): Codex and Claude Desktop setup, the workflow, and adding your
 own instruments to the catalog.
+
+## What salt runs and connects to
+
+The Claude Code plugin runs one program: `salt-lang mcp`, which you install yourself with
+`cargo install salt-lang` (the plugin contains no code of its own besides its skill, a text file).
+salt collects nothing: no accounts, analytics, telemetry or crash reports.
+
+- **Files:** the tools read the songs and sample libraries you name and write the WAV files you ask for.
+- **Live player:** `play_song` serves a web page at `http://127.0.0.1:7878` (or the next free
+  port), reachable from this computer only, and refuses requests from other websites.
+- **Internet:** only when you ask for the free sample libraries. salt asks first, then downloads
+  them over https from freepats.zenvoid.org, ftp.osuosl.org and github.com into
+  `~/Music/salt-samples`. Nothing else goes over the network.
+
+The full [privacy policy](PRIVACY.md). Questions: contact@salty-scientist-studios.com or
+[an issue](https://github.com/SaltyScientistStudios/salt/issues).
 
 ## Two ways to play music in a game
 
