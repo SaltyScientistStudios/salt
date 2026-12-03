@@ -15,38 +15,45 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          # One Mac job builds both: an Apple silicon runner builds Intel binaries too, and the
+          # release then waits for one Mac runner, not two.
+          - { name: macos, os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin" }
+          - { name: linux, os: ubuntu-latest, targets: x86_64-unknown-linux-gnu }
+          - { name: windows, os: windows-latest, targets: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - id: targets
+        shell: bash
+        run: echo "list=$(echo '${{ matrix.targets }}' | tr ' ' ',')" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ steps.targets.outputs.list }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package
+      - name: Build and package
         shell: bash
         run: |
-          name=salt-lang-${GITHUB_REF_NAME}-${{ matrix.target }}
-          mkdir "$name"
-          cp README.md LICENSE-MIT LICENSE-APACHE "$name"/
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp target/${{ matrix.target }}/release/salt-lang.exe "$name"/
-            7z a "$name.zip" "$name" > /dev/null
-            echo "ASSET=$name.zip" >> "$GITHUB_ENV"
-          else
-            cp target/${{ matrix.target }}/release/salt-lang "$name"/
-            tar czf "$name.tar.gz" "$name"
-            echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
-          fi
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$target"
+            name=salt-lang-${GITHUB_REF_NAME}-$target
+            mkdir "$name"
+            cp README.md LICENSE-MIT LICENSE-APACHE "$name"/
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              cp "target/$target/release/salt-lang.exe" "$name"/
+              7z a "$name.zip" "$name" > /dev/null
+            else
+              cp "target/$target/release/salt-lang" "$name"/
+              tar czf "$name.tar.gz" "$name"
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
-          path: ${{ env.ASSET }}
+          name: ${{ matrix.name }}
+          path: |
+            salt-lang-*.tar.gz
+            salt-lang-*.zip
+          if-no-files-found: error
 
   web:
     runs-on: ubuntu-latest
@@ -75,21 +82,31 @@ jobs:
           name: web
           path: ${{ env.ASSET }}
 
+  # Runs even when a build failed (GitHub's Mac runners are sometimes not available at all), so
+  # the release goes out with what was built. Re-running a failed build later runs this job again,
+  # which adds that build's files to the release.
   release:
     needs: [build, web]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - name: Create the release
+      - name: Create the release, or add to it
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes salt-lang-*
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber salt-lang-*
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes salt-lang-*
+          fi
 
-  # Publishes the web zip's folder to npm as salt-lang, with npm's trusted publishing: npm checks
-  # GitHub's OIDC token against the package's settings, so no token is stored here. The first
-  # version has to be published by hand (see docs/RELEASING.md).
+  # Stages the web zip's folder on npm as salt-lang, with npm's trusted publishing: npm checks
+  # GitHub's OIDC token against the package's settings, so no token is stored here. A staged
+  # version is not public until a maintainer approves it with 2FA (npmjs.com, or
+  # `npm stage approve`), so the workflow alone can't put a version live. See docs/RELEASING.md.
   npm:
     needs: [web, release]
     runs-on: ubuntu-latest
@@ -102,12 +119,17 @@ jobs:
           name: web
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
-      # Trusted publishing needs npm 11.5.1 or later.
+      # Staging with trusted publishing needs a recent npm 11.
       - run: npm install -g npm@11
-      - name: Publish
+      - name: Stage
         run: |
           unzip -q "salt-lang-${GITHUB_REF_NAME}-web.zip"
           cd "salt-lang-${GITHUB_REF_NAME}-web"
-          npm publish --access public
+          # A re-run (to add a late build to the release) finds this version already published.
+          if npm view "salt-lang@${GITHUB_REF_NAME#v}" version > /dev/null 2>&1; then
+            echo "salt-lang ${GITHUB_REF_NAME#v} is already on npm"
+            exit 0
+          fi
+          npm stage publish
