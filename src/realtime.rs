@@ -24,7 +24,7 @@
 //! - A line with effects (`drive`, `crush`, `lowpass`...) is rendered a section at a
 //!   time, so changes reach it at its next pass.
 
-use crate::effects::{apply_chain, Echo, Effects};
+use crate::effects::{ChainRun, Echo, Effects};
 use crate::music::{mix_into, render_played_note, HitSound, MusicEngine, NoteEvent, Played, RenderOptions, Routing, TimelineEntry};
 use crate::sampler::SamplerRef;
 use std::collections::HashMap;
@@ -35,6 +35,17 @@ use std::time::Duration;
 
 /// Frames mixed at a time.
 pub const BLOCK: usize = 512;
+/// How far ahead notes are rendered, so the notes of a bar line are ready before it.
+const LOOKAHEAD_SECONDS: f64 = 1.0;
+/// At most this many frames of notes are rendered ahead each block: a bar line's chord
+/// is spread over the blocks before it instead of landing in one.
+const PREPARE_FRAMES: usize = 16 * BLOCK;
+/// A line with effects is rendered as one buffer (its chain hears the whole line), so it
+/// is prepared well ahead, one line at a time: each block mixes up to `LINE_NOTE_FRAMES`
+/// of its notes, then runs `LINE_CHAIN_FRAMES` of its chain.
+const LINE_LOOKAHEAD_SECONDS: f64 = 30.0;
+const LINE_NOTE_FRAMES: usize = 64 * BLOCK;
+const LINE_CHAIN_FRAMES: usize = 256 * BLOCK;
 
 /// The most `humanize` moves a note or hit ahead of the beat (seconds), with a margin.
 const HUMANIZE_EARLY: f64 = 0.015;
@@ -106,6 +117,28 @@ struct Scheduled {
     sends: (f32, f32),
 }
 
+/// A line with effects being prepared a little at a time.
+struct LineJob {
+    index: usize,
+    generation: u64,
+    /// Joined partway through once ready (the pass it plays in), instead of kept for its start.
+    join: Option<u64>,
+    buffer: Vec<f32>,
+    next_note: usize,
+    chain: ChainRun,
+}
+
+impl LineJob {
+    fn new(index: usize, generation: u64) -> LineJob {
+        LineJob { index, generation, join: None, buffer: Vec::new(), next_note: 0, chain: ChainRun::default() }
+    }
+
+    /// The finished line (None if it has no sound).
+    fn audio(self) -> Option<Arc<Vec<f32>>> {
+        (!self.buffer.is_empty()).then(|| Arc::new(self.buffer))
+    }
+}
+
 /// A sound being played: mono audio placed in the stereo field.
 struct Voice {
     data: Arc<Vec<f32>>,
@@ -116,7 +149,21 @@ struct Voice {
     drums: bool,
     /// How much goes to the hall's bus and to the echo.
     sends: (f32, f32),
+    /// Frames of `data` already gone by when it starts (a line joined partway through).
+    skip: usize,
+    /// A line with effects (one long sound, faded out when the song jumps).
+    line: bool,
 }
+
+impl Voice {
+    /// The output frame after its last sample.
+    fn end(&self) -> u64 {
+        self.start + self.data.len().saturating_sub(self.skip) as u64
+    }
+}
+
+/// How long a line with effects fades out when the song jumps away from it.
+const LINE_FADE_SECONDS: f64 = 0.02;
 
 /// A gain that glides to its target.
 #[derive(Clone, Copy)]
@@ -300,6 +347,17 @@ pub struct Performance {
     volume: Ramp,
     voices: Vec<Voice>,
     finished: bool,
+    /// Notes rendered ahead of time, by event: (generation, audio).
+    prepared: HashMap<usize, (u64, Arc<Vec<f32>>)>,
+    /// The next event (index, pass) to render ahead.
+    prepare_at: (usize, u64),
+    /// Changes whenever the tempo, key or an instrument changes (renders made before are stale).
+    generation: u64,
+    /// The line with effects being prepared, and the next event to look at for one.
+    line_job: Option<LineJob>,
+    line_at: (usize, u64),
+    /// Lines with effects to join partway through (the song jumped into them): event and pass.
+    joining: Vec<(usize, u64)>,
 
     // The mix.
     levels: Levels,
@@ -384,7 +442,7 @@ impl Performance {
         let sr = sample_rate as f32;
         let count = tracks.len();
         let instruments = engine.instruments.clone();
-        Performance {
+        let mut performance = Performance {
             sample_rate,
             events,
             tracks,
@@ -405,6 +463,12 @@ impl Performance {
             volume: Ramp::new(1.0),
             voices: Vec::new(),
             finished: false,
+            prepared: HashMap::new(),
+            prepare_at: (0, 0),
+            generation: 0,
+            line_job: None,
+            line_at: (0, 0),
+            joining: Vec::new(),
             levels,
             envelope: 0.0,
             attack: (-1.0 / (0.002 * sr)).exp(),
@@ -419,7 +483,10 @@ impl Performance {
             track_gain: vec![vec![1.0; BLOCK]; count],
             bus: [vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]],
             send_bus: [vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]],
-        }
+        };
+        // The song's opening is rendered here, off the audio thread.
+        performance.prepare(true);
+        performance
     }
 
     /// A performance of nothing (a placeholder).
@@ -477,12 +544,19 @@ impl Performance {
         let speed = speed.clamp(0.25, 4.0);
         self.anchor_time = self.time_at(self.frame as f64);
         self.anchor_frame = self.frame;
+        if speed != self.speed {
+            self.restart_preparing();
+        }
         self.speed = speed;
     }
 
     /// Move every note up or down by semitones (drums stay where they are).
     pub fn set_transpose(&mut self, semitones: i32) {
-        self.transpose = semitones.clamp(-24, 24);
+        let semitones = semitones.clamp(-24, 24);
+        if semitones != self.transpose {
+            self.restart_preparing();
+        }
+        self.transpose = semitones;
     }
 
     /// Fade a track to a gain (1 as written, 0 silent) over `fade` seconds.
@@ -512,7 +586,214 @@ impl Performance {
                     .ok_or_else(|| format!("No instrument '{}' in this song (it has: {})", name, self.instruments().join(", ")))?,
             ),
         };
+        self.restart_preparing();
         Ok(())
+    }
+
+    /// Forget the notes rendered ahead (the tempo, key or an instrument changed, or the
+    /// song jumped): they are rendered again as they come up.
+    fn restart_preparing(&mut self) {
+        self.generation += 1;
+        self.forget_prepared();
+    }
+
+    fn forget_prepared(&mut self) {
+        self.prepared.clear();
+        self.prepare_at = (self.cursor, self.pass);
+        if let Some(pass) = self.line_job.as_ref().and_then(|job| job.join.map(|pass| (job.index, pass))) {
+            self.joining.push(pass);
+        }
+        self.line_job = None;
+        self.line_at = (self.cursor, self.pass);
+    }
+
+    /// Render ahead: the notes of the next [`LOOKAHEAD_SECONDS`] and the lines with effects of
+    /// the next [`LINE_LOOKAHEAD_SECONDS`], a block's share of each (all of them when `all`).
+    fn prepare(&mut self, all: bool) {
+        let unlimited = |budget: usize| if all { usize::MAX } else { budget };
+        self.prepare_notes(unlimited(PREPARE_FRAMES));
+        self.prepare_lines(unlimited(LINE_NOTE_FRAMES), unlimited(LINE_CHAIN_FRAMES));
+    }
+
+    /// The event after `at` (index, pass), and where it sounds; None past the end of a song
+    /// that does not loop.
+    fn following(&self, at: (usize, u64)) -> Option<(usize, u64, f64)> {
+        let (mut index, mut pass) = at;
+        if index >= self.events.len() {
+            if !self.looping || self.events.is_empty() || self.seconds <= 0.0 {
+                return None;
+            }
+            index = 0;
+            pass += 1;
+        }
+        Some((index, pass, self.frame_at(pass as f64 * self.seconds + self.events[index].at)))
+    }
+
+    /// Render the notes of the next [`LOOKAHEAD_SECONDS`], at most `budget` frames of them.
+    fn prepare_notes(&mut self, budget: usize) {
+        if (self.prepare_at.1, self.prepare_at.0) < (self.pass, self.cursor) {
+            self.prepare_at = (self.cursor, self.pass);
+        }
+        let horizon = self.frame as f64 + LOOKAHEAD_SECONDS * self.sample_rate as f64;
+        let mut spent = 0;
+        while spent < budget {
+            let Some((index, pass, at)) = self.following(self.prepare_at) else { return };
+            if at >= horizon {
+                return;
+            }
+            self.prepare_at = (index + 1, pass);
+            let track = self.events[index].track;
+            let note = matches!(self.events[index].event, Event::Note(_));
+            if !note || self.gains[track].silent() || self.prepared.get(&index).is_some_and(|(g, _)| *g == self.generation) {
+                continue;
+            }
+            if let Some(data) = self.render_event(index) {
+                spent += data.len().max(1);
+                self.prepared.insert(index, (self.generation, data));
+            }
+        }
+    }
+
+    /// A note's or a line's audio, as it will play now (None for drum hits and the kick).
+    fn render_event(&self, index: usize) -> Option<Arc<Vec<f32>>> {
+        let track = self.events[index].track;
+        match &self.events[index].event {
+            Event::Note(planned) => {
+                let clock = crate::music::profiling().then(std::time::Instant::now);
+                let data = self.render(planned, track);
+                if let Some(clock) = clock.filter(|c| c.elapsed().as_secs_f64() > 0.01) {
+                    eprintln!(
+                        "slow note: {} at {:.2}s held {:.2}s -> {} frames in {:.1} ms",
+                        self.tracks[track],
+                        planned.at,
+                        planned.held,
+                        data.len(),
+                        clock.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                Some(Arc::new(data))
+            }
+            Event::Line { .. } => {
+                let mut job = LineJob::new(index, self.generation);
+                self.advance_line(&mut job, usize::MAX, usize::MAX);
+                job.audio()
+            }
+            Event::Hit { .. } | Event::Kick => None,
+        }
+    }
+
+    /// Prepare the lines with effects of the next [`LINE_LOOKAHEAD_SECONDS`], one at a time,
+    /// mixing at most `notes` frames of their notes and running `chain` frames of their chains.
+    fn prepare_lines(&mut self, mut notes: usize, mut chain: usize) {
+        if (self.line_at.1, self.line_at.0) < (self.pass, self.cursor) {
+            self.line_at = (self.cursor, self.pass);
+        }
+        let horizon = self.frame as f64 + LINE_LOOKAHEAD_SECONDS * self.sample_rate as f64;
+        while notes > 0 && chain > 0 {
+            let mut job = match self.line_job.take() {
+                Some(job) => job,
+                None if !self.joining.is_empty() => {
+                    let (index, pass) = self.joining.remove(0);
+                    LineJob { join: Some(pass), ..LineJob::new(index, self.generation) }
+                }
+                None => {
+                    let Some((index, pass, at)) = self.following(self.line_at) else { return };
+                    if at >= horizon {
+                        return;
+                    }
+                    self.line_at = (index + 1, pass);
+                    let fresh = self.prepared.get(&index).is_some_and(|(g, _)| *g == self.generation);
+                    if !matches!(self.events[index].event, Event::Line { .. }) || fresh || self.gains[self.events[index].track].silent() {
+                        continue;
+                    }
+                    LineJob::new(index, self.generation)
+                }
+            };
+            let (used_notes, used_chain, done) = self.advance_line(&mut job, notes, chain);
+            notes = notes.saturating_sub(used_notes);
+            chain = chain.saturating_sub(used_chain);
+            if !done {
+                self.line_job = Some(job);
+                return;
+            }
+            let (index, generation, join) = (job.index, job.generation, job.join);
+            let Some(audio) = job.audio() else { continue };
+            match join {
+                Some(pass) => self.join_line(index, pass, audio),
+                None => {
+                    self.prepared.insert(index, (generation, audio));
+                }
+            }
+        }
+    }
+
+    /// Start a line that began before now partway through, in time with the song.
+    fn join_line(&mut self, index: usize, pass: u64, data: Arc<Vec<f32>>) {
+        let Event::Line { left, right, .. } = self.events[index].event else { return };
+        let began = self.frame_at(pass as f64 * self.seconds + self.events[index].at);
+        let skip = (self.frame as f64 - began).round().max(0.0) as usize;
+        if skip >= data.len() {
+            return;
+        }
+        let (track, sends) = (self.events[index].track, self.events[index].sends);
+        self.voices.push(Voice { data, start: self.frame, left, right, track, drums: false, sends, skip, line: true });
+    }
+
+    /// Fade out the lines with effects that are playing (the song jumps away from them).
+    fn fade_lines(&mut self) {
+        let fade = (LINE_FADE_SECONDS * self.sample_rate as f64) as usize;
+        for voice in self.voices.iter_mut().filter(|v| v.line) {
+            let from = (self.frame.saturating_sub(voice.start) as usize + voice.skip).min(voice.data.len());
+            let tail = &voice.data[from..(from + fade).min(voice.data.len())];
+            let faded: Vec<f32> = tail.iter().enumerate().map(|(i, s)| s * (1.0 - i as f32 / fade as f32)).collect();
+            *voice = Voice { data: Arc::new(faded), start: self.frame.max(voice.start), skip: 0, line: false, ..*voice };
+        }
+    }
+
+    /// The lines with effects sounding at `seconds` (in this pass) that start before it: they
+    /// are joined partway through once prepared.
+    fn join_lines_at(&mut self, seconds: f64) {
+        self.joining.clear();
+        for (index, event) in self.events.iter().enumerate().take(self.cursor) {
+            let Event::Line { notes, .. } = &event.event else { continue };
+            // Where its notes end, with room for their release.
+            let end = notes.iter().map(|n| n.at + n.held).fold(f64::MIN, f64::max) + 2.0;
+            if end > seconds && !self.gains[event.track].silent() {
+                self.joining.push((index, self.pass));
+            }
+        }
+    }
+
+    /// Mix up to `notes` frames of a line's notes, then run up to `chain` frames of its chain.
+    /// Returns the frames used of each, and whether the line is done.
+    fn advance_line(&self, job: &mut LineJob, notes: usize, chain: usize) -> (usize, usize, bool) {
+        let Event::Line { notes: planned, effects, .. } = &self.events[job.index].event else {
+            return (0, 0, true);
+        };
+        let track = self.events[job.index].track;
+        let line_start = self.events[job.index].at;
+        let sr = self.sample_rate as f64;
+        let mut mixed = 0;
+        while job.next_note < planned.len() {
+            if mixed >= notes {
+                return (mixed, 0, false);
+            }
+            let note = &planned[job.next_note];
+            let data = self.render(note, track);
+            let offset = if self.speed == 1.0 {
+                ((note.at * sr).round() as usize).saturating_sub((line_start * sr).round() as usize)
+            } else {
+                ((note.at - line_start).max(0.0) / self.speed * sr).round() as usize
+            };
+            mix_into(&mut job.buffer, offset, &data, 1.0);
+            mixed += data.len().max(1);
+            job.next_note += 1;
+        }
+        if job.buffer.is_empty() {
+            return (mixed, 0, true);
+        }
+        let (done, used) = job.chain.step(&mut job.buffer, &effects.chain, self.sample_rate, chain);
+        (mixed, used, done)
     }
 
     /// Jump to a point of the song (seconds at its own tempo). Sounds already playing ring on.
@@ -529,6 +810,10 @@ impl Performance {
         self.anchor_frame = self.frame;
         self.last_kick = None;
         self.finished = false;
+        self.joining.clear();
+        self.forget_prepared();
+        self.fade_lines();
+        self.join_lines_at(seconds);
     }
 
     /// Song time (seconds, counting passes) at an output frame.
@@ -570,13 +855,13 @@ impl Performance {
         }
         self.voices.retain(|voice| {
             let from = voice.start.max(start);
-            let until = (voice.start + voice.data.len() as u64).min(end);
+            let until = voice.end().min(end);
             let gains = self.track_gain.get(voice.track);
             let (l, r) = if voice.drums { (&mut *drums_l, &mut *drums_r) } else { (&mut *music_l, &mut *music_r) };
             let (hall, echo) = if voice.drums { (&mut *drums_hall, &mut *drums_echo) } else { (&mut *music_hall, &mut *music_echo) };
             let mid = 0.5 * (voice.left + voice.right);
             for f in from..until {
-                let s = voice.data[(f - voice.start) as usize];
+                let s = voice.data[(f - voice.start) as usize + voice.skip];
                 let i = (f - start) as usize;
                 let g = gains.map_or(1.0, |g| g[i]);
                 l[i] += s * voice.left * g;
@@ -588,7 +873,7 @@ impl Performance {
                     echo[i] += s * mid * g * voice.sends.1;
                 }
             }
-            voice.start + voice.data.len() as u64 > end
+            voice.end() > end
         });
 
         // The drum-bus compressor (as offline, with the levels it measured).
@@ -657,6 +942,7 @@ impl Performance {
             right[i] = limit(right[i] * g);
         }
         self.frame = end;
+        self.prepare(false);
         if !self.looping && self.cursor >= self.events.len() && self.voices.is_empty() && self.time_at(end as f64) > self.seconds + 4.0 {
             self.finished = true;
         }
@@ -692,47 +978,38 @@ impl Performance {
                 continue;
             }
             let sends = self.events[index].sends;
-            let voice = match &self.events[index].event {
-                Event::Hit { audio, left, right } => {
-                    Voice { data: audio.clone(), start, left: *left, right: *right, track, drums: true, sends }
+            if let Event::Hit { audio, left, right } = &self.events[index].event {
+                self.voices.push(Voice {
+                    data: audio.clone(),
+                    start,
+                    left: *left,
+                    right: *right,
+                    track,
+                    drums: true,
+                    sends,
+                    skip: 0,
+                    line: false,
+                });
+                continue;
+            }
+            // Rendered ahead, or (when it was not ready) now.
+            let mut ready = self.prepared.remove(&index).filter(|(g, _)| *g == self.generation).map(|(_, data)| data);
+            // A line still being prepared is finished now.
+            if ready.is_none() && self.line_job.as_ref().is_some_and(|j| j.index == index && j.generation == self.generation) {
+                let mut job = self.line_job.take().expect("checked");
+                self.advance_line(&mut job, usize::MAX, usize::MAX);
+                ready = job.audio();
+                if ready.is_none() {
+                    continue;
                 }
-                Event::Note(planned) => {
-                    let clock = std::time::Instant::now();
-                    let data = self.render(planned, track);
-                    if crate::music::profiling() && clock.elapsed().as_secs_f64() > 0.01 {
-                        eprintln!(
-                            "slow note: {} at {:.2}s held {:.2}s -> {} frames in {:.1} ms",
-                            self.tracks[track],
-                            planned.at,
-                            planned.held,
-                            data.len(),
-                            clock.elapsed().as_secs_f64() * 1000.0
-                        );
-                    }
-                    Voice { data: Arc::new(data), start, left: planned.left, right: planned.right, track, drums: false, sends }
-                }
-                Event::Line { notes, effects, left, right } => {
-                    let line_start = self.events[index].at;
-                    let mut buffer: Vec<f32> = Vec::new();
-                    let sr = self.sample_rate as f64;
-                    for planned in notes {
-                        let data = self.render(planned, track);
-                        let offset = if self.speed == 1.0 {
-                            ((planned.at * sr).round() as usize).saturating_sub((line_start * sr).round() as usize)
-                        } else {
-                            ((planned.at - line_start).max(0.0) / self.speed * sr).round() as usize
-                        };
-                        mix_into(&mut buffer, offset, &data, 1.0);
-                    }
-                    if buffer.is_empty() {
-                        continue;
-                    }
-                    apply_chain(&mut buffer, &effects.chain, self.sample_rate);
-                    Voice { data: Arc::new(buffer), start, left: *left, right: *right, track, drums: false, sends }
-                }
-                Event::Kick => unreachable!(),
+            }
+            let Some(data) = ready.or_else(|| self.render_event(index)) else { continue };
+            let (left, right, line) = match &self.events[index].event {
+                Event::Note(planned) => (planned.left, planned.right, false),
+                Event::Line { left, right, .. } => (*left, *right, true),
+                Event::Hit { .. } | Event::Kick => unreachable!(),
             };
-            self.voices.push(voice);
+            self.voices.push(Voice { data, start, left, right, track, drums: false, sends, skip: 0, line });
         }
     }
 
@@ -829,6 +1106,10 @@ impl Performance {
         for mut voice in old.voices.drain(..) {
             voice.track = old.tracks.get(voice.track).and_then(|name| self.tracks.iter().position(|t| t == name)).unwrap_or(usize::MAX);
             self.voices.push(voice);
+        }
+        // What was rendered ahead before playing assumed the song's own tempo and key.
+        if self.speed != 1.0 || self.transpose != 0 {
+            self.restart_preparing();
         }
         self.envelope = old.envelope;
         self.last_kick = old.last_kick;
@@ -1379,6 +1660,153 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(worst < 1e-4, "largest difference {}", worst);
         }
+    }
+
+    #[test]
+    fn test_notes_rendered_ahead_sound_the_same_as_on_time() {
+        // Notes are rendered up to a second early, a little each block. A performance that
+        // throws those away (so it renders every note as it starts) must sound the same,
+        // through a change of key and of tempo halfway, and a line with effects.
+        let song = "@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nsection a\n  piano octave 4 qD4 qF4 qA4 qC5 | h{Dm7} h{Gm7} |\n  bass crush 0.3 octave 2 hD2 hA1 | hG1 hA1 |\n  kick \"x...x...x...x...\"\nend\nplay a\n";
+        let engine = compile(song);
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, true);
+        let mut ahead = Performance::new(&engine, rate, levels, true);
+        let mut on_time = Performance::new(&engine, rate, levels, true);
+        assert!(!ahead.prepared.is_empty(), "the opening is rendered before playing");
+        let (mut l1, mut r1, mut l2, mut r2) = (vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        let blocks = 4 * rate as usize / BLOCK;
+        for block in 0..blocks {
+            if block == blocks / 3 {
+                ahead.set_transpose(3);
+                on_time.set_transpose(3);
+            }
+            if block == 2 * blocks / 3 {
+                ahead.set_speed(1.25);
+                on_time.set_speed(1.25);
+            }
+            on_time.prepared.clear();
+            on_time.line_job = None;
+            ahead.next_block(&mut l1, &mut r1);
+            on_time.next_block(&mut l2, &mut r2);
+            assert_eq!((&l1, &r1), (&l2, &r2), "block {}", block);
+        }
+    }
+
+    #[test]
+    fn test_a_long_line_with_effects_prepared_in_steps_sounds_the_same() {
+        // A line with effects is prepared a slice per block, well before it starts. Here it
+        // is still unfinished when it starts (so it is finished then); either way it must
+        // sound exactly like the line rendered whole as it starts.
+        let bar = "eE3 G3 B3 E4 D4 B3 G3 E3 |";
+        let song = format!(
+            "@salt 1\ntempo 120\nsection a\n  kick \"x...x...x...x...\"\nend\nsection b\n  square drive 0.6 crush 0.2 lowpass 3000 {}\nend\nplay a b\n",
+            bar.repeat(40)
+        );
+        let engine = compile(&song);
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, true);
+        let mut ahead = Performance::new(&engine, rate, levels, true);
+        let mut on_time = Performance::new(&engine, rate, levels, true);
+        ahead.forget_prepared();
+        let (mut l1, mut r1, mut l2, mut r2) = (vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        let mut in_steps = false;
+        let starts = 2 * rate as usize / BLOCK;
+        for block in 0..4 * rate as usize / BLOCK {
+            if block == starts {
+                assert!(ahead.line_job.is_some(), "the line is still being prepared as it starts");
+            }
+            on_time.prepared.clear();
+            on_time.line_job = None;
+            ahead.next_block(&mut l1, &mut r1);
+            on_time.next_block(&mut l2, &mut r2);
+            in_steps |= ahead.line_job.as_ref().is_some_and(|job| job.next_note > 0);
+            assert_eq!((&l1, &r1), (&l2, &r2), "block {}", block);
+        }
+        assert!(in_steps, "the line was prepared a slice at a time");
+        assert!(l1.iter().any(|s| s.abs() > 0.01), "the line plays");
+    }
+
+    #[test]
+    fn test_every_line_with_effects_is_ready_before_playing() {
+        let engine = compile(
+            "@salt 1\ntempo 120\nsection a\n  square crush 0.3 qE3 G3 B3 E4 |\n  saw lowpass 900 hE2 hB2 |\nend\nsection b\n  square drive 0.5 wE3 |\nend\nplay a b\n",
+        );
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, false);
+        let performance = Performance::new(&engine, rate, levels, false);
+        let lines: Vec<usize> =
+            performance.events.iter().enumerate().filter(|(_, e)| matches!(e.event, Event::Line { .. })).map(|(i, _)| i).collect();
+        assert_eq!(lines.len(), 3);
+        for line in lines {
+            assert!(performance.prepared.get(&line).is_some_and(|(g, _)| *g == performance.generation), "line {}", line);
+        }
+    }
+
+    #[test]
+    fn test_a_jump_fades_a_line_with_effects_and_joins_the_one_it_lands_in() {
+        // Section a: one long line with effects (8 s); section b: nothing but a kick.
+        let bar = "qE3 G3 B3 E4 |";
+        let song = format!(
+            "@salt 1\ntempo 120\nsection a\n  square lowpass 3000 {}\nend\nsection b\n  kick \"x...\"\nend\nplay a b\n",
+            bar.repeat(4)
+        );
+        let engine = compile(&song);
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, false);
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        let music = |p: &Performance| p.voices.iter().filter(|v| !v.drums).count();
+
+        // Out of the line into section b: the line fades, nothing of it is left.
+        let mut out = Performance::new(&engine, rate, levels, false);
+        perform(&mut out, rate as usize);
+        assert_eq!(music(&out), 1, "the line is playing");
+        out.seek(8.0);
+        for _ in 0..4 {
+            out.next_block(&mut l, &mut r);
+        }
+        assert_eq!(music(&out), 0, "the line has faded out");
+
+        // Into the middle of the line: it joins in time, as if played from the start.
+        let mut straight = Performance::new(&engine, rate, levels, false);
+        let mut jumped = Performance::new(&engine, rate, levels, false);
+        for _ in 0..20 {
+            jumped.next_block(&mut l, &mut r);
+        }
+        let to = 200 * BLOCK; // about 4.6 s, on a block of the straight performance
+        jumped.seek(to as f64 / rate as f64);
+        // Skip the 20 ms fade and the few blocks the line takes to prepare.
+        for _ in 0..20 {
+            jumped.next_block(&mut l, &mut r);
+        }
+        for _ in 0..220 {
+            straight.next_block(&mut l, &mut r);
+        }
+        let (mut l2, mut r2) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        for block in 0..40 {
+            straight.next_block(&mut l, &mut r);
+            jumped.next_block(&mut l2, &mut r2);
+            let worst = l.iter().zip(&l2).chain(r.iter().zip(&r2)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "block {}: {}", block, worst);
+        }
+        assert!(l.iter().any(|s| s.abs() > 0.01), "the line plays");
+    }
+
+    #[test]
+    fn test_a_new_version_does_not_keep_renders_made_in_the_old_key() {
+        let engine = compile(SONG);
+        let rate = 22_050;
+        let levels = Levels::measure(&engine, rate, true);
+        let mut playing = Performance::new(&engine, rate, levels, true);
+        playing.set_transpose(5);
+        perform(&mut playing, rate as usize / 2);
+        let mut next = Performance::new(&engine, rate, levels, true);
+        assert!(!next.prepared.is_empty());
+        let here = playing.frame as f64;
+        next.take_over(playing, here);
+        assert_eq!(next.transpose, 5);
+        assert!(next.prepared.values().all(|(g, _)| *g == next.generation) && next.generation > 0);
+        assert!(next.prepared.is_empty(), "renders in the song's own key are dropped");
     }
 
     #[test]

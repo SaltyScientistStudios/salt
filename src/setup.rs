@@ -212,18 +212,24 @@ pub fn ableton_folders() -> Vec<PathBuf> {
         folders.push(base.join("User Library"));
         folders.push(base.join("Factory Packs"));
     }
-    let installs: Vec<PathBuf> = if cfg!(windows) {
-        std::fs::read_dir("C:/ProgramData/Ableton").into_iter().flatten().flatten().map(|e| e.path().join("Resources")).collect()
-    } else {
-        std::fs::read_dir("/Applications")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("Ableton Live"))
-            .map(|e| e.path().join("Contents/App-Resources"))
-            .collect()
-    };
-    folders.extend(installs.into_iter().map(|r| r.join("Core Library")));
+    // Live's own Core Library, in each installed version (looked up once: this is asked for
+    // every instrument found).
+    static INSTALLS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let installs = INSTALLS.get_or_init(|| {
+        let resources: Vec<PathBuf> = if cfg!(windows) {
+            std::fs::read_dir("C:/ProgramData/Ableton").into_iter().flatten().flatten().map(|e| e.path().join("Resources")).collect()
+        } else {
+            std::fs::read_dir("/Applications")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("Ableton Live"))
+                .map(|e| e.path().join("Contents/App-Resources"))
+                .collect()
+        };
+        resources.into_iter().map(|r| r.join("Core Library")).collect()
+    });
+    folders.extend(installs.iter().cloned());
     distinct(folders)
 }
 
@@ -428,7 +434,15 @@ pub fn status() -> String {
         let ships = if lib.ships { "may ship inside a game" } else { "rendered music only, never inside a game" };
         out.push_str(&format!("- {}: {}, free ({}; {}): {}. {}.\n", lib.id, lib.name, lib.license, ships, lib.covers, capitalize(&state)));
     }
-    let ableton = crate::sampler::instruments_in(&ableton_folders());
+    // Presets kept in your own folders count with their sampler, so they are listed here too.
+    let with_own = |folders: Vec<PathBuf>, source: &str| -> Vec<PathBuf> {
+        let mut found = crate::sampler::instruments_in(&[folders, own_folders()].concat());
+        found.retain(|p| source_of(p) == source);
+        found.sort();
+        found.dedup();
+        found
+    };
+    let ableton = with_own(ableton_folders(), "ableton");
     if !ableton.is_empty() {
         out.push_str(&format!(
             "- ableton: Ableton Live's libraries, {} Sampler and Simpler instruments, {}.\n    Live's synths (Wavetable, Operator, Drift) and Drum Racks run only inside Live.\n",
@@ -436,7 +450,7 @@ pub fn status() -> String {
             in_use("ableton")
         ));
     }
-    let decent = crate::sampler::instruments_in(&decent_sampler_folders());
+    let decent = with_own(decent_sampler_folders(), "decentsampler");
     if !decent.is_empty() {
         out.push_str(&format!("- decentsampler: {} Decent Sampler instruments (.dspreset), {}.\n", decent.len(), in_use("decentsampler")));
     }

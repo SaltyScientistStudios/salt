@@ -1136,8 +1136,13 @@ fn decode_portable(
             })
             .collect::<Vec<_>>()
     };
+    // A FLAC file may start with an ID3 tag (some taggers write one).
+    let tag = flac_after_id3(path, magic);
+    if let Some(offset) = tag {
+        return Some(read_flac(path, offset, start, end, seconds).map(|(c, rate)| (slice(c, rate), rate)));
+    }
     match magic.get(..4)? {
-        b"fLaC" => Some(read_flac(path, start, end, seconds).map(|(c, rate)| (slice(c, rate), rate))),
+        b"fLaC" => Some(read_flac(path, 0, start, end, seconds).map(|(c, rate)| (slice(c, rate), rate))),
         b"OggS" => Some(
             std::fs::read(path)
                 .map_err(|e| format!("cannot read '{}': {}", path.display(), e))
@@ -1149,10 +1154,30 @@ fn decode_portable(
     }
 }
 
-/// Decode a FLAC file from its start up to frame `end` (or `start` plus `seconds`), every channel.
-fn read_flac(path: &Path, start: u64, end: Option<u64>, seconds: Option<f64>) -> Result<(Vec<Vec<f32>>, u32), String> {
+/// Where the FLAC stream starts in a file that opens with an ID3 tag (None if it doesn't).
+fn flac_after_id3(path: &Path, magic: &[u8]) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    if magic.len() < 10 || &magic[..3] != b"ID3" {
+        return None;
+    }
+    // The tag's size: four 7-bit bytes, plus the 10-byte header (and a footer if flagged).
+    let size = magic[6..10].iter().fold(0u64, |n, b| (n << 7) | (*b & 0x7f) as u64);
+    let offset = 10 + size + if magic[5] & 0x10 != 0 { 10 } else { 0 };
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut head = [0u8; 4];
+    file.read_exact(&mut head).ok()?;
+    (&head == b"fLaC").then_some(offset)
+}
+
+/// Decode a FLAC stream (at `offset` in the file) from its start up to frame `end` (or
+/// `start` plus `seconds`), every channel.
+fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, seconds: Option<f64>) -> Result<(Vec<Vec<f32>>, u32), String> {
+    use std::io::{Seek, SeekFrom};
     let fail = |e: claxon::Error| format!("cannot decode '{}': {}", path.display(), e);
-    let mut reader = claxon::FlacReader::open(path).map_err(fail)?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let mut reader = claxon::FlacReader::new(std::io::BufReader::new(file)).map_err(fail)?;
     let info = reader.streaminfo();
     let (rate, count, bits) = (info.sample_rate, info.channels as usize, info.bits_per_sample);
     if rate == 0 || count == 0 || !(4..=32).contains(&bits) {
@@ -2258,6 +2283,13 @@ mod tests {
         let (part, _) = read_audio(&dir.join("tone.flac"), 1500, Some(2500)).unwrap();
         assert_eq!(part.len(), 1000);
         assert!((part[0] - wave[1500] as f32 / 32768.0).abs() < 1e-6, "frames from the middle, across a block boundary");
+        // The same file behind an ID3 tag (20 bytes of tag after its 10-byte header).
+        let mut tagged = b"ID3\x04\x00\x00\x00\x00\x00\x14".to_vec();
+        tagged.extend([0u8; 20]);
+        tagged.extend(std::fs::read(dir.join("tone.flac")).unwrap());
+        std::fs::write(dir.join("tagged.flac"), &tagged).unwrap();
+        let (audio, _) = read_audio(&dir.join("tagged.flac"), 0, None).unwrap();
+        assert_eq!(audio.len(), 3000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
