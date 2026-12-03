@@ -8,14 +8,19 @@ renders them to WAV, and plays them in a game with music that changes as the gam
 This plugin adds a skill that teaches Claude the workflow: write the song, check it, listen through
 salt's analysis, let you hear it in the live player, and export it.
 
+## Install
+
+In Claude Code:
+
+```
+/plugin install salt-lang --marketplace SaltyScientistStudios/salt
+```
+
 ## What you need
 
 The skill drives the `salt-lang` program, which you install yourself with Rust's package manager:
 `cargo install salt-lang`. If you don't have Rust, see https://rustup.rs. Ready-made programs for
 macOS, Linux and Windows are on the [releases page](https://github.com/SaltyScientistStudios/salt/releases).
-
-For salt's tools inside Claude (instead of Claude running the command line), also add its MCP server:
-`claude mcp add --transport stdio salt --scope user -- salt-lang mcp`.
 
 ## What it runs and connects to
 
@@ -33,7 +38,7 @@ salt collects nothing: no accounts, analytics, telemetry or crash reports. See t
 
 ## More
 
-The language, the game engine API and the MCP tools are documented in the
+The language and the game engine API are documented in the
 [salt repository](https://github.com/SaltyScientistStudios/salt). Questions and bug reports:
 [issues](https://github.com/SaltyScientistStudios/salt/issues) or contact@salty-scientist-studios.com.
 
