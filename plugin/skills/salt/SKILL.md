@@ -9,15 +9,12 @@ Salt songs are text (`.slt` files). You cannot hear them, so salt gives you tool
 They come from the `salt-lang` program, which the user installs with `cargo install salt-lang`
 (Rust's installer; see https://rustup.rs if they don't have it).
 
-Use salt one of two ways:
+Run `salt-lang` with the commands below. Check first with `salt-lang --help`; if it is missing,
+tell the user how to install it and stop. If salt's tools (`salt_reference`, `check_song`,
+`play_song` and the rest) are already available in this session, you may use them instead: each
+does the same as the command beside it.
 
-- **MCP tools** (`salt_reference`, `check_song`, `play_song` and the rest), when the `salt` MCP server
-  is connected. The user can add it once with
-  `claude mcp add --transport stdio salt --scope user -- salt-lang mcp`.
-- **The command line**, when it isn't: run `salt-lang` with the commands below. Check first with
-  `salt-lang --help`; if it is missing, tell the user how to install it and stop.
-
-| Step | MCP tool | Command line |
+| Step | Tool, if available | Command line |
 | --- | --- | --- |
 | Samples | `setup_samples` | `salt-lang setup`, `salt-lang setup use <sources>`, `salt-lang setup download <libraries>` |
 | Language | `salt_reference` | `salt-lang reference` |

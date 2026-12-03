@@ -14,9 +14,6 @@ The skill drives the `salt-lang` program, which you install yourself with Rust's
 `cargo install salt-lang`. If you don't have Rust, see https://rustup.rs. Ready-made programs for
 macOS, Linux and Windows are on the [releases page](https://github.com/SaltyScientistStudios/salt/releases).
 
-For salt's tools inside Claude (instead of Claude running the command line), also add its MCP server:
-`claude mcp add --transport stdio salt --scope user -- salt-lang mcp`.
-
 ## What it runs and connects to
 
 The plugin itself contains only text: this README, the skill, and its manifest. It runs nothing on
@@ -33,7 +30,7 @@ salt collects nothing: no accounts, analytics, telemetry or crash reports. See t
 
 ## More
 
-The language, the game engine API and the MCP tools are documented in the
+The language and the game engine API are documented in the
 [salt repository](https://github.com/SaltyScientistStudios/salt). Questions and bug reports:
 [issues](https://github.com/SaltyScientistStudios/salt/issues) or contact@salty-scientist-studios.com.
 
