@@ -154,6 +154,8 @@ pub fn takes_folder() -> Result<std::path::PathBuf, String> {
     let base = std::env::temp_dir();
     for n in 0..100 {
         let dir = base.join(format!("salt-takes-{}-{}", std::process::id(), n));
+        // Only unix sets the mode (Windows folders in the user's temp are private already).
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
