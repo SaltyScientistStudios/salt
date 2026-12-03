@@ -208,6 +208,13 @@ fn cmd_analyze(path: &Path) -> i32 {
 
 /// Listen to a recording: print what salt heard, and write (or print) a salt sketch.
 fn cmd_listen(path: &Path, rest: &[String]) -> i32 {
+    // The sketch is salt text: never write it over the recording (or anything not a song).
+    if let Some(out) = option(rest, "-o") {
+        if Path::new(&out).extension().and_then(|e| e.to_str()) != Some("slt") {
+            eprintln!("error: the sketch is a song: name it with .slt (not {})", out);
+            return 64;
+        }
+    }
     let seconds = |name: &str| option(rest, name).and_then(|v| v.parse::<f64>().ok());
     let (from, to) = (seconds("--from"), seconds("--to"));
     let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "recording".to_string());

@@ -2003,10 +2003,23 @@ fn render_played_note_dry(
     sample_rate: u32,
 ) -> Vec<f32> {
     let sr = sample_rate as f64;
-    let mut voice = if glide.is_empty() {
-        render_any_from(note, note.frequency, held, offset, sample_rate)
-    } else {
-        render_gliding_from(note, held, glide, offset, sample_rate)
+    let mut voice = match (&note.synth, &note.sampler) {
+        // A synth patch bends its own pitch, so its LFOs and envelopes keep their time.
+        (Some(patch), None) if !glide.is_empty() => {
+            let volume = note.volume * velocity_gain(note.velocity, false);
+            let played = crate::synth::Note {
+                frequency: note.frequency,
+                held,
+                volume,
+                velocity: note.velocity,
+                attack: note.attack,
+                release: note.release,
+                glide,
+            };
+            crate::synth::render(patch, &played, sample_rate)
+        }
+        _ if glide.is_empty() => render_any_from(note, note.frequency, held, offset, sample_rate),
+        _ => render_gliding_from(note, held, glide, offset, sample_rate),
     };
     if let Some((from, to)) = swell {
         let samples = (held * sr).max(1.0);
@@ -2030,7 +2043,16 @@ fn render_any_from(note: &NoteEvent, frequency: f64, held: f64, offset: f64, sam
         None => match &note.synth {
             Some(patch) => {
                 let volume = note.volume * velocity_gain(note.velocity, false);
-                crate::synth::render(patch, frequency, held, volume, note.velocity, (note.attack, note.release), sample_rate)
+                let played = crate::synth::Note {
+                    frequency,
+                    held,
+                    volume,
+                    velocity: note.velocity,
+                    attack: note.attack,
+                    release: note.release,
+                    glide: &[],
+                };
+                crate::synth::render(patch, &played, sample_rate)
             }
             None => {
                 let steady = NoteEvent { frequency, volume: note.volume * velocity_gain(note.velocity, false), ..note.clone() };
@@ -2046,7 +2068,7 @@ const GLIDE_SECONDS: f64 = 0.15;
 /// Pitch ratio (relative to `start_frequency`) at time `t` of a sliding note:
 /// it holds each pitch and glides into the next over the last moments before
 /// that note's start, so slides land on the beat.
-fn glide_ratio(t: f64, start_frequency: f64, points: &[(f64, f64)]) -> f64 {
+pub(crate) fn glide_ratio(t: f64, start_frequency: f64, points: &[(f64, f64)]) -> f64 {
     let (mut from_time, mut from_freq) = (0.0, start_frequency);
     for &(at, to_freq) in points {
         if t >= at {

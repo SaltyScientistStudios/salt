@@ -851,8 +851,9 @@ pub fn read_audio_stereo(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32), Strin
         Err(_) => {
             if let Some(decoded) = decode_portable(path, &magic, 0, None, None) {
                 let (channels, rate) = decoded?;
-                let left = channels.first().cloned().unwrap_or_default();
-                let right = channels.get(1).cloned().unwrap_or_else(|| left.clone());
+                let mut channels = channels.into_iter();
+                let left = channels.next().unwrap_or_default();
+                let right = channels.next().unwrap_or_else(|| left.clone());
                 return Ok((left, right, rate));
             }
             let converted = convert_with_afconvert(path)?;
@@ -1129,10 +1130,13 @@ fn decode_portable(
         };
         channels
             .into_iter()
-            .map(|c| {
+            .map(|mut c| {
+                // Cut in place: a second copy of a long recording would double the memory.
                 let from = (start as usize).min(c.len());
                 let to = stop.map_or(c.len(), |s| (s as usize).clamp(from, c.len()));
-                c[from..to].to_vec()
+                c.truncate(to);
+                c.drain(..from);
+                c
             })
             .collect::<Vec<_>>()
     };
@@ -1170,6 +1174,11 @@ fn flac_after_id3(path: &Path, magic: &[u8]) -> Option<u64> {
     (&head == b"fLaC").then_some(offset)
 }
 
+/// The most samples (all channels together) salt decodes from one compressed file: about
+/// 11 minutes of 48 kHz stereo (256 MB). A small file can claim far more (silence compresses to almost
+/// nothing), so decoding stops here whatever the file says.
+pub(crate) const MAX_DECODED_SAMPLES: usize = 1 << 26;
+
 /// Decode a FLAC stream (at `offset` in the file) from its start up to frame `end` (or
 /// `start` plus `seconds`), every channel.
 fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, seconds: Option<f64>) -> Result<(Vec<Vec<f32>>, u32), String> {
@@ -1189,10 +1198,16 @@ fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, seconds: Op
         (e, c) => e.or(c),
     };
     let scale = 1.0 / (1u64 << (bits - 1)) as f32;
-    let mut channels: Vec<Vec<f32>> = vec![Vec::new(); count];
+    // Salt plays at most two channels: more (surround) are folded into left and right as
+    // they decode, so a file that claims many channels cannot multiply the memory.
+    let kept = count.min(2);
+    // Room for the whole stream up front when its length is known: growing a long buffer
+    // copies it and briefly holds it twice.
+    let frames = info.samples.map_or(0, |n| n.min(stop.unwrap_or(u64::MAX))) as usize;
+    let mut channels: Vec<Vec<f32>> = vec![Vec::with_capacity(frames.min(MAX_DECODED_SAMPLES / kept)); kept];
     let mut blocks = reader.blocks();
     let mut buffer = Vec::new();
-    while stop.is_none_or(|s| (channels[0].len() as u64) < s) {
+    while stop.is_none_or(|s| (channels[0].len() as u64) < s) && channels[0].len() * kept < MAX_DECODED_SAMPLES {
         let block = match blocks.read_next_or_eof(buffer) {
             Ok(Some(block)) => block,
             Ok(None) => break,
@@ -1200,8 +1215,11 @@ fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, seconds: Op
             Err(_) if !channels[0].is_empty() => break,
             Err(e) => return Err(fail(e)),
         };
-        for (c, channel) in channels.iter_mut().enumerate() {
-            channel.extend(block.channel(c as u32).iter().map(|v| *v as f32 * scale));
+        for (k, channel) in channels.iter_mut().enumerate() {
+            let sources: Vec<&[i32]> = (k..count).step_by(kept).map(|c| block.channel(c as u32)).collect();
+            let share = scale / sources.len() as f32;
+            let frames = sources.iter().map(|c| c.len()).min().unwrap_or(0);
+            channel.extend((0..frames).map(|i| sources.iter().map(|c| c[i] as f32).sum::<f32>() * share));
         }
         buffer = block.into_buffer();
     }
@@ -1316,7 +1334,7 @@ pub(crate) fn decode_ogg_vorbis(bytes: &[u8], seconds: f64) -> Result<(Vec<f32>,
     if rate == 0 {
         return Err("the stream has no sample rate".to_string());
     }
-    let wanted = (seconds.max(0.0) * rate as f64).ceil() as usize;
+    let wanted = ((seconds.max(0.0) * rate as f64).ceil().min(usize::MAX as f64) as usize).min(MAX_DECODED_SAMPLES);
     let mut audio: Vec<f32> = Vec::new();
     loop {
         if audio.len() >= wanted {

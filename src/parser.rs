@@ -118,6 +118,8 @@ pub struct Parser<'a> {
     sample_names: HashSet<String>,
     /// Names declared with `instrument name = "path"`: sampled melodic instruments.
     instrument_names: HashSet<String>,
+    /// Patches declared so far (`patch name ... end_patch`).
+    patch_names: HashSet<String>,
     /// Time signature outside sections, and the current section's override.
     global_time_signature: (f64, f64),
     section_time_signature: Option<(f64, f64)>,
@@ -157,6 +159,7 @@ impl<'a> Parser<'a> {
             bar_number: 1,
             sample_names: HashSet::new(),
             instrument_names: HashSet::new(),
+            patch_names: HashSet::new(),
             global_time_signature: (4.0, 4.0),
             section_time_signature: None,
         }
@@ -277,6 +280,17 @@ impl<'a> Parser<'a> {
                         .chain(self.instrument_names.iter().cloned())
                         .collect();
                     let guess = self.suggest_keyword(lexeme).or_else(|| closest_match(lexeme, names.iter().map(|s| s.as_str())));
+                    // A patch declared further down: patches come before the lines that play them.
+                    let later = self.source.lines().any(|l| {
+                        let mut words = l.split_whitespace();
+                        words.next() == Some("patch") && words.next() == Some(lexeme)
+                    });
+                    if later {
+                        error = error.with_suggestion(format!(
+                            "Patch '{}' is declared further down: move it above the sections that play it",
+                            lexeme
+                        ));
+                    }
                     match &guess {
                         Some(s) => error = error.with_suggestion(format!("Did you mean '{}'?", s)),
                         None if self.peek_next_is(TokenType::AtSymbol) || self.peek_next_is(TokenType::String) => {
@@ -1757,6 +1771,11 @@ impl<'a> Parser<'a> {
             self.skip_to_end_of_line();
             return;
         };
+        if self.patch_names.contains(&name) {
+            self.error_at(line, format!("'{}' is already a synth patch; pick another name for the instrument", name));
+            self.skip_to_end_of_line();
+            return;
+        }
         if drum_name(&name).is_some() || CONTEXTUAL_KEYWORDS.contains(&name.as_str()) || name == "then" {
             self.error_at(line, format!("'{}' is a drum or keyword; pick another name for the instrument", name));
             self.skip_to_end_of_line();
@@ -1875,13 +1894,16 @@ impl<'a> Parser<'a> {
         if self.current_section.is_some() {
             self.error_at(line, format!("Patch '{}' must be outside a section: declare it before the sections that play it", name));
         }
-        let taken = drum_name(&name).is_some()
+        if self.patch_names.contains(&name) {
+            self.error_at(line, format!("There is already a patch called '{}'; pick another name", name));
+        } else if self.instrument_names.contains(&name) {
+            self.error_at(line, format!("'{}' is already an instrument; pick another name for the patch", name));
+        } else if drum_name(&name).is_some()
             || CONTEXTUAL_KEYWORDS.contains(&name.as_str())
             || name == "then"
             || Wave::parse(&name).is_some()
-            || self.instrument_names.contains(&name);
-        if taken {
-            self.error_at(line, format!("'{}' is already a drum, instrument or keyword; pick another name for the patch", name));
+        {
+            self.error_at(line, format!("'{}' is already a drum, built-in sound or keyword; pick another name for the patch", name));
         }
         self.end_statement("the patch's name");
         let source = self.source.clone();
@@ -1896,6 +1918,13 @@ impl<'a> Parser<'a> {
             let at = self.peek().line;
             let raw = text.get(at.saturating_sub(1)).copied().unwrap_or("");
             let words = raw.split("//").next().unwrap_or("").trim().to_string();
+            // A statement that cannot be in a patch: the patch ended without saying so. Leave
+            // the line to be read as what it is.
+            let first = words.split_whitespace().next().unwrap_or("");
+            if matches!(first, "section" | "patch" | "play" | "instrument" | "phrase" | "end_section") {
+                self.error_at(at as u64, format!("Patch '{}' needs end_patch before this line", name));
+                break;
+            }
             while !self.is_at_end() && self.peek().line == at {
                 self.advance();
             }
@@ -1903,16 +1932,15 @@ impl<'a> Parser<'a> {
                 closed = true;
                 break;
             }
-            if words.starts_with("section ") || words.starts_with("patch ") || words.starts_with("play ") {
-                self.error_at(at as u64, format!("Patch '{}' needs end_patch before this line", name));
-                break;
-            }
             lines.push((at as u64, words));
         }
-        if !closed && lines.last().is_some() && self.is_at_end() {
+        if !closed && self.is_at_end() {
             self.error_at(line, format!("Patch '{}' has no end_patch", name));
         }
-        match crate::synth::Patch::parse(&name, &lines) {
+        self.patch_names.insert(name.clone());
+        // An empty patch's error goes on the patch's own line.
+        let lines_or_name = if lines.is_empty() { vec![(line, String::new())] } else { lines.clone() };
+        match crate::synth::Patch::parse(&name, &lines_or_name) {
             Ok(_) => {
                 chunk.add_patch(&name, &lines, line);
             }
@@ -2363,6 +2391,17 @@ fn fmt_number(value: f64) -> String {
 }
 
 /// A word usable as a name: letters, digits and underscores, not starting with a digit.
+/// Whether a song can use `name` for an instrument it declares: one plain word that is not
+/// a keyword, statement, drum or setting (an instrument may take a built-in sound's name).
+pub(crate) fn free_name(name: &str) -> bool {
+    let tokens = crate::scanner::scan_tokens(name);
+    let words: Vec<&Token> = tokens.token_list.iter().filter(|t| t.token_type != TokenType::EOF).collect();
+    matches!(words.as_slice(), [t] if t.token_type == TokenType::Identifier && is_name(t))
+        && !matches!(name, "tempo" | "end" | "key" | "instrument" | "patch" | "phrase" | "drumkit" | "then" | "tune" | "808")
+        && drum_name(name).is_none()
+        && !CONTEXTUAL_KEYWORDS.contains(&name)
+}
+
 fn is_name(token: &Token) -> bool {
     let mut chars = token.lexeme.chars();
     token.token_type != TokenType::String

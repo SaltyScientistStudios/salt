@@ -271,6 +271,25 @@ impl Server {
         let player = self.player()?;
         let url = self.url.clone().ok_or("The player page could not start, so there is nowhere to record")?;
         let play_along = args.get("play_along").and_then(|v| v.as_bool()).unwrap_or(false);
+        // Check where the take goes before asking for it, so a bad name does not cost a take.
+        let overwrite = args.get("overwrite").and_then(|v| v.as_bool()) == Some(true);
+        let chosen = match args.get("save_audio").and_then(|v| v.as_str()) {
+            Some(p) => {
+                let p = absolute(&expand_home(p));
+                if p.extension().and_then(|e| e.to_str()) != Some("wav") {
+                    return Err(format!("`save_audio` must be a .wav file, not {}", p.display()));
+                }
+                if p.exists() && !overwrite {
+                    return Err(format!("{} exists: pass overwrite: true to replace it, or choose another name", p.display()));
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        let bpm = match args.get("bpm").and_then(|v| v.as_f64()) {
+            Some(b) if !(20.0..=400.0).contains(&b) => return Err(format!("`bpm` must be between 20 and 400, not {}", b)),
+            b => b,
+        };
         let take = if args.get("use_last").and_then(|v| v.as_bool()) == Some(true) {
             web::RECORDER.latest().ok_or(format!("Nothing has been recorded yet: the person records on {}", url))?
         } else {
@@ -306,23 +325,23 @@ impl Server {
         };
 
         // Keep the audio, so listen_audio can hear it again.
-        let audio_path = match args.get("save_audio").and_then(|v| v.as_str()) {
+        let audio_path = match chosen {
             Some(p) => {
-                let p = absolute(&expand_home(p));
-                if p.extension().and_then(|e| e.to_str()) != Some("wav") {
-                    return Err(format!("`save_audio` must be a .wav file, not {}", p.display()));
-                }
-                if p.exists() && args.get("overwrite").and_then(|v| v.as_bool()) != Some(true) {
-                    return Err(format!("{} exists: pass overwrite: true to replace it, or choose another name", p.display()));
+                web::write_take(&take, &p, overwrite)?;
+                p
+            }
+            None => {
+                let p = web::takes_folder()?.join(format!("take-{}.wav", take.id));
+                // The same take collected twice (use_last) is already there.
+                if !p.exists() {
+                    web::write_take(&take, &p, false)?;
                 }
                 p
             }
-            None => std::env::temp_dir().join("salt-takes").join(format!("take-{}.wav", take.id)),
         };
-        web::write_take(&take, &audio_path)?;
 
         let seconds = take.samples.len() as f64 / take.rate as f64;
-        let bpm = args.get("bpm").and_then(|v| v.as_f64()).or_else(|| take.song_position.and_then(|_| song_tempo(&player.info().source)));
+        let bpm = bpm.or_else(|| take.song_position.and_then(|_| song_tempo(&player.info().source)));
         let failed = |e: String| format!("{} (the take, {:.1} s, is at {})", e, seconds, audio_path.display());
         let mut heard = match (take.song_position, bpm) {
             (Some(at), Some(bpm)) => crate::listen::melody_on_grid(&take.samples, take.rate, bpm, -at),
@@ -452,7 +471,7 @@ impl Server {
         let output = args
             .get("output")
             .and_then(|v| v.as_str())
-            .map(|o| absolute(Path::new(o)))
+            .map(|o| absolute(&expand_home(o)))
             .or_else(|| path.as_ref().map(|p| p.with_extension("wav")))
             .ok_or("Pass `output`: where to write the .wav file")?;
         driver::wav_output(&output)?;
@@ -753,9 +772,16 @@ fn export_midi(args: &Value) -> Result<String, String> {
         .map(|o| absolute(&expand_home(o)))
         .or_else(|| path.as_ref().map(|p| p.with_extension("mid")))
         .ok_or("Pass `output`: the .mid file to write")?;
-    // Write over an earlier MIDI file, never over anything else.
-    if out.exists() && !std::fs::read(&out).is_ok_and(|b| b.starts_with(b"MThd")) {
-        return Err(format!("{} exists and is not a MIDI file; choose another `output`", out.display()));
+    if out.extension().and_then(|e| e.to_str()).is_none_or(|e| !e.eq_ignore_ascii_case("mid") && !e.eq_ignore_ascii_case("midi")) {
+        return Err(format!("`output` must be a .mid file, not {}", out.display()));
+    }
+    // Write over a MIDI file salt wrote earlier, and over others only when asked to.
+    let ours = |b: &[u8]| b.starts_with(b"MThd") && b.windows(crate::midi::WRITTEN_BY.len()).any(|w| w == crate::midi::WRITTEN_BY);
+    if out.exists() && args.get("overwrite").and_then(|v| v.as_bool()) != Some(true) && !std::fs::read(&out).is_ok_and(|b| ours(&b)) {
+        return Err(format!(
+            "{} exists and salt did not write it: pass overwrite: true to replace it, or choose another `output`",
+            out.display()
+        ));
     }
     let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
     if !compiled.ok() {
@@ -792,6 +818,9 @@ fn import_midi(args: &Value) -> Result<String, String> {
     let wrote = match args.get("path").and_then(|v| v.as_str()) {
         Some(p) => {
             let p = absolute(&expand_home(p));
+            if p.extension().and_then(|e| e.to_str()) != Some("slt") {
+                return Err(format!("`path` must be a .slt file, not {}", p.display()));
+            }
             if p.exists() {
                 return Err(format!("{} exists already; name a new .slt file as `path`", p.display()));
             }
@@ -813,10 +842,14 @@ swap in better instruments, name the parts and phrases, and check it with check_
 /// Read `source` and/or `path`. With both, the source is written to the path.
 fn song_input(args: &Value, allow_write: bool) -> Result<(String, Option<PathBuf>), String> {
     let source = args.get("source").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let path = args.get("path").and_then(|v| v.as_str()).map(|p| absolute(Path::new(p)));
+    let path = args.get("path").and_then(|v| v.as_str()).map(|p| absolute(&expand_home(p)));
     match (source, path) {
         (Some(src), Some(p)) => {
             if allow_write {
+                // Only song files: a path from chat must not be able to replace anything else.
+                if p.extension().and_then(|e| e.to_str()) != Some("slt") {
+                    return Err(format!("`path` must be a .slt file to write the song to, not {}", p.display()));
+                }
                 if let Some(dir) = p.parent() {
                     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
                 }
@@ -997,6 +1030,8 @@ fn tool_list() -> Value {
     let mut midi_props = song_properties();
     midi_props["output"] =
         json!({"type": "string", "description": "Absolute path of the .mid file to write. Defaults to the song's path with .mid."});
+    midi_props["overwrite"] =
+        json!({"type": "boolean", "description": "Replace a .mid file that salt did not write (one salt wrote is replaced anyway)."});
     let import_props = json!({
         "midi": {"type": "string", "description": "Absolute path of the .mid file to read."},
         "path": {"type": "string", "description": "Optional absolute path of a new .slt file to write the song to (never an existing one)."}
@@ -1824,6 +1859,19 @@ mod tests {
         assert_eq!(reply["isError"], false, "{}", reply);
         assert!(std::fs::read(&mid).unwrap().starts_with(b"MThd"));
         assert_eq!(call("export_midi", json!({"source": song, "output": wav}))["isError"], true, "not over a WAV");
+        assert_eq!(call("export_midi", json!({"source": song, "output": mid}))["isError"], false, "over its own MIDI file");
+        let daw = dir.join("daw.mid");
+        std::fs::write(&daw, b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0").unwrap();
+        assert_eq!(call("export_midi", json!({"source": song, "output": daw}))["isError"], true, "not over a DAW's MIDI file");
+        assert_eq!(std::fs::read(&daw).unwrap().len(), 14);
+        assert_eq!(call("export_midi", json!({"source": song, "output": daw, "overwrite": true}))["isError"], false);
+        // A song is written only to a .slt file.
+        let reply = call("check_song", json!({"source": song, "path": dir.join("notes.txt")}));
+        assert!(reply["isError"] == true || !dir.join("notes.txt").exists(), "{}", reply);
+        let reply =
+            call("render_song", json!({"source": song, "path": dir.join("notes.txt"), "output": dir.join("x.wav"), "samples": false}));
+        assert_eq!(reply["isError"], true, "{}", reply);
+        assert!(!dir.join("notes.txt").exists());
         let slt = dir.join("back.slt");
         let reply = call("import_midi", json!({"midi": mid, "path": slt}));
         assert_eq!(reply["isError"], false, "{}", reply);

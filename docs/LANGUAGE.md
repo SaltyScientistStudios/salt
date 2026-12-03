@@ -252,6 +252,9 @@ beat). Starting points: a supersaw is `osc saw`, `unison 7 detune 35`, `envelope
 release 0.6` and `filter lowpass 2500`; a pluck is `envelope attack 0 decay 0.2 sustain 0` with
 `filter_envelope amount 3000 decay 0.15`; a wobble bass is `filter lowpass 300 resonance 0.5` with
 `lfo cutoff rate 2 depth 1200`; a laser is `osc pulse width 0.25` with `pitch_envelope semitones 24 decay 0.12`.
+A note rings out for at most 10 seconds after it is let go, whatever the release. A song may ask for
+100,000 voice-seconds of synth work at most (oscillators × unison voices × the seconds each note is held
+and rings), room for hours of ordinary playing; past that it does not compile and says what to trim.
 
 ## Sampled instruments
 
