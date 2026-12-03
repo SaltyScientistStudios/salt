@@ -156,7 +156,8 @@ enemies are near". The agent's tools:
 | `export_song` | Write the per-section, per-layer stems and `song.json` a game loads |
 | `export_midi` | Write the notes and drums as a MIDI file for a DAW |
 | `import_midi` | Read a MIDI file into a salt song to edit |
-| `listen_audio` | Hear a recording and write a salt sketch of it: a song's tempo, key, chords, drums and parts, or one voice (a hum, a sung line, a solo) note by note |
+| `listen_audio` | Hear a recording and write a salt sketch of it: a song's tempo, key, chords, drums, parts, lead and bass, or one voice (a hum, a sung line, a solo) note by note |
+| `record_melody` | Let someone hum a melody into the microphone (along with the song, if they like) and write it down |
 
 mcp-name: io.github.SaltyScientistStudios/salt
 
