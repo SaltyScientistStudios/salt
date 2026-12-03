@@ -705,7 +705,8 @@ impl VM {
                 }
                 x if x == OpCode::OpSnes as u8 => {
                     let amount = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
-                    if self.hit_line.is_some() {
+                    if let Some(hit_line) = &mut self.hit_line {
+                        hit_line.own_snes = true;
                         self.add_effect(Effect::Snes(amount));
                         continue;
                     }

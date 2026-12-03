@@ -645,11 +645,14 @@ pub struct HitLine {
     /// None: where the drum usually sits.
     pub pan: Option<f32>,
     pub effects: Arc<crate::effects::Effects>,
+    /// The line sets its own `snes` (in its chain, or `snes 0` for none): the song-wide chip
+    /// leaves it alone.
+    pub own_snes: bool,
 }
 
 impl Default for HitLine {
     fn default() -> Self {
-        HitLine { volume: 1.0, pan: None, effects: Default::default() }
+        HitLine { volume: 1.0, pan: None, effects: Default::default(), own_snes: false }
     }
 }
 
@@ -1174,7 +1177,7 @@ impl MusicEngine {
         let mut kicks: Vec<f64> = Vec::new();
         let mut hit_counter: HashMap<(String, usize), usize> = HashMap::new();
         let mut timeline = Vec::new();
-        let mut drum_cache: HashMap<String, Option<Arc<Vec<f32>>>> = HashMap::new();
+        let mut drum_cache: HashMap<String, (Option<Arc<Vec<f32>>>, Option<Arc<Vec<f32>>>)> = HashMap::new();
         let mut snes_hits: HashMap<usize, Arc<Vec<f32>>> = HashMap::new();
         let mut chained_hits: HashMap<(usize, usize), Arc<Vec<f32>>> = HashMap::new();
         let mut lines = 0usize;
@@ -1198,12 +1201,16 @@ impl MusicEngine {
                     let mut instruments: Vec<&String> = member.instrument_events.keys().collect();
                     instruments.sort();
                     for instrument in instruments {
-                        let sound = drum_cache
+                        // The drum's sound, and the same through the song-wide chip.
+                        let (dry, sound) = drum_cache
                             .entry(instrument.clone())
                             .or_insert_with(|| {
-                                self.instrument_sound(instrument, sample_rate)
-                                    .map(|hit| if self.snes > 0.0 { crate::snes::process(&hit, sample_rate, self.snes) } else { hit })
-                                    .map(Arc::new)
+                                let dry = self.instrument_sound(instrument, sample_rate).map(Arc::new);
+                                let chipped = match &dry {
+                                    Some(hit) if self.snes > 0.0 => Some(Arc::new(crate::snes::process(hit, sample_rate, self.snes))),
+                                    _ => dry.clone(),
+                                };
+                                (dry, chipped)
                             })
                             .clone();
                         let layers = self.drum_layers.get(instrument.as_str());
@@ -1252,9 +1259,12 @@ impl MusicEngine {
                                 let chosen = layers.and_then(|l| pick_drum_layer(l, gain, instrument, &mut hit_counter));
                                 let settings = line_settings(k);
                                 let (gl, gr) = pan_gains(settings.and_then(|s| s.pan).unwrap_or_else(|| drum_pan(instrument)));
-                                let hit = match (chosen, &sound) {
+                                // A line with its own `snes` is not put through the song's chip.
+                                let own_snes = settings.is_some_and(|s| s.own_snes);
+                                let sound = if own_snes { &dry } else { &sound };
+                                let hit = match (chosen, sound) {
                                     _ if !audible => None,
-                                    (Some((audio, rate, layer_gain)), _) if self.snes > 0.0 => {
+                                    (Some((audio, rate, layer_gain)), _) if self.snes > 0.0 && !own_snes => {
                                         // Through the SNES chip once per recorded hit, then reused.
                                         let key = Arc::as_ptr(&audio) as usize;
                                         let chip = snes_hits
@@ -3274,5 +3284,17 @@ mod tests {
         let crushed = render("crush 0.8");
         let difference: f64 = crushed.left.iter().zip(&full.left).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
         assert!(difference > 1e-4);
+    }
+
+    #[test]
+    fn test_a_drum_line_snes_replaces_the_song_wide_chip() {
+        let render = |song: &str, line: &str| {
+            raw_render(&format!("@salt 1\n{}\nsection a\n  snare {} \"x...............\"\nend\nplay a\n", song, line))
+        };
+        let differ = |a: &RenderedSong, b: &RenderedSong| a.left.iter().zip(&b.left).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        // `snes 0` takes the song's chip out of this line; `snes 1` plays it once, not twice.
+        assert_eq!(differ(&render("snes 1", "snes 0"), &render("", "")), 0.0);
+        assert_eq!(differ(&render("snes 1", "snes 1"), &render("", "snes 1")), 0.0);
+        assert!(differ(&render("snes 1", ""), &render("", "")) > 1e-3);
     }
 }

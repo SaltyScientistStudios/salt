@@ -40,8 +40,9 @@ pub struct Region {
 // ---- Decent Sampler ----------------------------------------------------------------
 
 /// The regions of a Decent Sampler preset (`.dspreset`). Settings on `<groups>` and
-/// `<group>` apply to the samples inside unless a sample sets its own; release-triggered
-/// and disabled groups are left out.
+/// `<group>` apply to the samples inside unless a sample sets its own, except volumes,
+/// which multiply, and `globalTuning`/`groupTuning`, which add; release-triggered and
+/// disabled groups are left out.
 pub fn decent_sampler(path: &Path) -> Result<Vec<Region>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
     let doc = roxmltree::Document::parse(&text).map_err(|e| format!("'{}' is not a valid Decent Sampler preset: {}", path.display(), e))?;
@@ -49,13 +50,17 @@ pub fn decent_sampler(path: &Path) -> Result<Vec<Region>, String> {
     let mut regions = Vec::new();
     for groups in doc.descendants().filter(|n| n.has_tag_name("groups")) {
         let outer = attributes(groups, &HashMap::new());
+        let outer_gain = level(groups.attribute("volume").or(groups.attribute("globalVolume")));
+        let outer_tuning = semitones(groups.attribute("globalTuning"));
         for group in groups.children().filter(|n| n.has_tag_name("group")) {
             let inherited = attributes(group, &outer);
+            let group_gain = outer_gain * level(group.attribute("volume").or(group.attribute("groupVolume")));
+            let group_tuning = outer_tuning + semitones(group.attribute("groupTuning"));
             if inherited.get("enabled").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
                 continue;
             }
-            for sample in group.children().filter(|n| n.has_tag_name("sample")) {
-                let a = attributes(sample, &inherited);
+            for node in group.children().filter(|n| n.has_tag_name("sample")) {
+                let a = attributes(node, &inherited);
                 // Release samples and legato transitions are not part of a plain note.
                 if a.get("trigger").is_some_and(|t| !t.eq_ignore_ascii_case("attack") && !t.eq_ignore_ascii_case("first")) {
                     continue;
@@ -68,10 +73,13 @@ pub fn decent_sampler(path: &Path) -> Result<Vec<Region>, String> {
                 let note = |k: &str| a.get(k).and_then(|v| parse_note_name(v));
                 let number = |k: &str| a.get(k).and_then(|v| v.trim().parse::<f64>().ok());
                 let root = note("rootNote").unwrap_or(60);
+                // `loopEnd` is the loop's last frame; without loop points, the file's own loop.
                 let looping = match (a.get("loopEnabled").map(|v| v.eq_ignore_ascii_case("true")), number("loopStart"), number("loopEnd")) {
-                    (Some(true), Some(s), Some(e)) if e > s => Some((s as u64, e as u64)),
+                    (Some(true), Some(s), Some(e)) if e > s => Some((s as u64, e as u64 + 1)),
+                    (Some(true), None, None) => wav_loop(&sample),
                     _ => None,
                 };
+                let start = number("start").unwrap_or(0.0).max(0.0) as u64;
                 regions.push(Region {
                     sample,
                     root,
@@ -79,12 +87,13 @@ pub fn decent_sampler(path: &Path) -> Result<Vec<Region>, String> {
                     hi: note("hiNote").unwrap_or(127),
                     lovel: number("loVel").unwrap_or(0.0).clamp(0.0, 127.0) as u8,
                     hivel: number("hiVel").unwrap_or(127.0).clamp(0.0, 127.0) as u8,
-                    start: number("start").unwrap_or(0.0).max(0.0) as u64,
-                    end: number("end").filter(|e| *e > 0.0).map(|e| e as u64 + 1),
+                    start,
+                    // `end` is the last frame played (one before `start` is no end at all).
+                    end: number("end").filter(|e| *e >= start as f64).map(|e| e as u64 + 1),
                     looping,
                     // `tuning` is in semitones: +0.1 plays it 10 cents higher.
-                    cents: -100.0 * number("tuning").unwrap_or(0.0),
-                    gain: level(a.get("volume").map(String::as_str)),
+                    cents: -100.0 * (number("tuning").unwrap_or(0.0) + group_tuning),
+                    gain: group_gain * level(node.attribute("volume")),
                     release: number("release").map(|r| r as f32),
                 });
             }
@@ -103,6 +112,36 @@ fn attributes(node: roxmltree::Node, inherited: &HashMap<String, String>) -> Has
         out.insert(a.name().to_string(), a.value().to_string());
     }
     out
+}
+
+/// Semitones of a tuning attribute (0 when missing).
+fn semitones(value: Option<&str>) -> f64 {
+    value.and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0)
+}
+
+/// The first loop stored in a WAV file's `smpl` chunk (start, one past the end), in frames.
+fn wav_loop(path: &Path) -> Option<(u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut chunk = [0u8; 8];
+    while file.read_exact(&mut chunk).is_ok() {
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        if &chunk[0..4] == b"smpl" && size >= 60 {
+            let mut data = vec![0u8; 60];
+            file.read_exact(&mut data).ok()?;
+            let word = |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as u64;
+            // 36 bytes of header (loop count at 28), then each loop: id, type, start, end (inclusive).
+            let (start, end) = (word(44), word(48));
+            return (word(28) > 0 && end > start).then_some((start, end + 1));
+        }
+        file.seek(SeekFrom::Current((size + size % 2) as i64)).ok()?;
+    }
+    None
 }
 
 /// A Decent Sampler volume: `-6dB`, or a linear gain like `0.5`.
@@ -142,8 +181,21 @@ pub fn ableton(path: &Path) -> Result<Vec<Region>, String> {
                 return Err(format!("the sample '{}' of '{}' was not found (is its Live Pack installed?)", name, path.display()));
             }
         };
-        let (lo, hi) = range(part, "KeyRange").unwrap_or((0.0, 127.0));
-        let (lovel, hivel) = range(part, "VelocityRange").unwrap_or((1.0, 127.0));
+        let (mut lo, mut hi) = range(part, "KeyRange").unwrap_or((0.0, 127.0));
+        let (mut lovel, mut hivel) = range(part, "VelocityRange").unwrap_or((1.0, 127.0));
+        // In an Instrument Rack, a chain plays only inside its own key and velocity zones.
+        for branch in part.ancestors().filter(|n| n.has_tag_name("InstrumentBranchPreset") || n.has_tag_name("InstrumentBranch")) {
+            let Some(zones) = branch.children().find(|c| c.has_tag_name("ZoneSettings")) else { continue };
+            if let Some((a, b)) = range(zones, "KeyRange") {
+                (lo, hi) = (lo.max(a), hi.min(b));
+            }
+            if let Some((a, b)) = range(zones, "VelocityRange") {
+                (lovel, hivel) = (lovel.max(a), hivel.min(b));
+            }
+        }
+        if lo > hi || lovel > hivel {
+            continue;
+        }
         let start = value(part, "SampleStart").unwrap_or(0.0).max(0.0) as u64;
         let end = value(part, "SampleEnd").filter(|e| *e > start as f64).map(|e| e as u64);
         // A sustain loop that is switched on (mode 0 is off).
@@ -213,10 +265,13 @@ fn resolve_ableton_sample(preset: &Path, file: roxmltree::Node) -> Option<PathBu
             return Some(p);
         }
     }
-    // Live 11+: `RelativePath Value="../../Samples/x.aif"`; Live 9/10: `RelativePathElement Dir=...` and `Name`.
+    // Live 11+: `RelativePath Value="../../Samples/x.aif"`; Live 9/10: `RelativePath` holding
+    // `RelativePathElement Dir=...`, and `Name` (the author's own folders, under `SearchHint`,
+    // are left out).
     let relative: Option<String> = attr("RelativePath").map(|r| r.replace('\\', "/")).or_else(|| {
+        let holder = file.children().find(|c| c.has_tag_name("RelativePath"))?;
         let elements: Vec<&str> =
-            file.descendants().filter(|n| n.has_tag_name("RelativePathElement")).filter_map(|n| n.attribute("Dir")).collect();
+            holder.children().filter(|n| n.has_tag_name("RelativePathElement")).filter_map(|n| n.attribute("Dir")).collect();
         let name = attr("Name")?;
         Some(elements.iter().map(|d| if d.is_empty() { ".." } else { d }).chain(std::iter::once(name)).collect::<Vec<_>>().join("/"))
     });
@@ -231,27 +286,34 @@ fn resolve_ableton_sample(preset: &Path, file: roxmltree::Node) -> Option<PathBu
             return Some(found);
         }
     }
-    // A pack (or the Core Library, or the User Library) keeps its audio in `Samples`.
+    // A pack (or the Core Library, or the User Library) keeps its audio in `Samples`. Of the
+    // files with that name, the one in the folders the preset names (Marimba/C3.wav, not Vibes/C3.wav).
     let name = ableton_file_name(file)?;
     let samples = folders.iter().map(|d| d.join("Samples")).find(|d| d.is_dir())?;
-    find_named(&samples, &name, 8)
+    let mut found = Vec::new();
+    find_named(&samples, &name, 8, &mut found);
+    found.sort();
+    let wanted: Vec<&str> = relative.as_deref().unwrap_or("").split('/').rev().skip(1).filter(|d| !d.is_empty() && *d != "..").collect();
+    let fits = |p: &PathBuf| {
+        let dirs = p.parent().into_iter().flat_map(|d| d.components().rev()).map(|c| c.as_os_str().to_string_lossy().into_owned());
+        dirs.zip(&wanted).take_while(|(d, w)| d.eq_ignore_ascii_case(w)).count()
+    };
+    let best = found.iter().map(fits).max()?;
+    found.into_iter().find(|p| fits(p) == best)
 }
 
-fn find_named(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut subdirs = Vec::new();
+fn find_named(dir: &Path, name: &str, depth: usize, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            subdirs.push(p);
+            if depth > 0 {
+                find_named(&p, name, depth - 1, found);
+            }
         } else if p.file_name().is_some_and(|n| n == name) {
-            return Some(p);
+            found.push(p);
         }
     }
-    if depth == 0 {
-        return None;
-    }
-    subdirs.iter().find_map(|d| find_named(d, name, depth - 1))
 }
 
 #[cfg(test)]
@@ -303,10 +365,41 @@ mod tests {
         assert_eq!((soft.root, soft.lo, soft.hi, soft.lovel, soft.hivel), (60, 58, 62, 1, 70));
         assert!((soft.gain - 0.501).abs() < 0.01, "-6 dB from <groups>: {}", soft.gain);
         assert!((soft.cents + 10.0).abs() < 1e-9 && soft.release == Some(0.8));
-        assert_eq!(regions[1].gain, 1.0, "the group's 0 dB wins");
+        assert!((regions[1].gain - 0.501).abs() < 0.01, "a group at 0 dB keeps the -6 dB of <groups>: {}", regions[1].gain);
         let e4 = &regions[2];
-        assert_eq!((e4.root, e4.start, e4.looping), (64, 10, Some((100, 900))));
+        assert_eq!((e4.root, e4.start, e4.looping), (64, 10, Some((100, 901))), "loopEnd is the loop's last frame");
         assert!(e4.sample.ends_with("Samples/Piano E4.flac"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_decent_sampler_volumes_multiply_and_tunings_add() {
+        let dir = dir("ds_levels");
+        // A WAV with a loop in its `smpl` chunk (frames 100 to 899).
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x44\xac\0\0\x88\x58\x01\0\x02\0\x10\0".to_vec();
+        wav.extend(b"smpl");
+        wav.extend(60u32.to_le_bytes());
+        let mut smpl = [0u32; 15];
+        smpl[7] = 1; // one loop
+        (smpl[11], smpl[12]) = (100, 899);
+        wav.extend(smpl.iter().flat_map(|w| w.to_le_bytes()));
+        wav.extend(b"data\0\0\0\0");
+        std::fs::write(dir.join("pad.wav"), &wav).unwrap();
+        std::fs::write(
+            dir.join("Pad.dspreset"),
+            r#"<DecentSampler><groups volume="0.5" globalTuning="12">
+  <group volume="0.5" groupTuning="-1">
+    <sample path="pad.wav" rootNote="60" volume="0.5" loopEnabled="true" start="200" end="100"/>
+  </group>
+</groups></DecentSampler>"#,
+        )
+        .unwrap();
+        let regions = decent_sampler(&dir.join("Pad.dspreset")).unwrap();
+        let pad = &regions[0];
+        assert!((pad.gain - 0.125).abs() < 1e-6, "{}", pad.gain);
+        assert!((pad.cents + 1100.0).abs() < 1e-9, "{}", pad.cents);
+        assert_eq!(pad.looping, Some((100, 900)), "the loop stored in the file");
+        assert_eq!(pad.end, None, "an end before the start is no end");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -330,6 +423,9 @@ mod tests {
         touch(&pack.join("Samples/Keys/Rhodes C3.aif"));
         touch(&pack.join("Samples/Keys/Rhodes C4.aif"));
         touch(&pack.join("Samples/Keys/Rhodes C5.wav"));
+        // Another file with the same name, in a folder that sorts first.
+        touch(&pack.join("Samples/Alt/Rhodes C4.aif"));
+        touch(&pack.join("Samples/Alt/Rhodes C3.aif"));
         let preset = pack.join("Presets/Instruments/Sampler/Keys/Rhodes.adv");
         std::fs::create_dir_all(preset.parent().unwrap()).unwrap();
         // Live 11+ writes a relative path from the preset; Live 9/10 path elements and a name;
@@ -341,25 +437,50 @@ mod tests {
             "",
         );
         let live10 = part(
-            r#"<RelativePathType Value="3"/><RelativePath><RelativePathElement Dir="Samples"/><RelativePathElement Dir="Keys"/></RelativePath><Name Value="Rhodes C4.aif"/>"#,
+            r#"<RelativePathType Value="3"/><RelativePath><RelativePathElement Dir="Samples"/><RelativePathElement Dir="Keys"/></RelativePath><Name Value="Rhodes C4.aif"/><SearchHint><PathHint><RelativePathElement Dir="Users"/><RelativePathElement Dir="author"/></PathHint></SearchHint>"#,
             (55, 66),
             60,
             r#"<SustainLoop><Start Value="1000"/><End Value="20000"/><Mode Value="1"/></SustainLoop>"#,
         );
         let moved = part(r#"<Path Value="/Volumes/Old/Packs/Rhodes C5.wav"/>"#, (67, 127), 72, "");
+        // Moved, and named only: the file in the folders its path names.
+        let moved_named = part(r#"<RelativePath Value="../../Elsewhere/Samples/Keys/Rhodes C3.aif"/>"#, (0, 10), 48, "");
         let xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><Ableton MajorVersion="5"><MultiSampler><Player><MultiSampleMap><SampleParts>{}{}{}</SampleParts></MultiSampleMap></Player></MultiSampler></Ableton>"#,
-            live11, live10, moved
+            r#"<?xml version="1.0" encoding="UTF-8"?><Ableton MajorVersion="5"><MultiSampler><Player><MultiSampleMap><SampleParts>{}{}{}{}</SampleParts></MultiSampleMap></Player></MultiSampler></Ableton>"#,
+            live11, live10, moved, moved_named
         );
         std::fs::write(&preset, gzip(&xml)).unwrap();
         let regions = ableton(&preset).unwrap();
-        assert_eq!(regions.len(), 3);
+        assert_eq!(regions.len(), 4);
+        assert!(regions[3].sample.ends_with("Samples/Keys/Rhodes C3.aif"), "{:?}", regions[3].sample);
         assert!(regions[0].sample.ends_with("Samples/Keys/Rhodes C3.aif"));
         assert_eq!((regions[0].lo, regions[0].hi, regions[0].root), (0, 54, 48));
         assert_eq!((regions[0].cents, regions[0].gain, regions[0].end), (-5.0, 0.5, Some(44100)));
         assert!(regions[1].sample.ends_with("Samples/Keys/Rhodes C4.aif"));
         assert_eq!(regions[1].looping, Some((1000, 20000)));
         assert!(regions[2].sample.ends_with("Samples/Keys/Rhodes C5.wav"));
+
+        // An Instrument Rack split across the keyboard: each chain only in its own keys.
+        let chain = |keys: (i32, i32), sample: &str| {
+            format!(
+                r#"<InstrumentBranchPreset Id="0"><DevicePresets><AbletonDevicePreset><Device><MultiSampler><Player><MultiSampleMap><SampleParts>{}</SampleParts></MultiSampleMap></Player></MultiSampler></Device></AbletonDevicePreset></DevicePresets><ZoneSettings><KeyRange><Min Value="{}"/><Max Value="{}"/></KeyRange><VelocityRange><Min Value="1"/><Max Value="127"/></VelocityRange></ZoneSettings></InstrumentBranchPreset>"#,
+                part(&format!(r#"<RelativePath Value="../../../../Samples/Keys/{}"/>"#, sample), (0, 127), 60, ""),
+                keys.0,
+                keys.1
+            )
+        };
+        let rack = pack.join("Presets/Instruments/Instrument Rack/Split.adg");
+        std::fs::create_dir_all(rack.parent().unwrap()).unwrap();
+        let xml = format!(
+            r#"<Ableton><GroupDevicePreset><BranchPresets>{}{}{}</BranchPresets></GroupDevicePreset></Ableton>"#,
+            chain((0, 59), "Rhodes C3.aif"),
+            chain((60, 127), "Rhodes C5.wav"),
+            chain((200, 200), "Rhodes C4.aif")
+        );
+        std::fs::write(&rack, gzip(&xml)).unwrap();
+        let regions = ableton(&rack).unwrap();
+        let keys: Vec<(i32, i32)> = regions.iter().map(|r| (r.lo, r.hi)).collect();
+        assert_eq!(keys, vec![(0, 59), (60, 127)], "a chain with no keys is left out");
 
         // A synth preset has no samples, and says what it is.
         let operator = pack.join("Presets/Instruments/Operator/Bell.adv");
