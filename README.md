@@ -98,6 +98,18 @@ touches the audio device and needs no system audio libraries. For Unity, Godot a
 native library from this repository with `cargo build --release --no-default-features`
 (see [docs/GAMES.md](docs/GAMES.md)).
 
+In a web game (plain Web Audio or Phaser 3), from npm:
+
+```bash
+npm install salt-lang
+```
+
+```js
+import { SaltMusicPlugin } from "salt-lang/phaser";
+```
+
+See [bindings/web/README.md](bindings/web/README.md).
+
 ## Use it from an AI agent
 
 `salt-lang mcp` is an MCP server over stdio. Install `salt-lang` first (`cargo install salt-lang`),

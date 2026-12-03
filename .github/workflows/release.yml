@@ -64,8 +64,10 @@ jobs:
         run: |
           name=salt-lang-${GITHUB_REF_NAME}-web
           mkdir "$name"
-          cp bindings/web/*.js bindings/web/README.md LICENSE-MIT LICENSE-APACHE "$name"/
+          cp bindings/web/*.js bindings/web/README.md bindings/web/package.json LICENSE-MIT LICENSE-APACHE "$name"/
           cp target/wasm32-unknown-unknown/release/salt.wasm "$name"/
+          # The folder is also the npm package: its version is the tag's.
+          (cd "$name" && npm pkg set version="${GITHUB_REF_NAME#v}" && npm pack --dry-run 2>&1 | grep -q "salt.wasm")
           zip -r "$name.zip" "$name" > /dev/null
           echo "ASSET=$name.zip" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
@@ -84,3 +86,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes salt-lang-*
+
+  # Publishes the web zip's folder to npm as salt-lang, with npm's trusted publishing: npm checks
+  # GitHub's OIDC token against the package's settings, so no token is stored here. The first
+  # version has to be published by hand (see docs/RELEASING.md).
+  npm:
+    needs: [web, release]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: web
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11
+      - name: Publish
+        run: |
+          unzip -q "salt-lang-${GITHUB_REF_NAME}-web.zip"
+          cd "salt-lang-${GITHUB_REF_NAME}-web"
+          npm publish --access public

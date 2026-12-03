@@ -81,6 +81,12 @@ jobs:
       - run: cargo build --release --locked --target wasm32-unknown-unknown --no-default-features --lib
       - run: node examples/wasm_smoke.mjs target/wasm32-unknown-unknown/release/salt.wasm
       - run: node --check bindings/web/salt-music.js && node --check bindings/web/salt-phaser.js && node --check bindings/web/salt-worker.js
+      - name: The npm package holds what it names
+        run: |
+          cp target/wasm32-unknown-unknown/release/salt.wasm LICENSE-MIT LICENSE-APACHE bindings/web/
+          cd bindings/web
+          npm pack --dry-run --json > ../../target/npm-pack.json
+          node -e 'const files = require("../../target/npm-pack.json")[0].files.map((f) => f.path); for (const f of ["salt.wasm", "salt-music.js", "salt-phaser.js", "salt-worker.js", "README.md", "LICENSE-MIT"]) if (!files.includes(f)) { console.error("missing " + f); process.exit(1); }'
 
   msrv:
     runs-on: ubuntu-latest

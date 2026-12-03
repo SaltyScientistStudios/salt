@@ -1,0 +1,52 @@
+{
+  "name": "salt-lang",
+  "version": "1.0.3",
+  "description": "Adaptive game music for the web: salt's player on the Web Audio API, a Phaser 3 plugin, and salt compiled to WebAssembly to render .slt songs in the browser",
+  "type": "module",
+  "main": "./salt-music.js",
+  "exports": {
+    ".": "./salt-music.js",
+    "./phaser": "./salt-phaser.js",
+    "./salt-worker.js": "./salt-worker.js",
+    "./salt.wasm": "./salt.wasm",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "salt-music.js",
+    "salt-phaser.js",
+    "salt-worker.js",
+    "salt.wasm",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "sideEffects": false,
+  "keywords": [
+    "game-music",
+    "adaptive-music",
+    "interactive-music",
+    "web-audio",
+    "phaser",
+    "phaser3",
+    "phaser-plugin",
+    "gamedev",
+    "music",
+    "wasm"
+  ],
+  "homepage": "https://www.salty-scientist-studios.com/salt/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SaltyScientistStudios/salt.git",
+    "directory": "bindings/web"
+  },
+  "bugs": "https://github.com/SaltyScientistStudios/salt/issues",
+  "license": "(MIT OR Apache-2.0)",
+  "peerDependencies": {
+    "phaser": "^3.60.0"
+  },
+  "peerDependenciesMeta": {
+    "phaser": {
+      "optional": true
+    }
+  }
+}

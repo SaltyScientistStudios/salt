@@ -22,13 +22,43 @@ Like `GameMusic`, its output is mono.
   or flute` plays its fallback. A minute of music with two layers renders in about two seconds.
   This is for trying songs out, editors, and games that make music on the fly.
 
-## Getting salt.wasm
+## Installing
 
-Every [release](https://github.com/SaltyScientistStudios/salt/releases) has a
-`salt-lang-<version>-web.zip` with `salt.wasm` and the three scripts, built and tested by CI.
-Copy the files into the game as they are; `salt.wasm` goes next to `salt-worker.js`.
+From npm:
 
-To build it yourself:
+```
+npm install salt-lang
+```
+
+```js
+import { SaltMusic } from "salt-lang";
+import { SaltMusicPlugin } from "salt-lang/phaser";
+```
+
+Or without a build step, from a CDN:
+
+```js
+import { SaltMusicPlugin } from "https://cdn.jsdelivr.net/npm/salt-lang@1/salt-phaser.js";
+```
+
+Or download `salt-lang-<version>-web.zip` from a
+[release](https://github.com/SaltyScientistStudios/salt/releases) and copy its files into the game.
+
+`loadRendered` works from all of these. `loadSong` starts a worker, and a browser only starts
+workers from the page's own site: from a CDN, or in a bundled game (Vite, webpack), copy
+`salt-worker.js` and `salt.wasm` from the package into the folder the game serves as is (Vite's
+`public/`), next to each other, and pass their address:
+
+```js
+const music = new SaltMusic({ workerUrl: "/salt/salt-worker.js" });
+// Phaser: plugins: { global: [{ key: "SaltMusic", plugin: SaltMusicPlugin, start: true,
+//   mapping: "music", data: { workerUrl: "/salt/salt-worker.js" } }] }
+```
+
+## Building salt.wasm
+
+The npm package and the release zip include `salt.wasm`, built and tested by CI. To build it
+yourself:
 
 ```
 rustup target add wasm32-unknown-unknown

@@ -34,7 +34,7 @@ export class SaltMusic {
    */
   constructor({ context, destination, workerUrl } = {}) {
     const ctx = (this.context = context || new (globalThis.AudioContext || globalThis.webkitAudioContext)());
-    this.workerUrl = workerUrl || new URL("salt-worker.js", import.meta.url);
+    this.workerUrl = workerUrl || new URL("./salt-worker.js", import.meta.url);
     this.songs = new Map();
     this.loading = new Map();
     this.generation = 0;
