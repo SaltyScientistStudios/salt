@@ -150,6 +150,8 @@ enemies are near". The agent's tools:
 | `render_song` | Write a WAV; with no song given, renders exactly what is playing; or one section or layer |
 | `game_music` | Play it as the game will: intensity, section switches, stingers |
 | `export_song` | Write the per-section, per-layer stems and `song.json` a game loads |
+| `export_midi` | Write the notes and drums as a MIDI file for a DAW |
+| `import_midi` | Read a MIDI file into a salt song to edit |
 
 mcp-name: io.github.SaltyScientistStudios/salt
 
@@ -273,6 +275,8 @@ salt-lang analyze <song.slt>                 what the song sounds like: arc, cho
 salt-lang notes <song.slt> <section> [from] [to]   a section's notes by name, bar by bar, with chords
 salt-lang levels <song.slt>                  how loud each part is in each section, and what buries the tune
 salt-lang score <song.slt> [-o song.musicxml]  sheet music to open in MuseScore (drums left out)
+salt-lang score <song.slt> -o song.mid       the notes and drums as a MIDI file, for a DAW
+salt-lang import <song.mid> [-o song.slt]    read a MIDI file into a salt song to edit
 salt-lang upgrade <song.slt> [-o out.slt | --in-place]
                                              bring a song up to the current language, checked to play the same
 salt-lang game <song.slt>                    try a song as game music: switch sections, intensity, stingers
@@ -358,6 +362,7 @@ The `salt` library (`src/lib.rs`) and the `salt-lang` binary (`src/main.rs`):
 | `ffi` | The C API behind `include/salt.h` |
 | `analysis` | `analyze_song`, `mix_levels`, tuning, the instrument catalog |
 | `score` | MusicXML sheet music |
+| `midi` | Standard MIDI files: a song out to a DAW, and a MIDI file in as a salt song |
 | `upgrade` | Moves songs to the current language version |
 | `setup` | Sample sources, the config file and downloads |
 | `live` | The looping live player with hot swapping (`playback` feature) |

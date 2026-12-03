@@ -93,6 +93,8 @@ for testing the server or for agents that cannot load MCP servers.
 | `render_song` | Write a WAV. With no song given, renders exactly what is playing; `loop: true` for a seamless game loop. `sections` and `layer` render part of the song: one section, or one intensity layer's stem. |
 | `game_music` | Play the song the way a game plays it: start at an intensity, raise it so `layer N` parts come in, switch sections at the next beat, bar or section end, queue one, fire a stinger, and hear each transition. |
 | `export_song` | Write what a game ships: one WAV per section and layer, and `song.json`. `GameMusic::load_rendered` (Rust) or `SaltMusic.LoadRendered` (Unity, Godot) plays it without sample libraries. |
+| `export_midi` | Write a standard MIDI file for a DAW or notation program: a tempo track with the meter, key and section markers, a track per instrument line (General MIDI program guessed from the sound, volume and pan as controllers), the drums on channel 10. Swing and dynamics are kept; effects and samples are not. |
+| `import_midi` | Read a MIDI file (format 0 or 1) into a salt song: notes on a sixteenth grid with ties and chords, dynamics from velocities, channel 10 as drum patterns, 8-bar sections written once when they repeat, the key from the file or guessed from the notes. Returns the song and a report; `path` also writes the `.slt` (never over an existing file). |
 
 Songs can be passed as `source` text, as a `path` to a `.slt` file, or both (the source is
 written to the file, which the player then watches, so you can edit it too). `check_song`, `analyze_song`, `mix_levels`, `play_song` and `render_song` take

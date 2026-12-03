@@ -67,6 +67,8 @@ Usage:
   salt-lang notes <song.slt> <section> [from] [to]   a section's notes by name, bar by bar, with chords
   salt-lang levels <song.slt>                how loud each part is in each section, and what buries the tune
   salt-lang score <song.slt> [-o song.musicxml] sheet music to open in MuseScore (drums left out)
+  salt-lang score <song.slt> -o song.mid     the notes and drums as a MIDI file, for a DAW
+  salt-lang import <song.mid> [-o song.slt]  read a MIDI file into a salt song to edit
   salt-lang upgrade <song.slt> [-o out.slt | --in-place]
                                              rewrite a song in the current language version (note names), checked to play the same
   salt-lang tuning <instrument file>         measure how far an instrument is from A440
@@ -118,6 +120,7 @@ fn main() {
         Some("levels") => with_file(&args[1..], |path, _| cmd_levels(path)),
         Some("upgrade") => with_file(&args[1..], cmd_upgrade),
         Some("score") => with_file(&args[1..], cmd_score),
+        Some("import") => with_file(&args[1..], cmd_import),
         Some("tuning") => with_file(&args[1..], |path, _| match salt::analysis::check_tuning(path) {
             Ok(text) => {
                 println!("{}", text);
@@ -201,13 +204,28 @@ fn cmd_score(path: &Path, rest: &[String]) -> i32 {
     let Some(compiled) = load(path, false) else { return 65 };
     let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "song".to_string());
     let out = option(rest, "-o").map(PathBuf::from).unwrap_or_else(|| path.with_extension("musicxml"));
-    if !matches!(out.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("musicxml" | "xml")) {
-        eprintln!("error: sheet music is written as MusicXML: name the output with .musicxml (not {})", out.display());
-        return 64;
-    }
-    match fs::write(&out, salt::score::musicxml(&compiled.song, &title)) {
+    let extension = out.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let (bytes, done) = match extension.as_deref() {
+        Some("musicxml" | "xml") => {
+            (salt::score::musicxml(&compiled.song, &title).into_bytes(), "open it in MuseScore or any notation program".to_string())
+        }
+        Some("mid" | "midi") => {
+            let (bytes, notes) = salt::midi::to_midi(&compiled.song, &title);
+            let mut done = "open it in a DAW; each instrument line is a track".to_string();
+            for note in notes {
+                done.push_str("\n  ");
+                done.push_str(&note);
+            }
+            (bytes, done)
+        }
+        _ => {
+            eprintln!("error: name the output .musicxml (sheet music) or .mid (a MIDI file), not {}", out.display());
+            return 64;
+        }
+    };
+    match fs::write(&out, bytes) {
         Ok(()) => {
-            println!("Wrote {} (open it in MuseScore or any notation program)", out.display());
+            println!("Wrote {} ({})", out.display(), done);
             0
         }
         Err(e) => {
@@ -215,6 +233,42 @@ fn cmd_score(path: &Path, rest: &[String]) -> i32 {
             73
         }
     }
+}
+
+/// Read a MIDI file into a salt song, written next to it (or to `-o`).
+fn cmd_import(path: &Path, rest: &[String]) -> i32 {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Cannot read {}: {}", path.display(), e);
+            return 66;
+        }
+    };
+    let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "song".to_string());
+    let imported = match salt::midi::to_salt(&bytes, &title) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 65;
+        }
+    };
+    let out = match option(rest, "-o") {
+        Some(o) => PathBuf::from(o),
+        None => {
+            let out = path.with_extension("slt");
+            if out.exists() {
+                eprintln!("error: {} exists already: name another file with -o", out.display());
+                return 73;
+            }
+            out
+        }
+    };
+    if let Err(e) = fs::write(&out, &imported.salt) {
+        eprintln!("Cannot write {}: {}", out.display(), e);
+        return 73;
+    }
+    println!("{}\nWrote {}", imported.report, out.display());
+    0
 }
 
 fn cmd_upgrade(path: &Path, rest: &[String]) -> i32 {

@@ -42,15 +42,34 @@ pub fn section_key(engine: &MusicEngine, name: &str) -> Option<(i32, bool)> {
     detect_key(&parts_of(&engine.section_members(name)))
 }
 
+/// The key the whole song sounds in, each section counted as often as it plays.
+pub fn song_key(engine: &MusicEngine) -> Option<(i32, bool)> {
+    let mut hist = [0.0f64; 12];
+    for name in engine.arrangement() {
+        let loops = engine.section_timing(&name).map_or(1, |t| t.loops.max(1)) as f64;
+        for p in parts_of(&engine.section_members(&name)) {
+            for n in &p.notes {
+                hist[n.midi.rem_euclid(12) as usize] += (n.end - n.start) * loops;
+            }
+        }
+    }
+    key_of_classes(&hist)
+}
+
 fn detect_key(parts: &[Part]) -> Option<(i32, bool)> {
-    const MAJOR: [f64; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-    const MINOR: [f64; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
     let mut hist = [0.0f64; 12];
     for p in parts {
         for n in &p.notes {
             hist[n.midi.rem_euclid(12) as usize] += n.end - n.start;
         }
     }
+    key_of_classes(&hist)
+}
+
+/// The key a weighting of the 12 pitch classes (C first) fits best: (tonic, minor).
+pub(crate) fn key_of_classes(hist: &[f64; 12]) -> Option<(i32, bool)> {
+    const MAJOR: [f64; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+    const MINOR: [f64; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
     if hist.iter().sum::<f64>() < 1e-6 {
         return None;
     }

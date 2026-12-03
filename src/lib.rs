@@ -107,6 +107,7 @@ pub mod effects;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
 pub mod game;
+pub mod midi;
 pub mod music;
 pub mod realtime;
 pub mod reverb;

@@ -27,6 +27,8 @@ does the same as the command beside it.
 | Export | `render_song` | `salt-lang render song.slt -o song.wav [--loop]` |
 | Game music | `game_music` | `salt-lang game song.slt` (type `i 2` for intensity, a section name to switch, `sting <section>`) |
 | Export for a game | `export_song` | `salt-lang export song.slt -o <folder>` |
+| MIDI out | `export_midi` | `salt-lang score song.slt -o song.mid` |
+| MIDI in | `import_midi` | `salt-lang import song.mid -o song.slt` (then name the parts, pick instruments, check it) |
 
 ## Workflow
 

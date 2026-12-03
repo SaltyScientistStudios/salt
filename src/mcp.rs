@@ -224,6 +224,8 @@ impl Server {
             "render_song" => self.render_song(args),
             "game_music" => self.game_music(args),
             "export_song" => export_song(args),
+            "export_midi" => export_midi(args),
+            "import_midi" => import_midi(args),
             _ => Err(format!("Unknown tool: {}", name)),
         }
     }
@@ -620,6 +622,72 @@ it needs no sample libraries and no salt script. In Unity and Godot (C#): SaltMu
     ))
 }
 
+/// Write a song's notes and drums as a standard MIDI file, for a DAW.
+fn export_midi(args: &Value) -> Result<String, String> {
+    let (source, path) = song_input(args, true)?;
+    let out = args
+        .get("output")
+        .and_then(|v| v.as_str())
+        .map(|o| absolute(&expand_home(o)))
+        .or_else(|| path.as_ref().map(|p| p.with_extension("mid")))
+        .ok_or("Pass `output`: the .mid file to write")?;
+    // Write over an earlier MIDI file, never over anything else.
+    if out.exists() && !std::fs::read(&out).is_ok_and(|b| b.starts_with(b"MThd")) {
+        return Err(format!("{} exists and is not a MIDI file; choose another `output`", out.display()));
+    }
+    let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
+    if !compiled.ok() {
+        return Err(describe(&compiled, None));
+    }
+    let title = path.as_ref().and_then(|p| p.file_stem()).map_or("song".to_string(), |s| s.to_string_lossy().to_string());
+    let (bytes, notes) = crate::midi::to_midi(&compiled.song, &title);
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+    }
+    std::fs::write(&out, &bytes).map_err(|e| format!("Cannot write {}: {}", out.display(), e))?;
+    let mut text = format!(
+        "Wrote {} ({} bytes). Open it in a DAW: each instrument line is a track, the drums are on channel 10.",
+        out.display(),
+        bytes.len()
+    );
+    for note in notes {
+        text.push_str("\n  ");
+        text.push_str(&note);
+    }
+    Ok(text)
+}
+
+/// Read a MIDI file into a salt song; with `path`, write the song there.
+fn import_midi(args: &Value) -> Result<String, String> {
+    let midi = args
+        .get("midi")
+        .and_then(|v| v.as_str())
+        .map(|p| absolute(&expand_home(p)))
+        .ok_or("Pass `midi`: the path of the .mid file to read")?;
+    let bytes = std::fs::read(&midi).map_err(|e| format!("Cannot read {}: {}", midi.display(), e))?;
+    let title = midi.file_stem().map_or("song".to_string(), |s| s.to_string_lossy().to_string());
+    let imported = crate::midi::to_salt(&bytes, &title)?;
+    let wrote = match args.get("path").and_then(|v| v.as_str()) {
+        Some(p) => {
+            let p = absolute(&expand_home(p));
+            if p.exists() {
+                return Err(format!("{} exists already; name a new .slt file as `path`", p.display()));
+            }
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+            }
+            std::fs::write(&p, &imported.salt).map_err(|e| format!("Cannot write {}: {}", p.display(), e))?;
+            format!("Wrote {}. ", p.display())
+        }
+        None => String::new(),
+    };
+    Ok(format!(
+        "{}{}\n\nThe song starts with General MIDI sounds from MuseScore_General (built-in sounds where it is missing); \
+swap in better instruments, name the parts and phrases, and check it with check_song.\n\n{}",
+        wrote, imported.report, imported.salt
+    ))
+}
+
 /// Read `source` and/or `path`. With both, the source is written to the path.
 fn song_input(args: &Value, allow_write: bool) -> Result<(String, Option<PathBuf>), String> {
     let source = args.get("source").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -722,6 +790,13 @@ fn tool_list() -> Value {
     let mut export_props = song_properties();
     export_props["output"] = json!({"type": "string", "description": "Absolute path of the folder to write into. Defaults to a folder next to the song named after it."});
     export_props["sample_rate"] = json!({"type": "integer", "description": "Default 48000."});
+    let mut midi_props = song_properties();
+    midi_props["output"] =
+        json!({"type": "string", "description": "Absolute path of the .mid file to write. Defaults to the song's path with .mid."});
+    let import_props = json!({
+        "midi": {"type": "string", "description": "Absolute path of the .mid file to read."},
+        "path": {"type": "string", "description": "Optional absolute path of a new .slt file to write the song to (never an existing one)."}
+    });
     json!([
         {
             "name": "salt_reference",
@@ -845,6 +920,18 @@ fn tool_list() -> Value {
             "title": "Export for a game",
             "description": "Write a song as a game ships it: one WAV per section and intensity layer (16-bit mono) and song.json with the order, tempo, bars and levels, into a folder. GameMusic::load_rendered (Rust) or SaltMusic.LoadRendered (Unity, Godot) plays it with no sample libraries. Writes over an earlier export in the same folder.",
             "inputSchema": {"type": "object", "properties": export_props}
+        },
+        {
+            "name": "export_midi",
+            "title": "Export a MIDI file",
+            "description": "Write a song as a standard MIDI file for a DAW or notation program: a tempo track with the meter, key and section markers, one track per instrument line (General MIDI program guessed from the sound, volume and pan as controllers) and the drums on channel 10. Swing and dynamics are kept; effects and samples are not.",
+            "inputSchema": {"type": "object", "properties": midi_props}
+        },
+        {
+            "name": "import_midi",
+            "title": "Import a MIDI file",
+            "description": "Read a MIDI file (format 0 or 1) into a salt song to edit: notes on a sixteenth grid with ties and chords, dynamics from velocities, channel 10 as drum patterns, sections of 8 bars written once when they repeat, the key from the file or guessed from the notes. Returns the song text and a report of what became what; with `path` it also writes the .slt file.",
+            "inputSchema": {"type": "object", "properties": import_props, "required": ["midi"]}
         }
     ])
 }
@@ -1308,7 +1395,9 @@ mod tests {
                 "player_status",
                 "render_song",
                 "game_music",
-                "export_song"
+                "export_song",
+                "export_midi",
+                "import_midi"
             ]
         );
     }
@@ -1423,6 +1512,19 @@ mod tests {
         assert_eq!(reply["isError"], true, "{}", reply);
         assert_eq!(std::fs::read_to_string(theirs.join("song.json")).unwrap(), "{\"title\": \"my song\"}");
         assert_eq!(call("export_song", json!({"source": song, "output": wav}))["isError"], true, "a file is not a folder");
+
+        // MIDI: out to a file and back into a song, never over another file or song.
+        let mid = dir.join("song.mid");
+        let reply = call("export_midi", json!({"source": song, "output": mid, "samples": false}));
+        assert_eq!(reply["isError"], false, "{}", reply);
+        assert!(std::fs::read(&mid).unwrap().starts_with(b"MThd"));
+        assert_eq!(call("export_midi", json!({"source": song, "output": wav}))["isError"], true, "not over a WAV");
+        let slt = dir.join("back.slt");
+        let reply = call("import_midi", json!({"midi": mid, "path": slt}));
+        assert_eq!(reply["isError"], false, "{}", reply);
+        assert!(text(&reply).contains("section a") && std::fs::read_to_string(&slt).unwrap().contains("play a"), "{}", reply);
+        assert_eq!(call("import_midi", json!({"midi": mid, "path": slt}))["isError"], true, "not over a song");
+        assert_eq!(call("import_midi", json!({"midi": wav}))["isError"], true, "a WAV is not MIDI");
 
         // Game music: nothing to control before a load, and a broken song never opens the audio device.
         let reply = call("game_music", json!({"action": "intensity", "value": 3}));
