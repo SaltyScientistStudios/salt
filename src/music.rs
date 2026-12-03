@@ -1776,35 +1776,6 @@ pub fn write_wav(song: &RenderedSong, path: &std::path::Path) -> Result<(), Stri
 
 // ---- DSP helpers ------------------------------------------------------------
 
-/// A guitar amp: tighten the lows, clip softly (more `drive`, more gain), then a
-/// speaker cabinet's band (no fizz above ~5 kHz, no boom below ~90 Hz). The output
-/// level stays close to the input's, so `drive` changes tone, not loudness.
-pub(crate) fn amp(buffer: &mut [f32], drive: f32, sample_rate: u32) {
-    let sr = sample_rate as f32;
-    let coefficient = |hz: f32| 1.0 - (-2.0 * std::f32::consts::PI * hz / sr).exp();
-    let peak_in = buffer.iter().fold(0.0f32, |m, s| m.max(s.abs())).max(1e-6);
-    let gain = (1.0 + drive * 24.0) / peak_in;
-    let (pre_hp, cab_hp, cab_lp) = (coefficient(140.0), coefficient(90.0), coefficient(4800.0));
-    let (mut low1, mut low2, mut lp1, mut lp2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let mut peak_out = 0.0f32;
-    for s in buffer.iter_mut() {
-        // Pre-emphasis: less low end into the clipper keeps chords from going muddy.
-        low1 += pre_hp * (*s - low1);
-        let x = (*s - 0.7 * low1) * gain;
-        // Asymmetric soft clip (a little even harmonic warmth).
-        let y = (x + 0.15 * x * x / (1.0 + x.abs())).tanh();
-        // Cabinet: high-pass then two low-pass poles.
-        low2 += cab_hp * (y - low2);
-        let band = y - low2;
-        lp1 += cab_lp * (band - lp1);
-        lp2 += cab_lp * (lp1 - lp2);
-        *s = lp2;
-        peak_out = peak_out.max(lp2.abs());
-    }
-    let level = peak_in / peak_out.max(1e-6) * 0.7;
-    buffer.iter_mut().for_each(|s| *s *= level);
-}
-
 /// Mix a 16-bit recorded hit in, resampling on the fly (no copy).
 pub(crate) fn mix_hit(buffer: &mut Vec<f32>, start: usize, source: &[i16], from: u32, to: u32, gain: f32) {
     if source.is_empty() {

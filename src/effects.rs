@@ -85,13 +85,224 @@ impl Effects {
 
 /// Run a mono buffer through `chain`, in order.
 pub fn apply_chain(buffer: &mut Vec<f32>, chain: &[Effect], sample_rate: u32) {
-    for effect in chain {
-        match *effect {
-            Effect::Drive(amount) => crate::music::amp(buffer, amount, sample_rate),
-            Effect::Crush(amount) => crush(buffer, amount, sample_rate),
-            Effect::Snes(amount) => *buffer = crate::snes::process(buffer, sample_rate, amount),
-            Effect::LowPass(hz) => biquad(buffer, hz, sample_rate, false),
-            Effect::HighPass(hz) => biquad(buffer, hz, sample_rate, true),
+    ChainRun::default().step(buffer, chain, sample_rate, usize::MAX);
+}
+
+/// A chain run over a buffer a slice at a time, so a long line can be prepared over many
+/// audio blocks. The result is the same, sample for sample, as running it all at once:
+/// the amp and the crusher first find the buffer's peak (a scan, in slices), and every
+/// pass carries its filters' state from one slice to the next. The SNES chip runs in one go.
+#[derive(Debug, Default)]
+pub struct ChainRun {
+    /// Which effect of the chain, and which of its passes over the buffer.
+    effect: usize,
+    pass: u8,
+    /// How far the pass has come.
+    at: usize,
+    state: Pass,
+}
+
+/// What a pass carries from one slice to the next.
+#[derive(Debug, Default)]
+enum Pass {
+    #[default]
+    Start,
+    /// Finding the buffer's peak.
+    Peak(f32),
+    Amp(AmpState),
+    Crush(CrushState),
+    Biquad(BiquadState),
+    /// Scaling by a gain.
+    Scale(f32),
+}
+
+impl ChainRun {
+    /// Work through at most `budget` frames of the chain. Returns whether all of it has run,
+    /// and the frames of budget used.
+    pub fn step(&mut self, buffer: &mut Vec<f32>, chain: &[Effect], sample_rate: u32, budget: usize) -> (bool, usize) {
+        let mut left = budget;
+        while let Some(effect) = chain.get(self.effect) {
+            if left == 0 {
+                return (false, budget);
+            }
+            let n = buffer.len();
+            let take = left.min(n - self.at);
+            let slice = &mut buffer[self.at..self.at + take];
+            let pass_done = self.at + take >= n;
+            left -= take.max(1);
+            self.at += take;
+            let next = match *effect {
+                Effect::Drive(drive) => amp_pass(&mut self.state, self.pass, slice, drive, sample_rate, pass_done),
+                Effect::Crush(amount) => crush_pass(&mut self.state, self.pass, slice, amount, sample_rate, pass_done),
+                Effect::LowPass(hz) | Effect::HighPass(hz) => {
+                    if !matches!(self.state, Pass::Biquad(_)) {
+                        self.state = Pass::Biquad(BiquadState::new(hz, sample_rate, matches!(effect, Effect::HighPass(_))));
+                    }
+                    let Pass::Biquad(state) = &mut self.state else { unreachable!() };
+                    state.run(slice);
+                    false
+                }
+                Effect::Snes(amount) => {
+                    // The chip resamples the whole buffer: one step, counted as all of it.
+                    *buffer = crate::snes::process(buffer, sample_rate, amount);
+                    self.at = n;
+                    left = left.saturating_sub(n);
+                    false
+                }
+            };
+            // `next` says whether the effect has another pass to make.
+            if self.at >= n {
+                self.at = 0;
+                if next {
+                    self.pass += 1;
+                } else {
+                    self.effect += 1;
+                    self.pass = 0;
+                    self.state = Pass::Start;
+                }
+            }
+        }
+        (true, budget - left)
+    }
+}
+
+/// The peak so far, carried across slices (the first slice starts it).
+fn peak_pass(state: &mut Pass, slice: &[f32]) -> f32 {
+    let before = if let Pass::Peak(p) = state { *p } else { 0.0 };
+    let peak = slice.iter().fold(before, |m, s| m.max(s.abs()));
+    *state = Pass::Peak(peak);
+    peak
+}
+
+/// The amp's three passes: its input peak, the amp itself (and its output peak), then the
+/// level that keeps the output as loud as the input. Returns whether another pass follows.
+fn amp_pass(state: &mut Pass, pass: u8, slice: &mut [f32], drive: f32, sample_rate: u32, pass_done: bool) -> bool {
+    match pass {
+        0 => {
+            let peak = peak_pass(state, slice);
+            if pass_done {
+                *state = Pass::Amp(AmpState::new(peak.max(1e-6), drive, sample_rate));
+            }
+            true
+        }
+        1 => {
+            let Pass::Amp(amp) = state else { unreachable!("the amp's peak comes first") };
+            amp.run(slice);
+            if pass_done {
+                let level = amp.peak_in / amp.peak_out.max(1e-6) * 0.7;
+                *state = Pass::Scale(level);
+            }
+            true
+        }
+        _ => {
+            let Pass::Scale(level) = state else { unreachable!("the amp's level comes last") };
+            let level = *level;
+            slice.iter_mut().for_each(|s| *s *= level);
+            false
+        }
+    }
+}
+
+/// A guitar amp: tighten the lows, clip softly (more `drive`, more gain), then a
+/// speaker cabinet's band (no fizz above ~5 kHz, no boom below ~90 Hz). The output
+/// level stays close to the input's, so `drive` changes tone, not loudness.
+#[derive(Debug)]
+struct AmpState {
+    peak_in: f32,
+    gain: f32,
+    pre_hp: f32,
+    cab_hp: f32,
+    cab_lp: f32,
+    low1: f32,
+    low2: f32,
+    lp1: f32,
+    lp2: f32,
+    peak_out: f32,
+}
+
+impl AmpState {
+    fn new(peak_in: f32, drive: f32, sample_rate: u32) -> AmpState {
+        let sr = sample_rate as f32;
+        let coefficient = |hz: f32| 1.0 - (-2.0 * std::f32::consts::PI * hz / sr).exp();
+        AmpState {
+            peak_in,
+            gain: (1.0 + drive * 24.0) / peak_in,
+            pre_hp: coefficient(140.0),
+            cab_hp: coefficient(90.0),
+            cab_lp: coefficient(4800.0),
+            low1: 0.0,
+            low2: 0.0,
+            lp1: 0.0,
+            lp2: 0.0,
+            peak_out: 0.0,
+        }
+    }
+
+    fn run(&mut self, slice: &mut [f32]) {
+        for s in slice.iter_mut() {
+            // Pre-emphasis: less low end into the clipper keeps chords from going muddy.
+            self.low1 += self.pre_hp * (*s - self.low1);
+            let x = (*s - 0.7 * self.low1) * self.gain;
+            // Asymmetric soft clip (a little even harmonic warmth).
+            let y = (x + 0.15 * x * x / (1.0 + x.abs())).tanh();
+            // Cabinet: high-pass then two low-pass poles.
+            self.low2 += self.cab_hp * (y - self.low2);
+            let band = y - self.low2;
+            self.lp1 += self.cab_lp * (band - self.lp1);
+            self.lp2 += self.cab_lp * (self.lp1 - self.lp2);
+            *s = self.lp2;
+            self.peak_out = self.peak_out.max(self.lp2.abs());
+        }
+    }
+}
+
+/// The crusher's two passes: the buffer's peak, then the crushing.
+fn crush_pass(state: &mut Pass, pass: u8, slice: &mut [f32], amount: f32, sample_rate: u32, pass_done: bool) -> bool {
+    let a = amount.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return false;
+    }
+    match pass {
+        0 => {
+            let peak = peak_pass(state, slice);
+            if pass_done {
+                *state = Pass::Crush(CrushState::new(peak.max(1e-6), a, sample_rate));
+            }
+            true
+        }
+        _ => {
+            let Pass::Crush(crush) = state else { unreachable!("the crusher's peak comes first") };
+            crush.run(slice);
+            false
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CrushState {
+    step: f32,
+    advance: f32,
+    phase: f32,
+    held: f32,
+}
+
+impl CrushState {
+    fn new(peak: f32, a: f32, sample_rate: u32) -> CrushState {
+        let bits = 16.0 - 12.0 * a;
+        let step = peak / 2f32.powf(bits - 1.0);
+        // The rate it holds samples at (the same whatever the output rate).
+        let rate = 44_100.0 / (1.0 + 15.0 * a * a);
+        CrushState { step, advance: (rate / sample_rate as f32).min(1.0), phase: 1.0, held: 0.0 }
+    }
+
+    fn run(&mut self, slice: &mut [f32]) {
+        for s in slice.iter_mut() {
+            if self.phase >= 1.0 {
+                self.phase -= 1.0;
+                self.held = (*s / self.step).round() * self.step;
+            }
+            self.phase += self.advance;
+            *s = self.held;
         }
     }
 }
@@ -99,47 +310,65 @@ pub fn apply_chain(buffer: &mut Vec<f32>, chain: &[Effect], sample_rate: u32) {
 /// A bit crusher: `amount` 0 is clean; 1 is 4 bits at about 2.8 kHz. Steps are measured
 /// against the buffer's peak, so a quiet line crushes as much as a loud one.
 pub fn crush(buffer: &mut [f32], amount: f32, sample_rate: u32) {
-    let a = amount.clamp(0.0, 1.0);
-    if a <= 0.0 || buffer.is_empty() {
+    if buffer.is_empty() {
         return;
     }
-    let peak = buffer.iter().fold(0.0f32, |m, s| m.max(s.abs())).max(1e-6);
-    let bits = 16.0 - 12.0 * a;
-    let step = peak / 2f32.powf(bits - 1.0);
-    // The rate it holds samples at (the same whatever the output rate).
-    let rate = 44_100.0 / (1.0 + 15.0 * a * a);
-    let advance = (rate / sample_rate as f32).min(1.0);
-    let mut phase = 1.0f32;
-    let mut held = 0.0f32;
-    for s in buffer.iter_mut() {
-        if phase >= 1.0 {
-            phase -= 1.0;
-            held = (*s / step).round() * step;
-        }
-        phase += advance;
-        *s = held;
+    let mut state = Pass::Start;
+    if crush_pass(&mut state, 0, buffer, amount, sample_rate, true) {
+        crush_pass(&mut state, 1, buffer, amount, sample_rate, true);
     }
 }
 
 /// A 2-pole Butterworth low- or high-pass filter (the RBJ cookbook biquad).
 pub fn biquad(buffer: &mut [f32], hz: f32, sample_rate: u32, high: bool) {
-    let sr = sample_rate as f64;
-    let f = (hz as f64).clamp(10.0, 0.45 * sr);
-    let w = 2.0 * PI * f / sr;
-    let (sin, cos) = w.sin_cos();
-    let alpha = sin / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
-    let (b0, b1) = if high { ((1.0 + cos) / 2.0, -(1.0 + cos)) } else { ((1.0 - cos) / 2.0, 1.0 - cos) };
-    let a0 = 1.0 + alpha;
-    let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b0 / a0, -2.0 * cos / a0, (1.0 - alpha) / a0);
-    let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for s in buffer.iter_mut() {
-        let x = *s as f64;
-        let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-        x2 = x1;
-        x1 = x;
-        y2 = y1;
-        y1 = y;
-        *s = y as f32;
+    BiquadState::new(hz, sample_rate, high).run(buffer);
+}
+
+#[derive(Debug)]
+struct BiquadState {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl BiquadState {
+    fn new(hz: f32, sample_rate: u32, high: bool) -> BiquadState {
+        let sr = sample_rate as f64;
+        let f = (hz as f64).clamp(10.0, 0.45 * sr);
+        let w = 2.0 * PI * f / sr;
+        let (sin, cos) = w.sin_cos();
+        let alpha = sin / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+        let (b0, b1) = if high { ((1.0 + cos) / 2.0, -(1.0 + cos)) } else { ((1.0 - cos) / 2.0, 1.0 - cos) };
+        let a0 = 1.0 + alpha;
+        BiquadState {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b0 / a0,
+            a1: -2.0 * cos / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn run(&mut self, slice: &mut [f32]) {
+        for s in slice.iter_mut() {
+            let x = *s as f64;
+            let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+            self.x2 = self.x1;
+            self.x1 = x;
+            self.y2 = self.y1;
+            self.y1 = y;
+            *s = y as f32;
+        }
     }
 }
 
