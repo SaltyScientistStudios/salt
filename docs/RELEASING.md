@@ -17,7 +17,8 @@
 The `npm` job stages the version with npm's trusted publishing: npm checks the workflow's GitHub
 OIDC token against the package's settings, so no npm token is stored in the repository. A staged
 version is not public until a maintainer approves it, with 2FA: on npmjs.com (the package's
-staged versions), or from a terminal:
+staged versions), or from a terminal with npm 11 or later (npm 10 has no `stage` command:
+`npm install -g npm@11`):
 
 ```
 npm stage list
