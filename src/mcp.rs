@@ -226,6 +226,8 @@ impl Server {
             "export_song" => export_song(args),
             "export_midi" => export_midi(args),
             "import_midi" => import_midi(args),
+            "listen_audio" => listen_audio(args),
+            "record_melody" => self.record_melody(args),
             _ => Err(format!("Unknown tool: {}", name)),
         }
     }
@@ -259,6 +261,126 @@ impl Server {
         );
         if let Some(p) = &path {
             text.push_str(&format!("\nWatching {} for edits.", p.display()));
+        }
+        Ok(text)
+    }
+
+    /// Ask the person to hum or sing on the player page, wait for the take, and write it
+    /// down as notes.
+    fn record_melody(&mut self, args: &Value) -> Result<String, String> {
+        let player = self.player()?;
+        let url = self.url.clone().ok_or("The player page could not start, so there is nowhere to record")?;
+        let play_along = args.get("play_along").and_then(|v| v.as_bool()).unwrap_or(false);
+        let take = if args.get("use_last").and_then(|v| v.as_bool()) == Some(true) {
+            web::RECORDER.latest().ok_or(format!("Nothing has been recorded yet: the person records on {}", url))?
+        } else {
+            if play_along {
+                if player.info().source.trim().is_empty() {
+                    return Err("play_along needs a song in the player: play_song it first".into());
+                }
+                player.stop();
+                if let Some(section) = args.get("from_section").and_then(|v| v.as_str()) {
+                    if !player.seek_section(section) {
+                        return Err(format!("No section named '{}' in the arrangement", section));
+                    }
+                } else if let Some(t) = args.get("from").and_then(|v| v.as_f64()) {
+                    player.seek(t.max(0.0));
+                }
+            }
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("Hum or sing the melody");
+            let id = web::RECORDER.ask(prompt, play_along);
+            let opened = if web::RECORDER.page_open() { false } else { open_in_browser(&url) };
+            let wait = args.get("wait").and_then(|v| v.as_f64()).unwrap_or(150.0).clamp(5.0, 600.0);
+            match web::RECORDER.wait(id, std::time::Duration::from_secs_f64(wait)) {
+                Some(take) => take,
+                None => {
+                    return Ok(format!(
+                        "No take yet after {:.0} s. The player page ({}{}) shows the request with a Record button. \
+                         Call record_melody again to keep waiting, or with use_last: true once the person says they recorded.",
+                        wait,
+                        url,
+                        if opened { ", opened in the browser" } else { "" }
+                    ))
+                }
+            }
+        };
+
+        // Keep the audio, so listen_audio can hear it again.
+        let audio_path = match args.get("save_audio").and_then(|v| v.as_str()) {
+            Some(p) => {
+                let p = absolute(&expand_home(p));
+                if p.extension().and_then(|e| e.to_str()) != Some("wav") {
+                    return Err(format!("`save_audio` must be a .wav file, not {}", p.display()));
+                }
+                if p.exists() && args.get("overwrite").and_then(|v| v.as_bool()) != Some(true) {
+                    return Err(format!("{} exists: pass overwrite: true to replace it, or choose another name", p.display()));
+                }
+                p
+            }
+            None => std::env::temp_dir().join("salt-takes").join(format!("take-{}.wav", take.id)),
+        };
+        web::write_take(&take, &audio_path)?;
+
+        let seconds = take.samples.len() as f64 / take.rate as f64;
+        let bpm = args.get("bpm").and_then(|v| v.as_f64()).or_else(|| take.song_position.and_then(|_| song_tempo(&player.info().source)));
+        let failed = |e: String| format!("{} (the take, {:.1} s, is at {})", e, seconds, audio_path.display());
+        let mut heard = match (take.song_position, bpm) {
+            (Some(at), Some(bpm)) => crate::listen::melody_on_grid(&take.samples, take.rate, bpm, -at),
+            _ => crate::listen::melody(&take.samples, take.rate, bpm),
+        }
+        .map_err(failed)?;
+        // Sung along: move the take onto the song's pitches and beats, since people hum
+        // in the key and octave that suits their voice, a little ahead or behind.
+        let mut fitted = String::new();
+        if let (Some(at), Some(bpm)) = (take.song_position, bpm) {
+            let from = (at - 1.0).max(0.0);
+            let fit = player
+                .audio(from, at - from + seconds + 1.0)
+                .and_then(|(l, r, sr)| crate::listen::fit_to_mix(&heard, at - from, &l, &r, sr));
+            match fit {
+                Some(fit) if fit.sure() => {
+                    heard = crate::listen::melody_on_grid(&take.samples, take.rate, bpm, -(at + fit.lag)).map_err(failed)?.shifted(fit.shift);
+                    fitted = format!(
+                        "Fitted to the song: {}, and {:.2} s {} (the notes the song plays at those moments).\n",
+                        moved_by(fit.shift),
+                        fit.lag.abs(),
+                        if fit.lag >= 0.0 { "later" } else { "earlier" }
+                    );
+                }
+                Some(fit) => {
+                    fitted = format!(
+                        "Not fitted to the song: no shift clearly matched it (the best, {}, only just beat the next), so the notes are as sung.\n",
+                        moved_by(fit.shift)
+                    )
+                }
+                None => {}
+            }
+        }
+        let instrument = args.get("instrument").and_then(|v| v.as_str()).unwrap_or("ship_piano");
+        let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("hummed");
+        let sketch = heard.to_salt(title, instrument);
+        let mut text = format!("Take {}: {:.1} s, saved at {}.\n", take.id, seconds, audio_path.display());
+        if let Some(at) = take.song_position {
+            text.push_str(&format!(
+                "Recorded along with the song from {:.2} s: bars count from the song's bar 1, so the notes line up with it.\n",
+                at
+            ));
+        }
+        text.push_str(&fitted);
+        text.push_str(&heard.report());
+        match args.get("output").and_then(|v| v.as_str()) {
+            Some(out) => {
+                let out = absolute(&expand_home(out));
+                if out.extension().and_then(|e| e.to_str()) != Some("slt") {
+                    return Err(format!("`output` must be a .slt file, not {}", out.display()));
+                }
+                if out.exists() && args.get("overwrite").and_then(|v| v.as_bool()) != Some(true) {
+                    return Err(format!("{} exists: pass overwrite: true to replace it, or choose another name", out.display()));
+                }
+                std::fs::write(&out, &sketch).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
+                text.push_str(&format!("\nWrote the melody to {} (play_song with that path plays it).", out.display()));
+            }
+            None => text.push_str(&format!("\nSKETCH (pass `output` to save it as a .slt file)\n{}", sketch)),
         }
         Ok(text)
     }
@@ -769,6 +891,88 @@ fn song_properties() -> Value {
     })
 }
 
+/// "moved up an octave and 2 semitones".
+fn moved_by(shift: i32) -> String {
+    if shift == 0 {
+        return "kept in the key it was sung".into();
+    }
+    let (octaves, semis) = (shift.abs() / 12, shift.abs() % 12);
+    let mut parts = Vec::new();
+    match octaves {
+        0 => {}
+        1 => parts.push("an octave".to_string()),
+        n => parts.push(format!("{} octaves", n)),
+    }
+    match semis {
+        0 => {}
+        1 => parts.push("a semitone".to_string()),
+        n => parts.push(format!("{} semitones", n)),
+    }
+    format!("moved {} {}", if shift > 0 { "up" } else { "down" }, parts.join(" and "))
+}
+
+/// The tempo a song sets at its top (`bpm 104` or `tempo 104`), outside any section.
+fn song_tempo(source: &str) -> Option<f64> {
+    source.lines().take_while(|l| !l.trim_start().starts_with("section")).find_map(|l| {
+        let mut words = l.split_whitespace();
+        match words.next() {
+            Some("bpm" | "tempo") => words.next()?.parse().ok(),
+            _ => None,
+        }
+    })
+}
+
+/// Open `url` in the person's browser (not with `SALT_NO_BROWSER` set). Whether it did.
+fn open_in_browser(url: &str) -> bool {
+    if std::env::var_os("SALT_NO_BROWSER").is_some() {
+        return false;
+    }
+    let command = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).status()
+    } else if cfg!(windows) {
+        std::process::Command::new("cmd").args(["/C", "start", "", url]).status()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).status()
+    };
+    command.is_ok_and(|s| s.success())
+}
+
+/// Listen to a recording: what salt heard, and a salt sketch of it (written to `output`
+/// when given, a .slt file).
+fn listen_audio(args: &Value) -> Result<String, String> {
+    let path = args.get("path").and_then(|v| v.as_str()).ok_or("Pass the recording as `path`")?;
+    let path = absolute(&expand_home(path));
+    let number = |name: &str| args.get(name).and_then(|v| v.as_f64());
+    let (from, to) = (number("from"), number("to"));
+    let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "recording".to_string());
+    let (report, sketch) = match args.get("mode").and_then(|v| v.as_str()).unwrap_or("song") {
+        "song" => {
+            let heard = crate::listen::listen_file(&path, from, to)?;
+            (heard.report(), heard.to_salt(&title))
+        }
+        "melody" => {
+            let instrument = args.get("instrument").and_then(|v| v.as_str()).unwrap_or("ship_piano");
+            let heard = crate::listen::melody_file(&path, number("bpm"), from, to)?;
+            (heard.report(), heard.to_salt(&title, instrument))
+        }
+        other => return Err(format!("Unknown mode '{}': use song or melody", other)),
+    };
+    match args.get("output").and_then(|v| v.as_str()) {
+        Some(out) => {
+            let out = absolute(&expand_home(out));
+            if out.extension().and_then(|e| e.to_str()) != Some("slt") {
+                return Err(format!("`output` must be a .slt file, not {}", out.display()));
+            }
+            if out.exists() && args.get("overwrite").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(format!("{} exists: pass overwrite: true to replace it, or choose another name", out.display()));
+            }
+            std::fs::write(&out, &sketch).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
+            Ok(format!("{}\nWrote the sketch to {} (play_song with that path plays it).", report, out.display()))
+        }
+        None => Ok(format!("{}\nSKETCH (pass `output` to save it as a .slt file)\n{}", report, sketch)),
+    }
+}
+
 fn tool_list() -> Value {
     let mut play_props = song_properties();
     play_props["from_section"] = json!({"type": "string", "description": "Jump to the first time this section plays."});
@@ -914,6 +1118,42 @@ fn tool_list() -> Value {
             "title": "Play it as game music",
             "description": "Play a song the way a game plays it (salt::game::GameMusic): sections the game switches between, `layer N` parts that come in as the intensity rises, stingers on top. action \"load\" starts the song (at intensity `value`, default 0, so only layer 0 plays); then raise the intensity, go_to another section at the next bar or the section's end, queue one with then, or fire a stinger, and listen to each transition. It plays through the speakers; the live player stops while it plays, and play_song stops it.",
             "inputSchema": {"type": "object", "properties": game_props}
+        },
+        {
+            "name": "listen_audio",
+            "title": "Listen to a recording",
+            "description": "Hear an audio file (WAV, AIFF, FLAC, Ogg; MP3 and AAC on macOS) and write what was heard as a salt sketch to start from. mode \"song\" (default), for a mixed song: the tempo and bar lines, the key, the chord in each half bar, the kick, snare and hi-hat patterns, each bar's loudness, the parts (verse, chorus, breaks, fades) with the ones that sound alike named alike, and the lead line (the strongest steady line in the middle of the stereo field: usually the vocal or lead synth) and the bass line, note by note; the sketch has a section per kind of part with its chords (Rhodes), the bass, the lead and the drums, in the order heard. The lead from a full mix is a first draft: where another part is louder, it follows that part, so check it against the recording (or have the person hum it with record_melody). mode \"melody\", for one voice (a hum, a sung line, a solo instrument, a vocal stem): the notes, named after allowing for a voice that is out of tune, on a 16th grid at `bpm` (or a guessed tempo); the sketch is that melody on `instrument`. Then edit the sketch and play_song it.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "The recording (~ allowed)."},
+                "mode": {"type": "string", "enum": ["song", "melody"], "description": "song (default): a mixed song. melody: one voice, note by note."},
+                "bpm": {"type": "number", "description": "melody: the tempo, if known (else guessed from the notes)."},
+                "instrument": {"type": "string", "description": "melody: what plays it in the sketch, a built-in sound or a catalog name (default ship_piano)."},
+                "from": {"type": "number", "description": "Listen from this second."},
+                "to": {"type": "number", "description": "Listen up to this second."},
+                "output": {"type": "string", "description": "Write the sketch to this .slt file (else it is returned)."},
+                "overwrite": {"type": "boolean", "description": "Replace `output` if it exists. Default false."}
+            }, "required": ["path"]},
+            "annotations": {"readOnlyHint": false}
+        },
+        {
+            "name": "record_melody",
+            "title": "Record a hummed melody",
+            "description": "Let the person hum, sing or whistle a melody into their microphone, and write it down as notes. The live player's page (opened in their browser if it is not open) shows `prompt` and a Record button; this waits for the take (`wait` seconds), then returns the notes as hum mode hears them (named after allowing for a voice that is out of tune, on a 16th grid) and a salt sketch on `instrument`. With play_along, the song in the player plays while they record (from `from_section` or `from` seconds), so they can hum along: the notes then land on the song's own bars and tempo, moved to the key, octave and beat the song plays them in when that is clear (people hum where it suits their voice, a little ahead or behind), and the result says how far. Tell the person what to hum before calling, and to wear headphones when the song plays along. The take is saved as a WAV (`save_audio`, else a temporary file) for listen_audio.",
+            "inputSchema": {"type": "object", "properties": {
+                "prompt": {"type": "string", "description": "Shown on the page, e.g. \"Hum the chorus hook\"."},
+                "play_along": {"type": "boolean", "description": "Play the song in the player while recording. Default false."},
+                "from_section": {"type": "string", "description": "play_along: start the song at this section."},
+                "from": {"type": "number", "description": "play_along: start the song at this second."},
+                "bpm": {"type": "number", "description": "The tempo of the notes. Default: the song's with play_along, else guessed from the notes."},
+                "instrument": {"type": "string", "description": "What plays the melody in the sketch: a built-in sound or a catalog name (default ship_piano)."},
+                "title": {"type": "string", "description": "The sketch's title."},
+                "output": {"type": "string", "description": "Write the sketch to this .slt file (else it is returned)."},
+                "save_audio": {"type": "string", "description": "Keep the take as this .wav file."},
+                "overwrite": {"type": "boolean", "description": "Replace `output` or `save_audio` if they exist. Default false."},
+                "wait": {"type": "number", "description": "Seconds to wait for the take (5-600, default 150)."},
+                "use_last": {"type": "boolean", "description": "Do not ask again: write down the last take recorded on the page."}
+            }},
+            "annotations": {"readOnlyHint": false}
         },
         {
             "name": "export_song",
@@ -1419,11 +1659,20 @@ mod tests {
                 "player_status",
                 "render_song",
                 "game_music",
+                "listen_audio",
+                "record_melody",
                 "export_song",
                 "export_midi",
                 "import_midi"
             ]
         );
+    }
+
+    #[test]
+    fn test_song_tempo_is_read_from_the_top() {
+        assert_eq!(song_tempo("@salt 1\nbpm 104\nkey F minor\nsection a\n  bpm 90\nend"), Some(104.0));
+        assert_eq!(song_tempo("tempo 92.5\n"), Some(92.5));
+        assert_eq!(song_tempo("section a\n  bpm 90\nend"), None);
     }
 
     #[test]
@@ -1444,6 +1693,38 @@ mod tests {
         let reader = hound::WavReader::open(&out).unwrap();
         assert_eq!(reader.duration(), 2 * 44_100); // one 4/4 bar at 120 bpm, exact for a loop
         let _ = std::fs::remove_file(out);
+    }
+
+    #[test]
+    fn test_listen_audio_hears_a_render() {
+        let mut server = Server { player: None, url: None, game: None };
+        let dir = std::env::temp_dir().join(format!("salt_mcp_listen_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tune.wav");
+        let mut call = |name: &str, args: Value| {
+            server.handle(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap()
+                ["result"]
+                .clone()
+        };
+        let rendered = call(
+            "render_song",
+            json!({"source": "bpm 100\nsection a\n  flute qC5 E5 G5 E5 | hD5 hC5 |\nend_section", "output": wav.to_string_lossy(), "samples": false}),
+        );
+        assert_eq!(rendered["isError"], false, "{}", rendered);
+        let sketch = dir.join("tune.slt");
+        let heard = call(
+            "listen_audio",
+            json!({"path": wav.to_string_lossy(), "mode": "melody", "bpm": 100, "instrument": "flute", "output": sketch.to_string_lossy()}),
+        );
+        assert_eq!(heard["isError"], false, "{}", heard);
+        let text = std::fs::read_to_string(&sketch).unwrap();
+        assert!(text.contains("qC5 E5 G5 E5 | hD5 C5 |"), "{}", text);
+        // It does not write over a file, or write anything but .slt.
+        let again = call("listen_audio", json!({"path": wav.to_string_lossy(), "mode": "melody", "output": sketch.to_string_lossy()}));
+        assert_eq!(again["isError"], true, "{}", again);
+        let wrong = call("listen_audio", json!({"path": wav.to_string_lossy(), "output": dir.join("x.wav").to_string_lossy()}));
+        assert_eq!(wrong["isError"], true, "{}", wrong);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

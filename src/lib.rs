@@ -92,7 +92,8 @@
 //!   `.sf3` SoundFonts, Decent Sampler and Ableton Live presets, folders of samples).
 //! - [`reverb`], [`snes`] and [`effects`] (a line's chain: drive, crush, filters, and its
 //!   sends to the reverb and echo) are effects.
-//! - [`analysis`] describes how a song sounds, for writers who cannot hear it.
+//! - [`analysis`] describes how a song sounds, for writers who cannot hear it; [`listen`]
+//!   describes a recording and writes a salt sketch of it.
 //! - [`setup`] chooses and downloads sample libraries; [`score`] writes MusicXML;
 //!   [`upgrade`] moves songs to the current language version.
 
@@ -107,6 +108,7 @@ pub mod effects;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
 pub mod game;
+pub mod listen;
 pub mod midi;
 pub mod music;
 pub mod realtime;
