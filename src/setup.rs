@@ -173,20 +173,75 @@ pub fn garageband_folders() -> Vec<PathBuf> {
 }
 
 /// Folders searched for the user's own instruments: SFZ files, folders of samples
-/// and SoundFonts (macOS keeps SoundFonts in ~/Library/Audio/Sounds/Banks).
+/// and SoundFonts (macOS keeps SoundFonts in ~/Library/Audio/Sounds/Banks; Linux
+/// distributions install them in /usr/share/sounds/sf2 or /usr/share/soundfonts).
 pub fn own_folders() -> Vec<PathBuf> {
+    let home = home();
+    let mut folders = vec![
+        home.join("Music/Samples"),
+        home.join("Samples"),
+        home.join("Documents/soundfonts"),
+        home.join("Documents/SoundFonts"),
+        home.join("Library/Audio/Sounds/Banks"),
+    ];
+    if cfg!(target_os = "linux") {
+        folders.extend(
+            ["/usr/share/sounds/sf2", "/usr/share/soundfonts", "/usr/share/sounds/sfz", "/usr/local/share/soundfonts"].map(PathBuf::from),
+        );
+        folders.extend([home.join(".local/share/soundfonts"), home.join(".local/share/sounds/sf2"), home.join(".sfz")]);
+    }
+    if cfg!(windows) {
+        folders.push(PathBuf::from("C:/soundfonts"));
+    }
+    distinct(folders)
+}
+
+/// Each folder once (on a case-insensitive disk, ~/Documents/soundfonts and
+/// ~/Documents/SoundFonts are one folder).
+fn distinct(folders: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
-    [
-        home().join("Music/Samples"),
-        home().join("Samples"),
-        home().join("Documents/soundfonts"),
-        home().join("Documents/SoundFonts"),
-        home().join("Library/Audio/Sounds/Banks"),
-    ]
-    .into_iter()
-    // On a case-insensitive disk the two Documents spellings are one folder.
-    .filter(|p| seen.insert(crate::sampler::folder_identity(p)))
-    .collect()
+    folders.into_iter().filter(|p| seen.insert(crate::sampler::folder_identity(p))).collect()
+}
+
+/// Ableton Live's libraries: the User Library, installed Packs, and the Core Library
+/// inside the app. Salt plays the Sampler and Simpler presets in them.
+pub fn ableton_folders() -> Vec<PathBuf> {
+    let home = home();
+    let mut folders = Vec::new();
+    for base in [home.join("Music/Ableton"), home.join("Documents/Ableton")] {
+        folders.push(base.join("User Library"));
+        folders.push(base.join("Factory Packs"));
+    }
+    let installs: Vec<PathBuf> = if cfg!(windows) {
+        std::fs::read_dir("C:/ProgramData/Ableton").into_iter().flatten().flatten().map(|e| e.path().join("Resources")).collect()
+    } else {
+        std::fs::read_dir("/Applications")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("Ableton Live"))
+            .map(|e| e.path().join("Contents/App-Resources"))
+            .collect()
+    };
+    folders.extend(installs.into_iter().map(|r| r.join("Core Library")));
+    distinct(folders)
+}
+
+/// Where Decent Sampler libraries usually are (Pianobook's and others' free instruments).
+pub fn decent_sampler_folders() -> Vec<PathBuf> {
+    let home = home();
+    distinct(
+        [
+            "Documents/Decent Sampler",
+            "Documents/Decent Sampler Libraries",
+            "Music/Decent Sampler",
+            "Music/Decent Sampler Libraries",
+            "Documents/Pianobook",
+        ]
+        .into_iter()
+        .map(|f| home.join(f))
+        .collect(),
+    )
 }
 
 /// The saved choice: which sources to use ("logic", "garageband", a free library
@@ -218,7 +273,14 @@ pub fn samples_wanted() -> bool {
 
 /// Which source an instrument file comes from.
 pub fn source_of(path: &Path) -> &'static str {
-    let text = path.to_string_lossy();
+    let text = path.to_string_lossy().replace('\\', "/");
+    let ext = crate::soundfont::split(path).0.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "adv" || ext == "adg" || ableton_folders().iter().any(|f| path.starts_with(f)) {
+        return "ableton";
+    }
+    if ext == "dspreset" || decent_sampler_folders().iter().any(|f| path.starts_with(f)) {
+        return "decentsampler";
+    }
     if logic_folders().iter().any(|f| path.starts_with(f)) || text.contains("/Logic/") || text.contains("Logic Pro Library.bundle") {
         return "logic";
     }
@@ -366,9 +428,27 @@ pub fn status() -> String {
         let ships = if lib.ships { "may ship inside a game" } else { "rendered music only, never inside a game" };
         out.push_str(&format!("- {}: {}, free ({}; {}): {}. {}.\n", lib.id, lib.name, lib.license, ships, lib.covers, capitalize(&state)));
     }
+    let ableton = crate::sampler::instruments_in(&ableton_folders());
+    if !ableton.is_empty() {
+        out.push_str(&format!(
+            "- ableton: Ableton Live's libraries, {} Sampler and Simpler instruments, {}.\n    Live's synths (Wavetable, Operator, Drift) and Drum Racks run only inside Live.\n",
+            ableton.len(),
+            in_use("ableton")
+        ));
+    }
+    let decent = crate::sampler::instruments_in(&decent_sampler_folders());
+    if !decent.is_empty() {
+        out.push_str(&format!("- decentsampler: {} Decent Sampler instruments (.dspreset), {}.\n", decent.len(), in_use("decentsampler")));
+    }
     let own = scan(&own_folders(), &["sfz", "exs", "sf2", "sf3"]);
     if own.instruments > 0 {
-        out.push_str(&format!("- own: {} SFZ/EXS instruments and SoundFonts (.sf2) in ~/Music/Samples, ~/Samples, ~/Documents/soundfonts or ~/Library/Audio/Sounds/Banks, {}.\n", own.instruments, in_use("own")));
+        let folders: Vec<String> = own_folders().iter().filter(|f| f.is_dir()).map(|f| tilde(f)).collect();
+        out.push_str(&format!(
+            "- own: {} SFZ/EXS instruments and SoundFonts (.sf2) in {}, {}.\n",
+            own.instruments,
+            folders.join(", "),
+            in_use("own")
+        ));
     } else {
         out.push_str("- own: put your own .sfz instruments, SoundFonts (.sf2) or folders of samples named by note (\"Piano C4.wav\"), in ~/Music/Samples or ~/Documents/soundfonts.\n");
     }
@@ -381,7 +461,10 @@ pub fn status() -> String {
 /// Save which sources to use. Unknown names are an error; sources that are not
 /// installed are allowed (they are being downloaded, or will be).
 pub fn choose(sources: &[String]) -> Result<String, String> {
-    let known: Vec<&str> = ["logic", "garageband", "own", "builtin"].into_iter().chain(FREE_LIBRARIES.iter().map(|l| l.id)).collect();
+    let known: Vec<&str> = ["logic", "garageband", "ableton", "decentsampler", "own", "builtin"]
+        .into_iter()
+        .chain(FREE_LIBRARIES.iter().map(|l| l.id))
+        .collect();
     if sources.is_empty() {
         return Err(format!("Name at least one source: {}", known.join(", ")));
     }
@@ -562,6 +645,12 @@ mod tests {
         assert!(ships(&samples_root().join("shippable/MuseScore_General/MuseScore_General.sf3")));
         assert!(!ships(Path::new("/Library/Application Support/Logic/Sampler Instruments/08 Guitars/Vintage Strat.exs")));
         assert!(!ships(&samples_root().join("Sonatina/Celeste.sfz")));
+        // Other samplers' presets, wherever they are; Windows paths too.
+        assert_eq!(source_of(Path::new("/Users/someone/Music/Samples/Felt Piano/Felt Piano.dspreset")), "decentsampler");
+        assert_eq!(source_of(Path::new("/Users/someone/Music/Ableton/User Library/Presets/Instruments/Simpler/Pad.adv")), "ableton");
+        assert_eq!(source_of(&home().join("Music/Ableton/Factory Packs/Grand Piano/Samples/C3.wav")), "ableton");
+        assert!(!ships(Path::new("/Users/someone/Music/Samples/Felt Piano/Felt Piano.dspreset")));
+        assert_eq!(source_of(Path::new(r"C:\Users\someone\Music\salt-samples\VSCO-2-CE\Harp.sfz")), "vsco");
     }
 
     #[test]

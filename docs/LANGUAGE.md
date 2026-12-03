@@ -258,6 +258,12 @@ end
   by name or part of one, `Font.sf2#0:46` by bank and program, or the first preset without `#`.
   `salt-lang instruments Font.sf2` lists a SoundFont's presets. Its key and velocity ranges,
   root keys, tuning, loops, volume and release are used; its filters, modulators and effects are not;
+- a Decent Sampler preset (`.dspreset`), such as Pianobook's free instruments. Its samples' keys,
+  velocities, root notes, tuning, volume, loops and release are used; its effects and controls are not;
+- an Ableton Live Sampler or Simpler preset (`.adv`), or an Instrument Rack holding them (`.adg`).
+  Salt finds the samples in the preset's Pack, the User Library or the Core Library, and uses their
+  key and velocity zones, root keys, detune, volume and sustain loops. Drum Racks and Live's synths
+  (Wavetable, Operator, Drift) are not samplers and do not load;
 - a folder of samples named by note (`Piano C4.wav`, `60.wav`);
 - a single audio file.
 
@@ -273,9 +279,9 @@ and your own `~/.config/salt/catalog.json`) stands for its path, built-in fallba
 `highpass`, `reverb`, `delay`) start every line of that instrument, so the lines themselves hold
 only music. A catalog name that is not installed is an error.
 
-**Audio formats.** WAV, AIFF and uncompressed CAF are read directly, and `.sf3` SoundFonts are
-decoded by salt itself on every platform. On macOS, other compressed files (ALAC CAF, AAC, MP3,
-FLAC) are decoded a slice at a time through AudioToolbox, so Logic 11's Studio instruments, which
+**Audio formats.** WAV, AIFF, uncompressed CAF, FLAC and Ogg Vorbis are read by salt itself on every
+platform, as are `.sf3` SoundFonts. On macOS, other compressed files (ALAC CAF, AAC, MP3) are
+decoded a slice at a time through AudioToolbox, so Logic 11's Studio instruments, which
 keep hours of ALAC in one file, read only the notes a song plays; `afconvert` is the fallback.
 Logic's Studio Bass lays each string out an octave or more from its pitch: salt measures each
 string's block and moves it to where it sounds, and leaves out the attack-only layers, slides,
