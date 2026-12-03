@@ -89,7 +89,9 @@
 //!   renders it offline.
 //! - [`scanner`], [`parser`], [`chunk`], [`vm`] and [`error`] are the compiler.
 //! - [`sampler`] and [`soundfont`] load sampled instruments (EXS, SFZ, `.sf2` and `.sf3`
-//!   SoundFonts, folders of samples); [`reverb`] and [`snes`] are effects.
+//!   SoundFonts, folders of samples).
+//! - [`reverb`], [`snes`] and [`effects`] (a line's chain: drive, crush, filters, and its
+//!   sends to the reverb and echo) are effects.
 //! - [`analysis`] describes how a song sounds, for writers who cannot hear it.
 //! - [`setup`] chooses and downloads sample libraries; [`score`] writes MusicXML;
 //!   [`upgrade`] moves songs to the current language version.
@@ -99,6 +101,7 @@
 // The engine: what games and tools build on.
 pub mod analysis;
 pub mod driver;
+pub mod effects;
 // The C library for Unity, Godot and other engines (a web page uses `wasm` instead).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;

@@ -269,9 +269,11 @@ pub struct NoteEvent {
     pub release: Option<f32>,
     /// Intensity layer (`layer N`): 0 always plays; a game brings in higher layers.
     pub layer: u8,
-    /// Amp distortion for the whole line (`drive N`), 0 for none.
-    pub drive: f32,
-    /// The SNES sound chip's character (`snes N`), 0 for none, 1 for all of it.
+    /// The line's effects: inserts in the order written (`drive`, `crush`, `lowpass`...)
+    /// run on the line's notes mixed together, then its sends (`reverb`, `delay`).
+    pub effects: Arc<crate::effects::Effects>,
+    /// The SNES sound chip's character on each note (`snes N` first on a line, or for
+    /// the whole song), 0 for none, 1 for all of it.
     pub snes: f32,
     /// Stereo position, -1 (left) to 1 (right); None places the instrument
     /// where it sits in an orchestra or band.
@@ -484,6 +486,8 @@ pub struct Section {
     pub instrument_lines: HashMap<String, Vec<u64>>,
     /// Bars a drum pattern was written over (silent bars included), by instrument and line.
     pub pattern_bars: HashMap<(String, u64), usize>,
+    /// A drum line's own settings (`snare volume 0.8 reverb 0.5 "..."`), by instrument and line.
+    pub hit_lines: HashMap<(String, u64), HitLine>,
     /// Beats the notes and rests of this line were written over.
     pub written_beats: f64,
     pub notes: Vec<NoteEvent>,
@@ -512,6 +516,7 @@ impl Section {
             instrument_layers: HashMap::new(),
             instrument_lines: HashMap::new(),
             pattern_bars: HashMap::new(),
+            hit_lines: HashMap::new(),
             written_beats: 0.0,
             notes: Vec::new(),
             loop_amount: 1,
@@ -573,22 +578,39 @@ pub enum HitSound {
     Rendered(Arc<Vec<f32>>),
 }
 
+impl HitSound {
+    /// Which recording or rendered sound this is (the same for every hit of it).
+    fn identity(&self) -> usize {
+        match self {
+            HitSound::Recorded(audio, _) => Arc::as_ptr(audio) as usize,
+            HitSound::Rendered(audio) => Arc::as_ptr(audio) as usize,
+        }
+    }
+
+    /// The sound at `sample_rate`.
+    fn render(&self, sample_rate: u32) -> Vec<f32> {
+        match self {
+            HitSound::Recorded(audio, rate) => {
+                let mut hit = Vec::new();
+                mix_hit(&mut hit, 0, audio, *rate, sample_rate, 1.0);
+                hit
+            }
+            HitSound::Rendered(audio) => audio.to_vec(),
+        }
+    }
+}
+
 /// One sound a song plays (see [`MusicEngine::plan`]). Times are seconds from the start
 /// of the arrangement; `track` is the instrument line's name or the drum's.
 #[derive(Clone)]
 pub enum Played {
-    Hit {
-        at: f64,
-        track: String,
-        sound: HitSound,
-        gain: f32,
-        left: f32,
-        right: f32,
-    },
+    /// A drum hit (already through its line's effects), with what it sends to the
+    /// reverb and echo.
+    Hit { at: f64, track: String, sound: HitSound, gain: f32, left: f32, right: f32, sends: crate::effects::Sends },
     /// A note held `held` seconds, skipping `offset` seconds of its attack (legato),
     /// sliding through `glide` (seconds from its start, frequency), swelling from one
-    /// gain to another; on a driven `line` (id, line start) it is mixed with the line's
-    /// other notes and put through the amp at the line's end.
+    /// gain to another; on a `line` with effects (id, line start) it is mixed with the
+    /// line's other notes and put through the effects at the line's end.
     Note {
         at: f64,
         held: f64,
@@ -601,15 +623,60 @@ pub enum Played {
         right: f32,
         track: String,
     },
-    /// The end of a driven line.
-    Line {
-        id: usize,
-        start: f64,
-        drive: f32,
-        left: f32,
-        right: f32,
-        track: String,
-    },
+    /// The end of a line with effects: its notes, mixed, go through `effects`.
+    Line { id: usize, start: f64, effects: Arc<crate::effects::Effects>, left: f32, right: f32, track: String },
+}
+
+impl Played {
+    /// What it sends to the reverb and the echo.
+    pub fn sends(&self) -> crate::effects::Sends {
+        match self {
+            Played::Hit { sends, .. } => *sends,
+            Played::Note { note, .. } => note.effects.sends(),
+            Played::Line { effects, .. } => effects.sends(),
+        }
+    }
+}
+
+/// A drum line's own settings: `snare volume 0.7 pan 0.2 crush 0.4 reverb 0.5 "..."`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitLine {
+    pub volume: f32,
+    /// None: where the drum usually sits.
+    pub pan: Option<f32>,
+    pub effects: Arc<crate::effects::Effects>,
+}
+
+impl Default for HitLine {
+    fn default() -> Self {
+        HitLine { volume: 1.0, pan: None, effects: Default::default() }
+    }
+}
+
+/// Where a song's sends go: one hall (or recorded room) and one echo, each fed by what
+/// every line sends it.
+#[derive(Debug, Clone, Copy)]
+pub struct Routing {
+    /// The hall's (or room's) amount, 0 for none.
+    pub hall: f32,
+    /// What a line without its own `reverb` sends.
+    pub default: f32,
+    /// Some line sends its own amount. If not, the hall runs over the whole mix, as it
+    /// always has.
+    pub custom: bool,
+    /// The echo's length (one beat at the song's opening tempo), when a line uses `delay`.
+    pub echo_beat: Option<f64>,
+}
+
+impl Routing {
+    /// How much of a line to put on the hall's bus (the hall then plays it at its own level).
+    pub fn reverb_gain(&self, sends: crate::effects::Sends) -> f32 {
+        if self.hall > 0.0 {
+            sends.reverb.unwrap_or(self.default) / self.hall
+        } else {
+            0.0
+        }
+    }
 }
 
 /// What a song plays, in order, and where its kicks fall (for ducking).
@@ -895,6 +962,13 @@ impl MusicEngine {
         }
     }
 
+    /// The settings of the drum line on source `line` (its volume, pan and effects).
+    pub fn set_hit_line(&mut self, instrument: &str, line: u64, settings: &HitLine) {
+        if let Some(section) = self.current_mut() {
+            section.hit_lines.entry((instrument.to_string(), line)).or_insert_with(|| settings.clone());
+        }
+    }
+
     /// A drum pattern on source `line` was written over `bars` bars.
     pub fn set_pattern_bars(&mut self, instrument: &str, line: u64, bars: usize) {
         if let Some(section) = self.current_mut() {
@@ -1016,12 +1090,51 @@ impl MusicEngine {
         self.layout(name).map(|l| l.members).unwrap_or_default()
     }
 
-    /// The song's space: its recorded room if it has one, else the generated hall.
-    fn add_space(&self, left: &mut [f32], right: &mut [f32], amount: f32, sample_rate: u32) {
-        match &self.room {
-            Some(room) => crate::reverb::room_reverb(left, right, amount, room, sample_rate),
-            None => crate::reverb::hall(left, right, amount, sample_rate),
+    /// The song's space: its recorded room if it has one, else the generated hall. Fed
+    /// by `send` (what the lines send it), or by the whole mix when that is None.
+    fn add_space(&self, send: Option<&[f32]>, left: &mut [f32], right: &mut [f32], amount: f32, sample_rate: u32) {
+        match (&self.room, send) {
+            (Some(room), None) => crate::reverb::room_reverb(left, right, amount, room, sample_rate),
+            (None, None) => crate::reverb::hall(left, right, amount, sample_rate),
+            (Some(room), Some(send)) => crate::reverb::room_from(send, left, right, amount, room, sample_rate),
+            (None, Some(send)) => crate::reverb::hall_from(send, left, right, amount, sample_rate),
         }
+    }
+
+    /// What a line without its own `reverb` sends to the hall: the song's `reverb`
+    /// (a `room` with no amount gets a natural 0.4).
+    pub fn default_reverb(&self) -> f32 {
+        if self.reverb > 0.0 {
+            self.reverb
+        } else if self.room.is_some() {
+            0.4
+        } else {
+            0.0
+        }
+    }
+
+    /// Where the song's sends go (see [`Routing`]). The whole song decides it, so a part
+    /// rendered alone (a game's stem) uses the same hall and echo as the full mix.
+    pub fn routing(&self) -> Routing {
+        let default = self.default_reverb();
+        let mut hall = default;
+        let (mut custom, mut echo) = (false, false);
+        let lines = self.sections.values().flat_map(|section| {
+            section.notes.iter().map(|n| n.effects.sends()).chain(section.hit_lines.values().map(|h| h.effects.sends()))
+        });
+        for sends in lines {
+            if let Some(r) = sends.reverb {
+                custom |= r != default;
+                // With no song-wide reverb, the hall is as big as the most any line sends.
+                if default <= 0.0 {
+                    hall = hall.max(r);
+                }
+            }
+            echo |= sends.delay > 0.0;
+        }
+        // The echo keeps the tempo the song opens with.
+        let bpm = self.arrangement().first().and_then(|name| self.layout(name)).map_or(self.bpm, |l| l.bpm);
+        Routing { hall, default, custom: custom && hall > 0.0, echo_beat: echo.then(|| 60.0 / bpm.max(1.0)) }
     }
 
     /// Timing of a section as it plays (with its instrument lines).
@@ -1063,6 +1176,7 @@ impl MusicEngine {
         let mut timeline = Vec::new();
         let mut drum_cache: HashMap<String, Option<Arc<Vec<f32>>>> = HashMap::new();
         let mut snes_hits: HashMap<usize, Arc<Vec<f32>>> = HashMap::new();
+        let mut chained_hits: HashMap<(usize, usize), Arc<Vec<f32>>> = HashMap::new();
         let mut lines = 0usize;
         let mut t = 0.0;
 
@@ -1098,6 +1212,15 @@ impl MusicEngine {
                         }
                         let gains = member.instrument_gains.get(instrument);
                         let hit_layers = member.instrument_layers.get(instrument);
+                        // The drum line's own settings (volume, pan, effects), if it has any.
+                        let source_lines = member.instrument_lines.get(instrument);
+                        let line_settings = |k: usize| {
+                            if member.hit_lines.is_empty() {
+                                return None;
+                            }
+                            let line = *source_lines?.get(k)?;
+                            member.hit_lines.get(&(instrument.clone(), line))
+                        };
                         let periods = drum_hit_bars(member, instrument);
                         for (k, &(beat, division)) in member.instrument_events[instrument].iter().enumerate() {
                             let pattern_beats = periods[k] as f64 * layout.beats_per_bar;
@@ -1127,9 +1250,10 @@ impl MusicEngine {
                                 // Recorded kits: an accent is a harder hit and a ghost a softer
                                 // one, cycling through the recorded variations (no "machine gun").
                                 let chosen = layers.and_then(|l| pick_drum_layer(l, gain, instrument, &mut hit_counter));
-                                let (gl, gr) = pan_gains(drum_pan(instrument));
-                                match (chosen, &sound) {
-                                    _ if !audible => {}
+                                let settings = line_settings(k);
+                                let (gl, gr) = pan_gains(settings.and_then(|s| s.pan).unwrap_or_else(|| drum_pan(instrument)));
+                                let hit = match (chosen, &sound) {
+                                    _ if !audible => None,
                                     (Some((audio, rate, layer_gain)), _) if self.snes > 0.0 => {
                                         // Through the SNES chip once per recorded hit, then reused.
                                         let key = Arc::as_ptr(&audio) as usize;
@@ -1141,36 +1265,35 @@ impl MusicEngine {
                                                 Arc::new(crate::snes::process(&hit, sample_rate, self.snes))
                                             })
                                             .clone();
-                                        played.push(Played::Hit {
-                                            at,
-                                            track: instrument.clone(),
-                                            sound: HitSound::Rendered(chip),
-                                            gain: layer_gain * feel,
-                                            left: gl,
-                                            right: gr,
-                                        });
+                                        Some((HitSound::Rendered(chip), layer_gain * feel))
                                     }
-                                    (Some((audio, rate, layer_gain)), _) => {
-                                        played.push(Played::Hit {
-                                            at,
-                                            track: instrument.clone(),
-                                            sound: HitSound::Recorded(audio, rate),
-                                            gain: layer_gain * feel,
-                                            left: gl,
-                                            right: gr,
-                                        });
-                                    }
-                                    (None, Some(sound)) => {
-                                        played.push(Played::Hit {
-                                            at,
-                                            track: instrument.clone(),
-                                            sound: HitSound::Rendered(sound.clone()),
-                                            gain: gain * feel,
-                                            left: gl,
-                                            right: gr,
-                                        });
-                                    }
-                                    (None, None) => {}
+                                    (Some((audio, rate, layer_gain)), _) => Some((HitSound::Recorded(audio, rate), layer_gain * feel)),
+                                    (None, Some(sound)) => Some((HitSound::Rendered(sound.clone()), gain * feel)),
+                                    (None, None) => None,
+                                };
+                                if let Some((sound, hit_gain)) = hit {
+                                    // The line's effects, once per recorded sound and reused.
+                                    let sound = match settings.filter(|s| !s.effects.chain.is_empty()) {
+                                        Some(s) => {
+                                            let key = (sound.identity(), Arc::as_ptr(&s.effects) as usize);
+                                            let done = chained_hits.entry(key).or_insert_with(|| {
+                                                let mut hit = sound.render(sample_rate);
+                                                crate::effects::apply_chain(&mut hit, &s.effects.chain, sample_rate);
+                                                Arc::new(hit)
+                                            });
+                                            HitSound::Rendered(done.clone())
+                                        }
+                                        None => sound,
+                                    };
+                                    played.push(Played::Hit {
+                                        at,
+                                        track: instrument.clone(),
+                                        sound,
+                                        gain: hit_gain * settings.map_or(1.0, |s| s.volume),
+                                        left: gl,
+                                        right: gr,
+                                        sends: settings.map(|s| s.effects.sends()).unwrap_or_default(),
+                                    });
                                 }
                                 if instrument == "kick" && ducks {
                                     kicks.push(at);
@@ -1179,11 +1302,12 @@ impl MusicEngine {
                             }
                         }
                     }
-                    // Notes. A line with `drive` is mixed on its own first, then put
-                    // through the amp as a whole (chords distort together, as on a guitar).
+                    // Notes. A line with effects (`drive`, `crush`, `lowpass`...) is mixed on its
+                    // own first, then put through them as a whole (chords distort together, as
+                    // on a guitar).
                     let track = member.label.clone().unwrap_or_else(|| "notes".to_string());
-                    let drive = member.notes.iter().map(|n| n.drive).fold(0.0f32, f32::max);
-                    let line = (drive > 0.0).then(|| {
+                    let effects = member.notes.iter().find(|n| !n.effects.chain.is_empty()).map(|n| n.effects.clone());
+                    let line = effects.is_some().then(|| {
                         lines += 1;
                         (lines, iteration_start)
                     });
@@ -1233,10 +1357,10 @@ impl MusicEngine {
                         let (left, right) = pan_gains(note.pan.unwrap_or_else(|| auto_pan(&note, member.label.as_deref())));
                         played.push(Played::Note { at, held, offset, note, glide, swell, line, left, right, track: track.clone() });
                     }
-                    if let Some((id, start)) = line {
+                    if let (Some((id, start)), Some(effects)) = (line, effects) {
                         let first = &member.notes[0];
                         let (left, right) = pan_gains(first.pan.unwrap_or_else(|| auto_pan(first, member.label.as_deref())));
-                        played.push(Played::Line { id, start, drive, left, right, track: track.clone() });
+                        played.push(Played::Line { id, start, effects, left, right, track: track.clone() });
                     }
                 }
             }
@@ -1271,6 +1395,20 @@ impl MusicEngine {
         let mut music_r: Vec<f32> = Vec::new();
         let Plan { played, kicks: kick_times, timeline, seconds: t } = self.plan(sample_rate, options);
         let note_count = played.iter().filter(|p| matches!(p, Played::Note { .. })).count();
+        let routing = self.routing();
+        // What the lines send to the hall and the echo (mono; the drums and the music
+        // apart, so each can follow its bus's compressor or duck). Empty when unused.
+        let (mut drums_hall, mut music_hall, mut drums_echo, mut music_echo): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = Default::default();
+        let send = |item: &Played, hall: &mut Vec<f32>, echo: &mut Vec<f32>, index: usize, audio: &[f32], gain: f32| {
+            let sends = item.sends();
+            let reverb = if routing.custom { routing.reverb_gain(sends) } else { 0.0 };
+            if reverb > 0.0 {
+                mix_into(hall, index, audio, gain * reverb);
+            }
+            if sends.delay > 0.0 && routing.echo_beat.is_some() {
+                mix_into(echo, index, audio, gain * sends.delay);
+            }
+        };
         let mut line_buffers: HashMap<usize, Vec<f32>> = HashMap::new();
         let mut chip = crate::snes::Cache::default();
         for item in &played {
@@ -1282,10 +1420,15 @@ impl MusicEngine {
                         HitSound::Recorded(audio, rate) => {
                             mix_hit(&mut drums, index, audio, *rate, sample_rate, gain * left);
                             mix_hit(&mut drums_r, index, audio, *rate, sample_rate, gain * right);
+                            if routing.custom || routing.echo_beat.is_some() {
+                                let hit = sound.render(sample_rate);
+                                send(item, &mut drums_hall, &mut drums_echo, index, &hit, gain * 0.5 * (left + right));
+                            }
                         }
-                        HitSound::Rendered(sound) => {
-                            mix_into(&mut drums, index, sound, gain * left);
-                            mix_into(&mut drums_r, index, sound, gain * right);
+                        HitSound::Rendered(audio) => {
+                            mix_into(&mut drums, index, audio, gain * left);
+                            mix_into(&mut drums_r, index, audio, gain * right);
+                            send(item, &mut drums_hall, &mut drums_echo, index, audio, gain * 0.5 * (left + right));
                         }
                     }
                     drum_time += drum_clock.elapsed();
@@ -1307,18 +1450,21 @@ impl MusicEngine {
                             mix_into(line_buffers.entry(*id).or_default(), offset, voice, 1.0);
                         }
                         None => {
-                            mix_into(&mut music, (at * sr).round() as usize, voice, *left);
-                            mix_into(&mut music_r, (at * sr).round() as usize, voice, *right);
+                            let index = (at * sr).round() as usize;
+                            mix_into(&mut music, index, voice, *left);
+                            mix_into(&mut music_r, index, voice, *right);
+                            send(item, &mut music_hall, &mut music_echo, index, voice, 0.5 * (left + right));
                         }
                     }
                     note_time += note_clock.elapsed();
                 }
-                Played::Line { id, start, drive, left, right, .. } => {
+                Played::Line { id, start, effects, left, right, .. } => {
                     if let Some(mut line_buffer) = line_buffers.remove(id).filter(|b| !b.is_empty()) {
-                        amp(&mut line_buffer, *drive, sample_rate);
+                        crate::effects::apply_chain(&mut line_buffer, &effects.chain, sample_rate);
                         let line_start = (start * sr).round() as usize;
                         mix_into(&mut music, line_start, &line_buffer, *left);
                         mix_into(&mut music_r, line_start, &line_buffer, *right);
+                        send(item, &mut music_hall, &mut music_echo, line_start, &line_buffer, 0.5 * (left + right));
                     }
                 }
             }
@@ -1326,11 +1472,24 @@ impl MusicEngine {
 
         let mix_clock = Clock::now();
         // Glue the kit together (both sides as one), then let the music duck under each kick.
-        let drum_bus = compress_stereo(&mut drums, &mut drums_r, sample_rate);
+        // What the drums and the music send follows their bus.
+        let drum_bus = compress_stereo(&mut drums, &mut drums_r, &mut [&mut drums_hall, &mut drums_echo], sample_rate);
         if self.sidechain > 0.0 {
             duck(&mut music, &kick_times, self.sidechain, sample_rate);
             duck(&mut music_r, &kick_times, self.sidechain, sample_rate);
+            duck(&mut music_hall, &kick_times, self.sidechain, sample_rate);
+            duck(&mut music_echo, &kick_times, self.sidechain, sample_rate);
         }
+        let sum = |mut a: Vec<f32>, b: Vec<f32>| {
+            if a.len() < b.len() {
+                a.resize(b.len(), 0.0);
+            }
+            a.iter_mut().zip(b.iter()).for_each(|(x, y)| *x += y);
+            a
+        };
+        // Sent to the hall: None runs it over the whole mix (every line sends the same).
+        let hall_send = routing.custom.then(|| sum(music_hall, drums_hall));
+        let echo_send = routing.echo_beat.map(|beat| (beat, sum(music_echo, drums_echo)));
         let length = music.len().max(music_r.len()).max(drums.len()).max(drums_r.len());
         let mut left = music;
         let mut right = music_r;
@@ -1347,14 +1506,15 @@ impl MusicEngine {
         drop(drums_r);
 
         // A `room` with no `reverb` amount gets a natural one.
-        let reverb = if self.reverb > 0.0 {
-            self.reverb
-        } else if self.room.is_some() {
-            0.4
-        } else {
-            0.0
-        };
+        let reverb = routing.hall;
         let arrangement_len = (t * sr).round() as usize;
+        // The echoes (stereo, ringing past the end), added after the hall: they stay dry.
+        let echoes = echo_send.map(|(beat, send)| {
+            let length = left.len().max(arrangement_len) + (sr * crate::effects::Echo::tail_seconds(beat)) as usize;
+            let (mut l, mut r) = (vec![0.0f32; length], vec![0.0f32; length]);
+            crate::effects::Echo::new(beat, sample_rate).process(&send, &mut l, &mut r);
+            (l, r)
+        });
         let (mut out_left, mut out_right) = if seamless_loop && arrangement_len > 0 {
             // Fold everything past the end back onto the start.
             let wrap = |channel: &[f32]| {
@@ -1365,27 +1525,42 @@ impl MusicEngine {
                 wrapped
             };
             let (wl, wr) = (wrap(&left), wrap(&right));
-            if reverb > 0.0 {
+            let (mut out_l, mut out_r) = if reverb > 0.0 {
                 // Run the hall over two copies and keep the second, so the
                 // tail of the end is already present at the start.
-                let mut twice_l = wl.clone();
-                twice_l.extend_from_slice(&wl);
-                let mut twice_r = wr.clone();
-                twice_r.extend_from_slice(&wr);
-                self.add_space(&mut twice_l, &mut twice_r, reverb, sample_rate);
+                let twice = |w: &[f32]| [w, w].concat();
+                let (mut twice_l, mut twice_r) = (twice(&wl), twice(&wr));
+                let send = hall_send.as_deref().map(|s| twice(&wrap(s)));
+                self.add_space(send.as_deref(), &mut twice_l, &mut twice_r, reverb, sample_rate);
                 (twice_l[arrangement_len..].to_vec(), twice_r[arrangement_len..].to_vec())
             } else {
                 (wl, wr)
+            };
+            if let Some((l, r)) = &echoes {
+                out_l.iter_mut().zip(wrap(l)).for_each(|(o, e)| *o += e);
+                out_r.iter_mut().zip(wrap(r)).for_each(|(o, e)| *o += e);
             }
+            (out_l, out_r)
         } else {
             let mut length = left.len().max(arrangement_len);
             if reverb > 0.0 {
                 length += (sr * crate::reverb::tail_for(reverb, self.room.as_deref())) as usize;
             }
+            if let Some((l, _)) = &echoes {
+                length = length.max(l.len());
+            }
             left.resize(length, 0.0);
             right.resize(length, 0.0);
             if reverb > 0.0 {
-                self.add_space(&mut left, &mut right, reverb, sample_rate);
+                let send = hall_send.map(|mut s| {
+                    s.resize(length, 0.0);
+                    s
+                });
+                self.add_space(send.as_deref(), &mut left, &mut right, reverb, sample_rate);
+            }
+            if let Some((l, r)) = &echoes {
+                left.iter_mut().zip(l).for_each(|(o, e)| *o += e);
+                right.iter_mut().zip(r).for_each(|(o, e)| *o += e);
             }
             // Trim both sides to where the last sound in either fades out.
             let last = left.iter().zip(right.iter()).rposition(|(l, r)| l.abs() > 1e-4 || r.abs() > 1e-4).unwrap_or(0);
@@ -2245,7 +2420,8 @@ fn pick_drum_layer(
 /// with make-up gain so the peak level is kept.
 /// The drum-bus compressor on both channels at once (one gain for both, so the
 /// kit does not lean left or right when it compresses).
-pub(crate) fn compress_stereo(left: &mut [f32], right: &mut [f32], sample_rate: u32) -> (f32, f32) {
+/// `follow` (what the drums send to the hall and the echo) gets the same gain.
+pub(crate) fn compress_stereo(left: &mut [f32], right: &mut [f32], follow: &mut [&mut Vec<f32>], sample_rate: u32) -> (f32, f32) {
     let n = left.len().max(right.len());
     let at = |b: &[f32], i: usize| b.get(i).copied().unwrap_or(0.0);
     let peak = (0..n).fold(0.0f32, |m, i| m.max(at(left, i).abs()).max(at(right, i).abs()));
@@ -2272,9 +2448,15 @@ pub(crate) fn compress_stereo(left: &mut [f32], right: &mut [f32], sample_rate: 
             *s *= gain;
             out_peak = out_peak.max(s.abs());
         }
+        for f in follow.iter_mut() {
+            if let Some(s) = f.get_mut(i) {
+                *s *= gain;
+            }
+        }
     }
     let makeup = if out_peak > 1e-6 { peak / out_peak } else { 1.0 };
     left.iter_mut().chain(right.iter_mut()).for_each(|s| *s *= makeup);
+    follow.iter_mut().for_each(|f| f.iter_mut().for_each(|s| *s *= makeup));
     (threshold, makeup)
 }
 
@@ -2629,7 +2811,7 @@ mod tests {
             attack: None,
             release: None,
             layer: 0,
-            drive: 0.0,
+            effects: Default::default(),
             snes: 0.0,
             pan: None,
         });
@@ -2656,7 +2838,7 @@ mod tests {
             attack: None,
             release: None,
             layer: 0,
-            drive: 0.0,
+            effects: Default::default(),
             snes: 0.0,
             pan: None,
         });
@@ -2761,7 +2943,7 @@ mod tests {
                 attack: None,
                 release: None,
                 layer: 0,
-                drive: 0.0,
+                effects: Default::default(),
                 snes: 0.0,
                 pan: None,
             };
@@ -2809,7 +2991,7 @@ mod tests {
                 attack: None,
                 release: None,
                 layer: 0,
-                drive: 0.0,
+                effects: Default::default(),
                 snes: 0.0,
                 pan: None,
             };
@@ -2845,7 +3027,7 @@ mod tests {
             attack: None,
             release: None,
             layer: 0,
-            drive: 0.0,
+            effects: Default::default(),
             snes: 0.0,
             pan: None,
         });
@@ -2886,7 +3068,7 @@ mod tests {
                     attack: None,
                     release: None,
                     layer: 0,
-                    drive: 0.0,
+                    effects: Default::default(),
                     snes: 0.0,
                     pan: None,
                 });
@@ -2916,7 +3098,7 @@ mod tests {
                 attack: None,
                 release: None,
                 layer: 0,
-                drive: 0.0,
+                effects: Default::default(),
                 snes: 0.0,
                 pan: None,
             });
@@ -2933,7 +3115,7 @@ mod tests {
                 attack: None,
                 release: None,
                 layer: 0,
-                drive: 0.0,
+                effects: Default::default(),
                 snes: 0.0,
                 pan: None,
             });
@@ -2991,7 +3173,7 @@ mod tests {
             attack: None,
             release: None,
             layer: 0,
-            drive: 0.0,
+            effects: Default::default(),
             snes: 0.0,
             pan: None,
         };
@@ -3052,5 +3234,74 @@ mod tests {
         );
         assert_eq!(times_of(&engine, "kick"), vec![0.0, 1.75]);
         assert_eq!(times_of(&engine, "piano"), vec![0.0, 0.5, 1.0, 1.5, 1.75, 2.25, 2.75, 3.25]);
+    }
+
+    /// Energy from `from` seconds on (both sides).
+    fn tail_energy(song: &RenderedSong, from: f64) -> f64 {
+        let start = ((from * song.sample_rate as f64) as usize).min(song.left.len());
+        song.left[start..].iter().chain(&song.right[start..]).map(|x| (*x as f64).powi(2)).sum()
+    }
+
+    fn raw_render(source: &str) -> RenderedSong {
+        let compiled = crate::driver::compile_with(source, None, false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        compiled.song.render_with(22_050, &RenderOptions { normalize: false, ..RenderOptions::default() })
+    }
+
+    #[test]
+    fn test_a_dry_line_stays_dry_in_a_wet_song() {
+        // One short note; the hall rings on after it unless the line sends nothing.
+        let wet = raw_render("@salt 1\nreverb 0.6\nsection a\n  sine sA4 s_ s_ s_ q_ h_ |\nend\nplay a\n");
+        let dry = raw_render("@salt 1\nreverb 0.6\nsection a\n  sine reverb 0 sA4 s_ s_ s_ q_ h_ |\nend\nplay a\n");
+        // A sixteenth at 120 bpm lasts 0.125 s; by 0.6 s its release is over.
+        let (wet_tail, dry_tail) = (tail_energy(&wet, 0.6), tail_energy(&dry, 0.6));
+        assert!(wet_tail > 1e-3, "the hall rings: {}", wet_tail);
+        assert!(dry_tail < wet_tail * 1e-3, "the dry line has no tail: {} vs {}", dry_tail, wet_tail);
+        // Two lines, one wet and one dry, in a song with no reverb of its own: only the
+        // wet one reaches the hall. Its pitch is all there is after the notes stop.
+        let mixed = raw_render("@salt 1\nsection a\n  sine reverb 0.7 sA5 s_ s_ s_ q_ h_ |\n  bass sA1 s_ s_ s_ q_ h_ |\nend\nplay a\n");
+        let alone = raw_render("@salt 1\nsection a\n  sine reverb 0.7 sA5 s_ s_ s_ q_ h_ |\nend\nplay a\n");
+        let from = (0.6 * 22_050.0) as usize;
+        let worst = mixed.left[from..].iter().zip(&alone.left[from..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(tail_energy(&alone, 0.6) > 1e-4, "the wet line rings");
+        assert!(worst < 1e-3, "the bass adds nothing to the hall: {}", worst);
+    }
+
+    #[test]
+    fn test_the_chain_order_changes_the_sound_and_the_echo_repeats() {
+        let render =
+            |settings: &str| raw_render(&format!("@salt 1\nsection a\n  guitar {} e1 & 5 e1 & 5 q_ h_ |\nend\nplay a\n", settings));
+        let (a, b) = (render("crush 0.6 drive 0.7"), render("drive 0.7 crush 0.6"));
+        let difference: f64 = a.left.iter().zip(&b.left).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+        assert!(difference > 1e-3, "crush then drive is not drive then crush: {}", difference);
+        let filtered = render("lowpass 300");
+        let plain = render("");
+        assert!(tail_energy(&filtered, 0.0) < tail_energy(&plain, 0.0), "a low-pass takes energy away");
+        // An echo: one beat (0.5 s) after a short note, the note comes back.
+        let echo = raw_render("@salt 1\nsection a\n  sine delay 0.5 sA4 s_ s_ s_ q_ h_ | w_ |\nend\nplay a\n");
+        let none = raw_render("@salt 1\nsection a\n  sine sA4 s_ s_ s_ q_ h_ | w_ |\nend\nplay a\n");
+        let window = |song: &RenderedSong| {
+            let (from, to) = ((0.5 * 22_050.0) as usize, (0.6 * 22_050.0) as usize);
+            song.left[from..to].iter().chain(&song.right[from..to]).map(|x| (*x as f64).powi(2)).sum::<f64>()
+        };
+        assert!(window(&echo) > 100.0 * window(&none).max(1e-9), "{} vs {}", window(&echo), window(&none));
+    }
+
+    #[test]
+    fn test_a_drum_line_takes_its_own_volume_and_send() {
+        let render = |settings: &str| {
+            raw_render(&format!("@salt 1\nreverb 0.6\nsection a\n  snare {} \"x...............\"\nend\nplay a\n", settings))
+        };
+        let full = render("");
+        let half = render("volume 0.5");
+        let peak = |song: &RenderedSong| song.left.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak(&half) < 0.8 * peak(&full), "{} vs {}", peak(&half), peak(&full));
+        // A second into a two-second bar the snare is long gone: only the hall is left.
+        let dry = render("reverb 0");
+        assert!(tail_energy(&full, 1.0) > 1e-4);
+        assert!(tail_energy(&dry, 1.0) < tail_energy(&full, 1.0) * 1e-3, "{} vs {}", tail_energy(&dry, 1.0), tail_energy(&full, 1.0));
+        let crushed = render("crush 0.8");
+        let difference: f64 = crushed.left.iter().zip(&full.left).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+        assert!(difference > 1e-4);
     }
 }

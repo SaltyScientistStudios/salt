@@ -125,10 +125,18 @@ pub fn room_reverb(left: &mut [f32], right: &mut [f32], amount: f32, room_ir: &R
     if left.is_empty() {
         return;
     }
+    let mid: Vec<f32> = left.iter().zip(right.iter()).map(|(l, r)| 0.5 * (l + r)).collect();
+    room_from(&mid, left, right, amount, room_ir, sample_rate);
+}
+
+/// Add a recorded room fed by `send` (a mono bus) to a stereo mix.
+pub fn room_from(send: &[f32], left: &mut [f32], right: &mut [f32], amount: f32, room_ir: &Room, sample_rate: u32) {
+    if left.is_empty() {
+        return;
+    }
     let (_, wet) = self::room(amount);
     let (ir_left, ir_right) = room_ir.responses(sample_rate);
-    let mid: Vec<f32> = left.iter().zip(right.iter()).map(|(l, r)| 0.5 * (l + r)).collect();
-    both(|| convolve_add(&mid, &ir_left, left, wet), || convolve_add(&mid, &ir_right, right, wet));
+    both(|| convolve_add(send, &ir_left, left, wet), || convolve_add(send, &ir_right, right, wet));
 }
 
 /// Add the hall to a stereo mix (both channels the same length). The middle of
@@ -137,12 +145,20 @@ pub fn hall(left: &mut [f32], right: &mut [f32], amount: f32, sample_rate: u32) 
     if amount <= 0.0 || left.is_empty() {
         return;
     }
-    let (_, wet) = room(amount);
     let mid: Vec<f32> = left.iter().zip(right.iter()).map(|(l, r)| 0.5 * (l + r)).collect();
+    hall_from(&mid, left, right, amount, sample_rate);
+}
+
+/// Add the hall fed by `send` (a mono bus: what each line sends to it) to a stereo mix.
+pub fn hall_from(send: &[f32], left: &mut [f32], right: &mut [f32], amount: f32, sample_rate: u32) {
+    if amount <= 0.0 || left.is_empty() {
+        return;
+    }
+    let (_, wet) = room(amount);
     // The two sides on two threads: the convolution is most of a render's time.
     both(
-        || convolve_add(&mid, &hall_response(amount, sample_rate, 0x9E37_79B9_7F4A_7C15), left, wet),
-        || convolve_add(&mid, &hall_response(amount, sample_rate, 0xD1B5_4A32_D192_ED03), right, wet),
+        || convolve_add(send, &hall_response(amount, sample_rate, 0x9E37_79B9_7F4A_7C15), left, wet),
+        || convolve_add(send, &hall_response(amount, sample_rate, 0xD1B5_4A32_D192_ED03), right, wet),
     );
 }
 

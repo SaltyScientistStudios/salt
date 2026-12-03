@@ -63,6 +63,10 @@ Use salt one of two ways:
   Logic, GarageBand, Sonatina and the user's own SoundFonts are for music rendered to WAV. Never use
   ripped game audio.
 - `snes 1` gives any song the sound of the Super Nintendo's sound chip.
+- Each line can carry its own effects after the instrument (or a drum, before its pattern), run in the
+  order written: `drive`, `crush`, `snes`, `lowpass`, `highpass`, then the sends `reverb N` (how much
+  of the line goes to the song's hall; `reverb 0` keeps it dry) and `delay N` (a beat-long echo):
+  `piano reverb 0.5 volume 1.6 mf ...`, `bass reverb 0 lowpass 900 ...`, `snare reverb 0.7 "..."`.
 - Hear it as the game will before calling it done: play it as game music at intensity 0 (is layer 0
   complete on its own?), raise the intensity, switch sections at the next bar and at the section's
   end, and fire the stingers. Then export the stems and `song.json` for the game.

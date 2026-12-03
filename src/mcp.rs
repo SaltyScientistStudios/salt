@@ -924,7 +924,7 @@ tempo 92                  // quarter notes per minute (10-1000); `bpm 92` is the
 time_signature 6/8        // N/M, M = 1 2 4 8 16 32; a bar holds N*4/M quarter notes (6/8 = 3, 7/8 = 3.5)
 key D dorian              // the key (`scale D_dorian` is the same): spelling, scale degrees, the analysis
 swing 0.6                 // 0.5 straight .. 0.66 triplet swing; per section or whole song
-reverb 0.35               // whole-song reverb, 0..1
+reverb 0.35               // the song's hall, 0..1: what every line sends it unless the line sets its own
 
 instrument flute = flute_solo volume 0.8   // a name from instrument_catalog, with settings every line of it starts with
 instrument bass  = finger_bass
@@ -1016,6 +1016,13 @@ play intro, groove*2, intro             // name*N repeats; without `play`, secti
 - `reverb` is a concert hall: 0.25-0.35 for bands and lo-fi, 0.4-0.5 for orchestra, 0.6+ for a cathedral.
   `room "Prince Hall"` (song-wide) uses a recorded space from Logic's library instead: a real hall,
   church, chamber or plate; `reverb` then sets how much of it is heard. instrument_catalog lists them.
+- Effects on a line go after the instrument (or a drum, before its pattern), like `volume`, and run in
+  the order written: `drive N` (amp), `crush N` (bit crusher), `snes N`, `lowpass N` / `highpass N`
+  (Hz, 20-20000). `guitar crush 0.3 drive 0.6 ...` crushes, then distorts. Then two sends:
+  `reverb N` (how much of the line goes to the song's hall; `reverb 0` keeps it dry) and `delay N`
+  (an echo one beat later, ping-ponging left and right). `piano reverb 0.5 volume 1.6 mf ...` puts the
+  tune in the hall while `bass reverb 0 lowpass 900 ...` stays dry and dark; `snare reverb 0.7 "..."`.
+  With no song-wide `reverb`, only lines that ask for it are in the hall.
 - `drive N` (0-1) after an instrument runs the line through a guitar amp: use it on a sampled clean
   guitar (Logic's Vintage Strat) for rock: `strat octave 3 drive 0.65 e1 & 5 e1 & 5 ...` (power chords),
   `drive 0.4` for a lead. Prefer it to the built-in `overdrive`, which sounds harsher.

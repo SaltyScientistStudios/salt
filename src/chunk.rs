@@ -85,6 +85,15 @@ pub enum OpCode {
     OpSnes = 0x86,
     /// A drum line's pattern lasts N bars, silent ones included: the line repeats over them.
     OpPatternBars = 0x87,
+    /// `crush N`: a bit crusher on the line (in the order written with its other effects).
+    OpCrush = 0x88,
+    /// `lowpass N` / `highpass N`: a filter at N Hz on the line.
+    OpLowPass = 0x89,
+    OpHighPass = 0x8a,
+    /// `delay N`: how much of the line goes to the echo.
+    OpDelay = 0x8b,
+    /// A drum line with its own settings starts (1) or ends (0): `snare reverb 0.5 "..."`.
+    OpHitLine = 0x8c,
 }
 
 impl OpCode {
@@ -548,6 +557,26 @@ impl Chunk {
 
     pub fn add_reverb(&mut self, amount: f64, line: u64) -> usize {
         self.op_with_number(OpCode::OpReverb, amount, line)
+    }
+
+    pub fn add_crush(&mut self, amount: f64, line: u64) -> usize {
+        self.op_with_number(OpCode::OpCrush, amount, line)
+    }
+
+    pub fn add_lowpass(&mut self, hz: f64, line: u64) -> usize {
+        self.op_with_number(OpCode::OpLowPass, hz, line)
+    }
+
+    pub fn add_highpass(&mut self, hz: f64, line: u64) -> usize {
+        self.op_with_number(OpCode::OpHighPass, hz, line)
+    }
+
+    pub fn add_delay(&mut self, amount: f64, line: u64) -> usize {
+        self.op_with_number(OpCode::OpDelay, amount, line)
+    }
+
+    pub fn add_hit_line(&mut self, open: bool, line: u64) -> usize {
+        self.op_with_number(OpCode::OpHitLine, if open { 1.0 } else { 0.0 }, line)
     }
 }
 

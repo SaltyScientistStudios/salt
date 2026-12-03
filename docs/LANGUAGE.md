@@ -31,7 +31,7 @@ time_signature 6/8     // a bar holds N*4/M quarter notes: 4/4 = 4, 3/4 = 3, 6/8
 key A minor            // the key: spelling, scale degrees, the analysis (`scale A_minor` is the same)
 transpose 3            // move every note up 3 semitones (also per section or per line, -48..48)
 swing 0.66             // 0.5 is straight, 0.66 triplet swing (also per section)
-reverb 0.3             // 0..1, whole song
+reverb 0.3             // 0..1, the song's hall; each line sends this much unless it sets its own
 loop 2                 // outside a section: repeat the whole song
 
 section a
@@ -141,6 +141,8 @@ end_section
   melody connects instead of restarting on every note.
 - `reverb N` (0 to 1) is a concert hall: early reflections and a long tail that darkens
   as it fades, different on each side. 0.3 is a studio, 0.5 a hall, 0.8 a cathedral.
+  Outside sections it sets the hall for the whole song; after an instrument or drum it sets
+  how much of that line goes into it (see [Effects on a line](#effects-on-a-line)).
 - `room "Prince Hall"` puts the song in a recorded space instead: any impulse response
   (.wav, .aif, Logic's .SDIR) by path, or, on a Mac with Logic Pro's library, part of a name
   from it (halls, churches, chambers, plates). `reverb` then sets how much of the room is heard.
@@ -161,6 +163,53 @@ end_section
   gaussian interpolation (soft, rounded highs). Set for the whole song (`snes 1` at the
   top) it reaches the drums too. Any free sample comes out sounding like a cartridge,
   with no game's recordings involved.
+
+### Effects on a line
+
+After an instrument (or a drum, before its pattern), a line can carry its own effects, like
+`volume` and `pan`:
+
+```salt
+@salt 1
+tempo 100
+reverb 0.3                                         // the hall, and what every line sends it
+
+section a
+  piano   reverb 0.5 volume 1.6 mf q1 q3 q5 q3 |   // the melody further into the hall
+  epiano  delay 0.25 h{Dm7} h{G7} |                // an echo a beat later, left then right
+  bass    reverb 0 lowpass 900 hD2 hG1 |           // dry and dark
+  guitar  crush 0.3 drive 0.6 e1 & 5 e1 & 5 q_ h_ | // bit-crushed, then through the amp
+  snare   reverb 0.7 volume 0.8 "....x.......x..."  // a drum line takes them too
+  hihat   highpass 6000 pan 0.4 "x.x.x.x.x.x.x.x."
+end
+```
+
+| Setting | What it does |
+| --- | --- |
+| `drive N` (0-1) | A guitar amp: soft clipping and a speaker cabinet |
+| `crush N` (0-1) | A bit crusher: fewer bits and a lower sample rate (1 is 4 bits at about 2.8 kHz) |
+| `snes N` (0-1) | The Super Nintendo's sound chip |
+| `lowpass N` (20-20000 Hz) | Cuts what is above N: darker, further away |
+| `highpass N` (20-20000 Hz) | Cuts what is below N: thinner, out of the bass's way |
+| `reverb N` (0-1) | How much of the line goes to the song's hall (0: dry) |
+| `delay N` (0-1) | How much goes to the echo: one beat later on the left, then softer and darker repeats right and left |
+
+- **The order you write is the signal path.** `crush 0.3 drive 0.6` crushes the guitar and then
+  distorts the result; `drive 0.6 crush 0.3` crushes the distorted sound. The notes of a line
+  are mixed first and go through the chain together, so a chord distorts as one.
+- `volume` is the line's level going in; `pan` places what comes out.
+- `reverb` and `delay` are sends, after the chain: one hall and one echo run over everything
+  the lines send them. A line without `reverb` sends the song's amount; with no song-wide
+  `reverb`, only the lines that ask for it are in the hall. The echoes themselves stay dry.
+- The echo is one beat long at the tempo the song opens with.
+- `snes` first on a line plays the chip on each note, as the console does; after another
+  effect, it runs at that point of the chain.
+- Each effect appears once in a chain: written again, it moves to the end with its new amount,
+  and `drive 0`, `crush 0` or `snes 0` take it out (so a line can undo a song-wide setting).
+- Outside sections, `drive`, `crush`, `lowpass`, `highpass` and `delay` start every
+  instrument line's chain; drum lines keep their own.
+- Game stems and the real-time player use the same chains and sends: an exported stem
+  carries its lines' reverb and echo.
 
 ## Phrases
 
@@ -220,8 +269,9 @@ General MIDI way (kick 36, snare 38, hats 42/46, toms 43/47/48, crash 49, ride 5
 **Catalog names.** A name from the catalog (`salt-lang catalog`, the MCP's `instrument_catalog`,
 and your own `~/.config/salt/catalog.json`) stands for its path, built-in fallback and measured
 `tune`: `instrument flute = ship_flute volume 0.8`. Settings written after it (`volume`, `octave`,
-`attack`, `release`, `pan`, `drive`, `layer`) start every line of that instrument, so the lines
-themselves hold only music. A catalog name that is not installed is an error.
+`attack`, `release`, `pan`, `layer`, and the line effects `drive`, `crush`, `snes`, `lowpass`,
+`highpass`, `reverb`, `delay`) start every line of that instrument, so the lines themselves hold
+only music. A catalog name that is not installed is an error.
 
 **Audio formats.** WAV, AIFF and uncompressed CAF are read directly, and `.sf3` SoundFonts are
 decoded by salt itself on every platform. On macOS, other compressed files (ALAC CAF, AAC, MP3,
