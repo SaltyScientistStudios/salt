@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag like v0.1.0 to build the salt-lang program for each platform and
-# attach the archives to a GitHub release.
+# Push a tag like v0.1.0 to build the salt-lang program for each platform, and salt for the web
+# (salt.wasm with bindings/web), and attach the archives to a GitHub release.
 on:
   push:
     tags: ["v*"]
@@ -48,8 +48,33 @@ jobs:
           name: ${{ matrix.target }}
           path: ${{ env.ASSET }}
 
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --release --locked --target wasm32-unknown-unknown --no-default-features --lib
+      - run: node examples/wasm_smoke.mjs target/wasm32-unknown-unknown/release/salt.wasm
+      - name: Package
+        run: |
+          name=salt-lang-${GITHUB_REF_NAME}-web
+          mkdir "$name"
+          cp bindings/web/*.js bindings/web/README.md LICENSE-MIT LICENSE-APACHE "$name"/
+          cp target/wasm32-unknown-unknown/release/salt.wasm "$name"/
+          zip -r "$name.zip" "$name" > /dev/null
+          echo "ASSET=$name.zip" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: ${{ env.ASSET }}
+
   release:
-    needs: build
+    needs: [build, web]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

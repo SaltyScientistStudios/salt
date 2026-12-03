@@ -8,7 +8,7 @@ There are two players:
 - **`salt::game::GameMusic`**, the subject of this page: each section is rendered ahead, once per
   intensity layer, and mixed as the game asks. Sections are game states that switch on the beat,
   and intensity layers and stingers come in on top. Its output is **mono** (the same signal on
-  every channel). Rust, C, C#, Unity and Godot can use it.
+  every channel). Rust, C, C#, Unity, Godot and web games (Phaser or plain Web Audio) can use it.
 - **`salt::realtime::Player`**: the song played note by note, in stereo, with live mute, solo,
   gain, speed, transpose and instrument changes, and edits that swap in at the next bar. Rust only.
   See [Two ways to play music in a game](../README.md#two-ways-to-play-music-in-a-game) for a
@@ -21,6 +21,7 @@ The engine is the `salt` library of the `salt-lang` crate:
 | Rust (Bevy, macroquad, your own) | depend on the crate (below), use `salt::game::GameMusic` |
 | Unity | `bindings/csharp/SaltMusic.cs` + `SaltMusicUnity.cs`, native library in `Assets/Plugins` |
 | Godot 4 (.NET) | `bindings/csharp/SaltMusic.cs` + `SaltMusicGodot.cs` |
+| Web, Phaser 3 | `bindings/web`: a Web Audio port of the player, a Phaser plugin, and `salt.wasm` to render songs in the browser ([its README](../bindings/web/README.md)) |
 | C, C++, anything with a C FFI | `include/salt.h`, link `libsalt`; [`examples/c_smoke.c`](../examples/c_smoke.c) is a complete program |
 
 A Rust game depends on the crate without its default `playback` feature (which would open the
@@ -167,6 +168,16 @@ A `res://` path is a real file only while the game runs from the editor. In an e
 `user://` path (copy the song and its samples there on first run) or at a folder shipped next to
 the executable, or read the text yourself and call `Music.Load(name, source, baseDir)`. The same
 goes for exported audio loaded with `LoadStreamed`.
+
+### Web and Phaser
+
+`bindings/web/salt-music.js` is the same player written for the Web Audio API, and
+`salt-phaser.js` makes it a Phaser 3 global plugin that plays through Phaser's own sound output
+(so Phaser's mute and volume apply). A web game loads an exported folder with
+`loadRendered("battle", "music/battle/")`; that needs no wasm and keeps sampled instruments. To
+render `.slt` songs in the browser instead (built-in sounds only), add `salt.wasm` (in each
+release's `-web.zip`, or build it) and call `loadSong`. See
+[bindings/web/README.md](../bindings/web/README.md) for the build, the API and the Phaser setup.
 
 ## Shipping
 

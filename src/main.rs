@@ -201,6 +201,10 @@ fn cmd_score(path: &Path, rest: &[String]) -> i32 {
     let Some(compiled) = load(path, false) else { return 65 };
     let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "song".to_string());
     let out = option(rest, "-o").map(PathBuf::from).unwrap_or_else(|| path.with_extension("musicxml"));
+    if !matches!(out.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("musicxml" | "xml")) {
+        eprintln!("error: sheet music is written as MusicXML: name the output with .musicxml (not {})", out.display());
+        return 64;
+    }
     match fs::write(&out, salt::score::musicxml(&compiled.song, &title)) {
         Ok(()) => {
             println!("Wrote {} (open it in MuseScore or any notation program)", out.display());
@@ -777,6 +781,10 @@ fn cmd_render(path: &Path, rest: &[String]) -> i32 {
         eprintln!("profile: compile and load {:.3}s; {}", clock.elapsed().as_secs_f64(), heap_report());
     }
     let output = option(rest, "-o").or_else(|| option(rest, "--output")).map(PathBuf::from).unwrap_or_else(|| path.with_extension("wav"));
+    if let Err(e) = driver::wav_output(&output) {
+        eprintln!("error: {}", e);
+        return 64;
+    }
     let rate = match rate_option(rest, music::DEFAULT_SAMPLE_RATE) {
         Ok(r) => r,
         Err(e) => {

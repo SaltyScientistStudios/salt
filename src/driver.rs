@@ -246,6 +246,15 @@ pub fn sample_rate(rate: u64) -> Result<u32, String> {
     })
 }
 
+/// Where a render may be written: only a `.wav` file, so a slip (the song's own path, a
+/// picture, an `.mp3` name) never overwrites something else with WAV data.
+pub fn wav_output(path: &std::path::Path) -> Result<(), String> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("wav") => Ok(()),
+        _ => Err(format!("salt writes WAV files: name the output with .wav (not {})", path.display())),
+    }
+}
+
 /// A human readable overview: tempo, arrangement and length.
 pub fn summary(song: &MusicEngine) -> String {
     let mut out = String::new();
@@ -294,4 +303,19 @@ pub fn summary(song: &MusicEngine) -> String {
         out.push_str(&format!(" (reverb {:.2})", song.reverb));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_renders_are_written_only_to_wav_files() {
+        for ok in ["song.wav", "/tmp/Song.WAV", "out/loop.Wav"] {
+            assert!(wav_output(std::path::Path::new(ok)).is_ok(), "{}", ok);
+        }
+        for refused in ["song.slt", "song.mp3", "song", "/tmp/wav", "notes.wav.txt"] {
+            assert!(wav_output(std::path::Path::new(refused)).is_err(), "{}", refused);
+        }
+    }
 }

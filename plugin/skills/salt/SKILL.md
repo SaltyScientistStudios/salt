@@ -28,6 +28,8 @@ Use salt one of two ways:
 | Tuning | `check_tuning` | `salt-lang tuning <instrument file>` |
 | Play | `play_song` | `salt-lang live song.slt` (run it in the background; it reloads when the file is saved and prints the player's URL) |
 | Export | `render_song` | `salt-lang render song.slt -o song.wav [--loop]` |
+| Game music | `game_music` | `salt-lang game song.slt` (type `i 2` for intensity, a section name to switch, `sting <section>`) |
+| Export for a game | `export_song` | `salt-lang export song.slt -o <folder>` |
 
 ## Workflow
 
@@ -61,3 +63,6 @@ Use salt one of two ways:
   Logic, GarageBand, Sonatina and the user's own SoundFonts are for music rendered to WAV. Never use
   ripped game audio.
 - `snes 1` gives any song the sound of the Super Nintendo's sound chip.
+- Hear it as the game will before calling it done: play it as game music at intensity 0 (is layer 0
+  complete on its own?), raise the intensity, switch sections at the next bar and at the section's
+  end, and fire the stingers. Then export the stems and `song.json` for the game.

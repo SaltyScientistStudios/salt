@@ -99,6 +99,8 @@
 // The engine: what games and tools build on.
 pub mod analysis;
 pub mod driver;
+// The C library for Unity, Godot and other engines (a web page uses `wasm` instead).
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
 pub mod game;
 pub mod music;
@@ -134,6 +136,10 @@ pub mod vm;
 #[cfg(feature = "playback")]
 #[doc(hidden)]
 pub mod web;
+
+// Salt in a web page (WebAssembly).
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod wasm;
 
 #[cfg(target_os = "macos")]
 mod ext_audio;

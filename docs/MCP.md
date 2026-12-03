@@ -90,7 +90,9 @@ for testing the server or for agents that cannot load MCP servers.
 | `play_song` | Play a song in the live player, looping. Call it again after each edit: the new version swaps in at the next bar. Returns the player page's URL. |
 | `control_player` | Stop, resume, restart, jump to a section, or set the volume. |
 | `player_status` | Position, section, version, and errors from the latest edit. |
-| `render_song` | Write a WAV. With no song given, renders exactly what is playing; `loop: true` for a seamless game loop. |
+| `render_song` | Write a WAV. With no song given, renders exactly what is playing; `loop: true` for a seamless game loop. `sections` and `layer` render part of the song: one section, or one intensity layer's stem. |
+| `game_music` | Play the song the way a game plays it: start at an intensity, raise it so `layer N` parts come in, switch sections at the next beat, bar or section end, queue one, fire a stinger, and hear each transition. |
+| `export_song` | Write what a game ships: one WAV per section and layer, and `song.json`. `GameMusic::load_rendered` (Rust) or `SaltMusic.LoadRendered` (Unity, Godot) plays it without sample libraries. |
 
 Songs can be passed as `source` text, as a `path` to a `.slt` file, or both (the source is
 written to the file, which the player then watches, so you can edit it too). `check_song`, `analyze_song`, `mix_levels`, `play_song` and `render_song` take
@@ -114,6 +116,9 @@ The same checks are on the command line: `salt-lang check`, `analyze`, `levels`,
    edit swaps in at the next bar line; an edit with errors is not applied and the previous version
    keeps playing.
 6. **Render.** When you are happy, `render_song` with no source exports exactly what is playing.
+7. **For a game,** `game_music` plays the song as the game will: start it at intensity 0, raise the
+   intensity, switch sections and fire stingers, and listen to each change. `export_song` then writes
+   the stems and `song.json` the game loads.
 
 ## Your own instruments in the catalog
 

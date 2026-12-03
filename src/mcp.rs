@@ -5,6 +5,7 @@
 //! Stdout carries only protocol messages; diagnostics go to stderr.
 
 use crate::driver;
+use crate::game::{GameMusic, When};
 use crate::live::LivePlayer;
 use crate::music::{self, Scale, Wave};
 use crate::web;
@@ -23,15 +24,23 @@ Use play_song to hear a song: it keeps looping in the live player (a web page wi
 and calling play_song again with an edited song swaps it in at the next bar without stopping. \
 Prefer passing `path` to a .slt file (with `source` to write it) so the song lives in the user's project and they can edit it too. \
 When the user is happy, call render_song with no source to export exactly what is playing as a WAV \
-(loop: true for seamless background music, false for a version with a natural ending).";
+(loop: true for seamless background music, false for a version with a natural ending). \
+For music a game drives (sections it switches between, `layer N` parts that come in as the intensity rises, stingers), \
+game_music plays the song the way the game will: set the intensity, switch sections and fire stingers to hear the transitions, \
+then export_song writes the per-section, per-layer stems and song.json the game loads.";
 
 struct Server {
     player: Option<Arc<LivePlayer>>,
     url: Option<String>,
+    /// The game music player (game_music), with its own audio output.
+    game: Option<GameMusic>,
 }
 
+/// The name game_music loads its song under.
+const GAME_SONG: &str = "song";
+
 pub fn serve() -> i32 {
-    let mut server = Server { player: None, url: None };
+    let mut server = Server { player: None, url: None, game: None };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -126,7 +135,12 @@ impl Server {
                     .map(|a| a.iter().filter_map(|f| f.as_str()).map(|f| absolute(Path::new(f))).collect())
                     .unwrap_or_default();
                 let found = crate::sampler::find_instruments(&extra, query);
-                if found.is_empty() {
+                if found.is_empty() && !query.is_empty() {
+                    Ok(format!(
+                        "No instruments match '{}'. Try a shorter or more general word (piano, string, flute, kit), or call find_instruments without a query to list them all.",
+                        query
+                    ))
+                } else if found.is_empty() {
                     Ok("No .exs, .sfz or .sf2 instruments found in Logic's folders, ~/Music/Samples, ~/Samples, ~/Documents/soundfonts or the given folders. A folder of samples named by note (Piano C4.wav) also works with `instrument`.".to_string())
                 } else {
                     Ok(format!(
@@ -193,6 +207,9 @@ impl Server {
                     .unwrap_or_default();
                 match args.get("action").and_then(|v| v.as_str()).unwrap_or("status") {
                     "status" => Ok(crate::setup::status()),
+                    "choose" | "download" if sources.is_empty() => {
+                        Err("Name the sources in `sources`, e.g. [\"shippable\"]; action \"status\" lists them.".into())
+                    }
                     "choose" => crate::setup::choose(&sources),
                     "download" => crate::setup::download(&sources),
                     other => Err(format!("Unknown action '{}': use status, choose or download", other)),
@@ -200,11 +217,13 @@ impl Server {
             }
             "play_song" => self.play_song(args),
             "control_player" => self.control_player(args),
-            "player_status" => {
-                let player = self.player.clone().ok_or("The player is not running yet. Call play_song first.")?;
-                Ok(self.status_text(&player))
-            }
+            "player_status" => Ok(match self.player.clone() {
+                Some(player) => self.status_text(&player),
+                None => "Nothing is playing: the live player starts with play_song.".to_string(),
+            }),
             "render_song" => self.render_song(args),
+            "game_music" => self.game_music(args),
+            "export_song" => export_song(args),
             _ => Err(format!("Unknown tool: {}", name)),
         }
     }
@@ -218,6 +237,7 @@ impl Server {
             return Err(format!("{}{}", describe(&compiled, None), still));
         }
         let player = self.player()?;
+        self.quiet_game();
         player.set_use_samples(use_samples(args));
         let immediately = args.get("immediately").and_then(|v| v.as_bool()).unwrap_or(false);
         let compiled = player.load(&source, path.as_deref(), immediately);
@@ -244,6 +264,9 @@ impl Server {
     fn control_player(&mut self, args: &Value) -> Result<String, String> {
         let player = self.player.clone().ok_or("The player is not running yet. Call play_song first.")?;
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(action, "resume" | "play" | "restart" | "seek") {
+            self.quiet_game();
+        }
         match action {
             "stop" | "pause" => player.stop(),
             "resume" | "play" => player.play(),
@@ -305,9 +328,10 @@ impl Server {
         let output = args
             .get("output")
             .and_then(|v| v.as_str())
-            .map(PathBuf::from)
+            .map(|o| absolute(Path::new(o)))
             .or_else(|| path.as_ref().map(|p| p.with_extension("wav")))
             .ok_or("Pass `output`: where to write the .wav file")?;
+        driver::wav_output(&output)?;
         let looping = args.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
         let rate = driver::sample_rate(args.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(music::DEFAULT_SAMPLE_RATE as u64))?;
 
@@ -315,18 +339,285 @@ impl Server {
         if !compiled.ok() {
             return Err(describe(&compiled, None));
         }
-        let rendered = compiled.song.render(rate, looping);
+        let (sections, layer) = render_choice(&compiled.song, args)?;
+        let part = match (&sections, layer) {
+            (None, None) => String::new(),
+            (Some(list), None) => format!("; sections {}", list.join(", ")),
+            (None, Some(l)) => format!("; only the parts in layer {}", l),
+            (Some(list), Some(l)) => format!("; sections {}, only the parts in layer {}", list.join(", "), l),
+        };
+        let options = music::RenderOptions { seamless_loop: looping, sections, layer, ..music::RenderOptions::default() };
+        let rendered = compiled.song.render_with(rate, &options);
         music::write_wav(&rendered, &output)?;
         Ok(format!(
-            "Wrote {} ({:.2}s, {} Hz {}, {}).\n\n{}",
+            "Wrote {} ({:.2}s, {} Hz {}, {}{}).\n\n{}",
             output.display(),
             rendered.duration_seconds(),
             rate,
             if rendered.channels() == 2 { "stereo" } else { "mono" },
             if looping { "seamless loop: the end flows straight into the start" } else { "plays once with a natural ending" },
+            part,
             describe(&compiled, Some(&rendered))
         ))
     }
+
+    /// Silence the game music player (the live player is about to play).
+    fn quiet_game(&self) {
+        if let Some(game) = &self.game {
+            game.stop(0.2);
+        }
+    }
+
+    fn game_music(&mut self, args: &Value) -> Result<String, String> {
+        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+        if action == "load" {
+            return self.game_load(args);
+        }
+        let game = self.game.clone().ok_or("No song is loaded as game music yet. Call game_music with action \"load\" first.")?;
+        let section = || args.get("section").and_then(|v| v.as_str()).ok_or_else(|| format!("{} needs a `section`", action));
+        let fade = args.get("fade").and_then(|v| v.as_f64());
+        match action {
+            "status" => {}
+            "intensity" => {
+                let value = number(args, "value")?.ok_or("intensity needs a `value` from 0 to 9")?;
+                if !(0.0..=9.0).contains(&value) {
+                    return Err(format!("The intensity goes from 0 to 9, not {}", value));
+                }
+                game.set_intensity(value as f32, fade.unwrap_or(2.0) as f32);
+            }
+            "go_to" => game.go_to(section()?, when(args, When::NextBar)?, fade.unwrap_or(0.0) as f32).map_err(plain)?,
+            "then" => game.then(section()?).map_err(plain)?,
+            "stinger" => game.stinger(section()?, when(args, When::NextBeat)?).map_err(plain)?,
+            "volume" => {
+                let value = number(args, "value")?.ok_or("volume needs a `value` from 0 to 2")?;
+                if !(0.0..=2.0).contains(&value) {
+                    return Err(format!("The volume goes from 0 to 2, not {}", value));
+                }
+                game.set_volume(value as f32);
+            }
+            "stop" => game.stop(fade.unwrap_or(1.5) as f32),
+            "play" => {
+                if let Some(player) = &self.player {
+                    player.stop();
+                }
+                game.play(GAME_SONG)?;
+            }
+            other => {
+                return Err(format!("Unknown action '{}': use load, intensity, go_to, then, stinger, volume, stop, play or status", other))
+            }
+        }
+        Ok(game_status(&game, action))
+    }
+
+    fn game_load(&mut self, args: &Value) -> Result<String, String> {
+        let (source, path) = song_input(args, true)?;
+        let samples = use_samples(args);
+        let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), samples);
+        if !compiled.ok() {
+            let still = if self.game.is_some() { " The previous version keeps playing." } else { "" };
+            return Err(format!("{}{}", describe(&compiled, None), still));
+        }
+        let intensity = number(args, "value")?;
+        if let Some(v) = intensity {
+            if !(0.0..=9.0).contains(&v) {
+                return Err(format!("The intensity goes from 0 to 9, not {}", v));
+            }
+        }
+        let game = match &self.game {
+            Some(g) => g.clone(),
+            None => {
+                let g = start_game_output()?;
+                self.game = Some(g.clone());
+                g
+            }
+        };
+        let info = game.load_song_with(GAME_SONG, &source, base_dir(&path), samples)?;
+        if !game.wait_until_ready(GAME_SONG, std::time::Duration::from_secs(300)) {
+            return Err("The song is still rendering after 5 minutes; call game_music with action \"play\" once it is ready.".into());
+        }
+        if let Some(player) = &self.player {
+            player.stop();
+        }
+        if let Some(v) = intensity {
+            game.set_intensity(v as f32, 0.005);
+        }
+        game.play(GAME_SONG)?;
+        let mut text = format!(
+            "Playing {} as game music: it follows the song's `play` order and starts over at the end, \
+until go_to holds one section. Parts in `layer N` play once the intensity is N or more.\n\nSections:\n",
+            path.as_ref().and_then(|p| p.file_name()).map_or("the song".to_string(), |n| n.to_string_lossy().to_string())
+        );
+        for s in &info.sections {
+            let layers: Vec<String> = s.layers.iter().map(|l| l.to_string()).collect();
+            text.push_str(&format!("  {:<16} {:>3} bars  {:>5.1}s  layers {}\n", s.name, s.bars, s.seconds, layers.join(",")));
+        }
+        text.push_str(&format!("Order: {}\n", info.order.join(" ")));
+        if !info.warnings.is_empty() {
+            text.push_str(&format!("Warnings:\n- {}\n", info.warnings.join("\n- ")));
+        }
+        text.push('\n');
+        text.push_str(&game_status(&game, "load"));
+        Ok(text)
+    }
+}
+
+/// Which sections and layer render_song renders (None: all of them), checked against the song.
+fn render_choice(song: &music::MusicEngine, args: &Value) -> Result<(Option<Vec<String>>, Option<u8>), String> {
+    let top: Vec<String> =
+        song.section_order.iter().filter(|n| song.sections.get(*n).is_some_and(|s| s.parent.is_none())).cloned().collect();
+    let sections = match args.get("sections") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(list)) if !list.is_empty() => {
+            let mut names = Vec::new();
+            for v in list {
+                let name = v.as_str().ok_or("`sections` is a list of section names")?;
+                if !top.iter().any(|t| t == name) {
+                    return Err(format!("No section named '{}'. The song's sections: {}", name, top.join(", ")));
+                }
+                names.push(name.to_string());
+            }
+            Some(names)
+        }
+        Some(_) => return Err("`sections` is a list of section names, e.g. [\"verse\", \"chorus\"]".into()),
+    };
+    let layer = match number(args, "layer")? {
+        None => None,
+        Some(l) if l.fract() == 0.0 && (0.0..=9.0).contains(&l) => Some(l as u8),
+        Some(l) => return Err(format!("`layer` is a whole number from 0 to 9, not {}", l)),
+    };
+    if let Some(l) = layer {
+        let playing = sections.clone().unwrap_or_else(|| song.arrangement());
+        let mut used: Vec<u8> = playing.iter().flat_map(|s| song.section_layers(s)).collect();
+        used.sort();
+        used.dedup();
+        if !used.contains(&l) {
+            let used: Vec<String> = used.iter().map(|u| u.to_string()).collect();
+            return Err(format!("No part plays in layer {} there; the layers used are {}", l, used.join(", ")));
+        }
+    }
+    Ok((sections, layer))
+}
+
+/// A number argument: None when absent, an error when it is not a number.
+fn number(args: &Value, key: &str) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().filter(|x| x.is_finite()).map(Some).ok_or_else(|| format!("`{}` must be a number, not {}", key, v)),
+    }
+}
+
+/// A GameMusic error without the name game_music loads every song under.
+fn plain(error: String) -> String {
+    error.replace(&format!("Song '{}' has", GAME_SONG), "The song has")
+}
+
+/// The `when` argument of game_music.
+fn when(args: &Value, default: When) -> Result<When, String> {
+    match args.get("when").and_then(|v| v.as_str()) {
+        None => Ok(default),
+        Some("now") => Ok(When::Now),
+        Some("beat") => Ok(When::NextBeat),
+        Some("bar") => Ok(When::NextBar),
+        Some("end") => Ok(When::SectionEnd),
+        Some(other) => Err(format!("`when` is now, beat, bar or end, not '{}'", other)),
+    }
+}
+
+fn game_status(game: &GameMusic, action: &str) -> String {
+    let s = game.status();
+    let now = match (&s.section, s.playing) {
+        (Some(section), true) => format!("Playing section '{}', bar {} beat {}", section, s.bar, s.beat),
+        _ => "Stopped".to_string(),
+    };
+    let note = match action {
+        "go_to" => " The switch happens at the moment `when` names; the section then repeats until the next go_to.",
+        "then" => " It plays when the current section ends.",
+        "stinger" => " The stinger plays once on top of the music.",
+        "intensity" => " The layers fade to the new intensity over `fade` seconds (default 2).",
+        "stop" => " It fades out over `fade` seconds (default 1.5); play starts it again.",
+        _ => "",
+    };
+    format!("{}, intensity {}.{}", now, s.intensity, note)
+}
+
+/// The game music player with an audio output of its own, kept open for the life of the server.
+fn start_game_output() -> Result<GameMusic, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<GameMusic, String>>();
+    std::thread::Builder::new()
+        .name("salt-game-audio".into())
+        .spawn(move || match open_game_stream() {
+            Ok((stream, music)) => {
+                let _ = ready_tx.send(Ok(music));
+                let _keep = stream;
+                loop {
+                    std::thread::park();
+                }
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    ready_rx.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "Timed out opening the audio device".to_string())?
+}
+
+fn open_game_stream() -> Result<(cpal::Stream, GameMusic), String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let device = cpal::default_host().default_output_device().ok_or("No audio output device available")?;
+    let config = device.default_output_config().map_err(|e| format!("No usable audio output config: {}", e))?;
+    if config.sample_format() != cpal::SampleFormat::F32 {
+        return Err(format!("Audio device uses {:?} samples; only f32 output is supported", config.sample_format()));
+    }
+    let channels = config.channels() as usize;
+    let music = GameMusic::new(config.sample_rate().0);
+    let audio = music.clone();
+    let stream = device
+        .build_output_stream(
+            &config.into(),
+            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| audio.fill(out, channels),
+            |e| eprintln!("Audio error: {}", e),
+            None,
+        )
+        .map_err(|e| format!("Failed to open audio stream: {}", e))?;
+    stream.play().map_err(|e| format!("Failed to start audio: {}", e))?;
+    Ok((stream, music))
+}
+
+/// Write a song as a game ships it: one WAV per section and layer plus song.json.
+fn export_song(args: &Value) -> Result<String, String> {
+    let (source, path) = song_input(args, true)?;
+    let dir = args
+        .get("output")
+        .and_then(|v| v.as_str())
+        .map(|o| absolute(&expand_home(o)))
+        .or_else(|| path.as_ref().map(|p| p.with_extension("")))
+        .ok_or("Pass `output`: the folder to write the stems and song.json into")?;
+    if dir.is_file() {
+        return Err(format!("{} is a file; `output` is the folder to write into", dir.display()));
+    }
+    // Write over an earlier export, never over someone else's song.json.
+    let manifest = dir.join("song.json");
+    if manifest.exists() && !std::fs::read_to_string(&manifest).is_ok_and(|t| t.contains("salt-rendered-song")) {
+        return Err(format!("{} holds a song.json that salt did not write; choose another `output` folder", dir.display()));
+    }
+    let rate = driver::sample_rate(args.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(48_000))?;
+    let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
+    if !compiled.ok() {
+        return Err(describe(&compiled, None));
+    }
+    let files = crate::game::export_song(&compiled.song, rate, &dir)?;
+    let bytes: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
+    let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().to_string()).collect();
+    Ok(format!(
+        "Wrote {} files ({:.1} MB, {} Hz) to {}:\n  {}\n\nA game loads the folder with GameMusic::load_rendered(\"name\", folder) (or load_streamed to read the stems from disk as they play); \
+it needs no sample libraries and no salt script. In Unity and Godot (C#): SaltMusic.LoadRendered(\"name\", folder).\n\n{}",
+        files.len(),
+        bytes as f64 / 1_048_576.0,
+        rate,
+        dir.display(),
+        names.join("\n  "),
+        describe(&compiled, None)
+    ))
 }
 
 /// Read `source` and/or `path`. With both, the source is written to the path.
@@ -420,6 +711,17 @@ fn tool_list() -> Value {
         json!({"type": "string", "description": "Absolute path of the .wav to write. Defaults to the song's path with .wav."});
     render_props["loop"] = json!({"type": "boolean", "description": "true: exact-length seamless loop for background music (tails wrap to the start). false (default): plays once and rings out."});
     render_props["sample_rate"] = json!({"type": "integer", "description": "Default 44100."});
+    render_props["sections"] = json!({"type": "array", "items": {"type": "string"}, "description": "Render only these sections, in this order (default: the song's `play` order). Each plays as many times as it loops."});
+    render_props["layer"] = json!({"type": "integer", "description": "Render only the parts in this intensity layer (0-9): one stem, as export_song writes it. Default: every part."});
+    let mut game_props = song_properties();
+    game_props["action"] = json!({"type": "string", "enum": ["load", "intensity", "go_to", "then", "stinger", "volume", "stop", "play", "status"], "description": "load: play the song (`source`/`path`) as game music. intensity: set it to `value`. go_to: switch to `section` at `when` and repeat it. then: play `section` after the current one ends. stinger: play `section` once on top. volume: `value` 0-2. stop: fade out over `fade`. play: start the loaded song again. status (default)."});
+    game_props["value"] = json!({"type": "number", "description": "For intensity (and load): 0 to 9, fractions blend a layer in part way; parts in `layer N` play from N up. For volume: 0 to 2."});
+    game_props["section"] = json!({"type": "string", "description": "For go_to, then and stinger."});
+    game_props["when"] = json!({"type": "string", "enum": ["now", "beat", "bar", "end"], "description": "For go_to (default bar) and stinger (default beat): now, the next beat, the next bar line, or the end of the playing section."});
+    game_props["fade"] = json!({"type": "number", "description": "Seconds. intensity: how long the layers take to fade (default 2). go_to: the crossfade. stop: the fade out (default 1.5)."});
+    let mut export_props = song_properties();
+    export_props["output"] = json!({"type": "string", "description": "Absolute path of the folder to write into. Defaults to a folder next to the song named after it."});
+    export_props["sample_rate"] = json!({"type": "integer", "description": "Default 48000."});
     json!([
         {
             "name": "salt_reference",
@@ -529,8 +831,20 @@ fn tool_list() -> Value {
         {
             "name": "render_song",
             "title": "Render to WAV",
-            "description": "Write a song to a WAV file. With no `source` or `path`, renders exactly the song the live player is playing. Use loop: true for seamless game background music.",
+            "description": "Write a song to a WAV file. With no `source` or `path`, renders exactly the song the live player is playing. Use loop: true for seamless game background music. `sections` and `layer` render part of the song: one section, or one intensity layer's stem.",
             "inputSchema": {"type": "object", "properties": render_props}
+        },
+        {
+            "name": "game_music",
+            "title": "Play it as game music",
+            "description": "Play a song the way a game plays it (salt::game::GameMusic): sections the game switches between, `layer N` parts that come in as the intensity rises, stingers on top. action \"load\" starts the song (at intensity `value`, default 0, so only layer 0 plays); then raise the intensity, go_to another section at the next bar or the section's end, queue one with then, or fire a stinger, and listen to each transition. It plays through the speakers; the live player stops while it plays, and play_song stops it.",
+            "inputSchema": {"type": "object", "properties": game_props}
+        },
+        {
+            "name": "export_song",
+            "title": "Export for a game",
+            "description": "Write a song as a game ships it: one WAV per section and intensity layer (16-bit mono) and song.json with the order, tempo, bars and levels, into a folder. GameMusic::load_rendered (Rust) or SaltMusic.LoadRendered (Unity, Godot) plays it with no sample libraries. Writes over an earlier export in the same folder.",
+            "inputSchema": {"type": "object", "properties": export_props}
         }
     ])
 }
@@ -959,7 +1273,7 @@ mod tests {
 
     #[test]
     fn test_protocol_handshake_and_tools() {
-        let mut server = Server { player: None, url: None };
+        let mut server = Server { player: None, url: None, game: None };
         let init =
             server.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})).unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "salt");
@@ -982,14 +1296,16 @@ mod tests {
                 "play_song",
                 "control_player",
                 "player_status",
-                "render_song"
+                "render_song",
+                "game_music",
+                "export_song"
             ]
         );
     }
 
     #[test]
     fn test_check_and_render_tools() {
-        let mut server = Server { player: None, url: None };
+        let mut server = Server { player: None, url: None, game: None };
         let bad = server
             .handle(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "check_song", "arguments": {"source": "section a\nkik @ 1\nend_section"}}}))
             .unwrap();
@@ -1008,8 +1324,107 @@ mod tests {
     }
 
     #[test]
+    fn test_render_writes_only_wav_files() {
+        let mut server = Server { player: None, url: None, game: None };
+        let dir = std::env::temp_dir().join(format!("salt_mcp_wav_only_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("song.slt");
+        std::fs::write(&song, "bpm 120\nsection a\n  piano q1 q3 q5 q8 |\nend_section\nplay a\n").unwrap();
+        for output in [song.clone(), dir.join("song.mp3"), dir.join("song")] {
+            let reply = server
+                .handle(json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "render_song", "arguments": {
+                    "path": song.to_string_lossy(), "output": output.to_string_lossy(), "samples": false}}}))
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{}", reply);
+        }
+        assert!(std::fs::read_to_string(&song).unwrap().starts_with("bpm 120"), "the song is untouched");
+        assert!(!dir.join("song.mp3").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_idle_status_and_empty_sources() {
+        let mut server = Server { player: None, url: None, game: None };
+        let mut call = |name: &str, args: Value| {
+            server.handle(json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap()
+                ["result"]
+                .clone()
+        };
+        let status = call("player_status", json!({}));
+        assert_eq!(status["isError"], false, "{}", status);
+        assert!(status["content"][0]["text"].as_str().unwrap().contains("play_song"));
+        for action in ["choose", "download"] {
+            let reply = call("setup_samples", json!({"action": action}));
+            assert_eq!(reply["isError"], true, "{} with no sources: {}", action, reply);
+        }
+        let none = call("find_instruments", json!({"query": "no-such-instrument-anywhere"}));
+        assert!(none["content"][0]["text"].as_str().unwrap().contains("No instruments match"), "{}", none);
+    }
+
+    #[test]
+    fn test_render_part_of_a_song_and_export_it() {
+        let dir = std::env::temp_dir().join(format!("salt-mcp-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = "section a\n  sine octave 4 q1 q3 h5 |\n  square layer 1 octave 5 h5 h3 |\nend_section\nsection b\n  sine octave 4 w1 |\nend_section\nplay a, b";
+        let mut server = Server { player: None, url: None, game: None };
+        let mut call = |name: &str, args: Value| {
+            server.handle(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap()
+                ["result"]
+                .clone()
+        };
+        let text = |reply: &Value| reply["content"][0]["text"].as_str().unwrap().to_string();
+
+        // One section, and one layer's stem.
+        let wav = dir.join("a-layer1.wav");
+        let reply = call("render_song", json!({"source": song, "output": wav, "sections": ["a"], "layer": 1}));
+        assert_eq!(reply["isError"], false, "{}", reply);
+        assert!(text(&reply).contains("sections a, only the parts in layer 1"), "{}", reply);
+        assert!(wav.exists());
+        for (args, wanted) in [
+            (json!({"sections": ["chorus"]}), "No section named 'chorus'"),
+            (json!({"sections": "a"}), "list of section names"),
+            (json!({"layer": 3}), "layers used are 0, 1"),
+            (json!({"sections": ["b"], "layer": 1}), "No part plays in layer 1"),
+            (json!({"layer": 1.5}), "whole number"),
+            (json!({"layer": "one"}), "must be a number"),
+        ] {
+            let mut args = args;
+            args["source"] = json!(song);
+            args["output"] = json!(dir.join("x.wav"));
+            let reply = call("render_song", args.clone());
+            assert_eq!(reply["isError"], true, "{}: {}", args, reply);
+            assert!(text(&reply).contains(wanted), "{}: {}", args, reply);
+        }
+
+        // Export: a stem per section and layer, and song.json.
+        let out = dir.join("export");
+        let reply = call("export_song", json!({"source": song, "output": out, "samples": false}));
+        assert_eq!(reply["isError"], false, "{}", reply);
+        for file in ["a-layer0.wav", "a-layer1.wav", "b-layer0.wav", "song.json"] {
+            assert!(out.join(file).exists(), "{} missing: {}", file, reply);
+        }
+        // Again into the same folder is fine; over someone else's song.json is not.
+        assert_eq!(call("export_song", json!({"source": song, "output": out}))["isError"], false);
+        let theirs = dir.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("song.json"), "{\"title\": \"my song\"}").unwrap();
+        let reply = call("export_song", json!({"source": song, "output": theirs}));
+        assert_eq!(reply["isError"], true, "{}", reply);
+        assert_eq!(std::fs::read_to_string(theirs.join("song.json")).unwrap(), "{\"title\": \"my song\"}");
+        assert_eq!(call("export_song", json!({"source": song, "output": wav}))["isError"], true, "a file is not a folder");
+
+        // Game music: nothing to control before a load, and a broken song never opens the audio device.
+        let reply = call("game_music", json!({"action": "intensity", "value": 3}));
+        assert!(reply["isError"] == true && text(&reply).contains("load"), "{}", reply);
+        let reply = call("game_music", json!({"action": "load", "source": "section a\n  nosuchsound q1\nend_section"}));
+        assert_eq!(reply["isError"], true, "{}", reply);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_analysis_tools() {
-        let mut server = Server { player: None, url: None };
+        let mut server = Server { player: None, url: None, game: None };
         let song = "scale C_major\nsection a\n  flute octave 5 q5 q3 h1 | q2 q3 h_ |\n  strings octave 3 w1 & 3 & 5 | w5 & 7 & 9 |\n  bass octave 2 w1 | w5 |\nend_section\nplay a";
         let call = |server: &mut Server, name: &str, args: Value| {
             server.handle(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap()

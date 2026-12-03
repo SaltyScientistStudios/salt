@@ -1179,6 +1179,12 @@ fn fmt_beat(x: f64) -> String {
 
 // ---- the catalog -----------------------------------------------------------------------------
 
+/// The catalog's instrument names with their role and built-in fallback, e.g.
+/// ("ship_flute", "flute: light melodies", "flute"): the names `instrument x = name` takes.
+pub fn catalog_entries() -> Vec<(&'static str, &'static str, &'static str)> {
+    CATALOG.iter().filter(|e| !e.2.is_empty()).map(|e| (e.2, e.3, e.5)).collect()
+}
+
 /// (library, relative path, name, role, tune, fallback, notes). Libraries:
 /// "samples" (~/Music/salt-samples), "logic" (Logic's older Sampler Instruments
 /// folder) and "bundle" (Logic 11's library bundle, Plug-In Settings/Sampler).

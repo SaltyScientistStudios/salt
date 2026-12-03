@@ -1,0 +1,108 @@
+# salt on the web
+
+salt's game music player for the browser, on the Web Audio API. It is the same player as
+`salt::game::GameMusic`: a song's sections are game states, `layer N` parts come in as the
+intensity rises, switches land on the next beat, bar or section end, and stingers play on top.
+Like `GameMusic`, its output is mono.
+
+| File | What it is |
+| --- | --- |
+| `salt-music.js` | `SaltMusic`, the player (an ES module, no dependencies) |
+| `salt-phaser.js` | `SaltMusicPlugin`, a Phaser 3 global plugin around `SaltMusic` |
+| `salt-worker.js` + `salt.wasm` | salt itself, to render `.slt` songs in the browser (only for `loadSong`) |
+
+## Two ways to load music
+
+- **`loadRendered(name, url)`**: a folder written by `salt-lang export song.slt -o music/battle`
+  (its `song.json` and one WAV per section and layer), fetched from the game's server. The
+  song can use any instruments salt rendered it with, sampled ones too. This is the way to ship
+  music: nothing renders at load time, and no wasm is needed.
+- **`loadSong(name, sourceText)`**: renders a `.slt` song in a worker with `salt.wasm`. A
+  browser has no sample libraries, so only salt's built-in sounds play; an `instrument x = "..."
+  or flute` plays its fallback. A minute of music with two layers renders in about two seconds.
+  This is for trying songs out, editors, and games that make music on the fly.
+
+## Getting salt.wasm
+
+Every [release](https://github.com/SaltyScientistStudios/salt/releases) has a
+`salt-lang-<version>-web.zip` with `salt.wasm` and the three scripts, built and tested by CI.
+Copy the files into the game as they are; `salt.wasm` goes next to `salt-worker.js`.
+
+To build it yourself:
+
+```
+rustup target add wasm32-unknown-unknown
+cargo build --lib --release --target wasm32-unknown-unknown --no-default-features
+cp target/wasm32-unknown-unknown/release/salt.wasm bindings/web/
+node examples/wasm_smoke.mjs bindings/web/salt.wasm
+```
+
+It is about 780 KB (about 240 KB compressed) and imports nothing.
+
+The server must send `.wasm` files as `application/wasm` (the worker falls back to a slower load
+otherwise). With a Content-Security-Policy, the worker's script needs `'wasm-unsafe-eval'`, and
+the page needs `worker-src 'self'`.
+
+## SaltMusic
+
+```js
+import { SaltMusic } from "./salt/salt-music.js";
+
+const music = new SaltMusic(); // or { context, destination, workerUrl }
+await music.loadRendered("battle", "music/battle/");
+music.play("battle");                  // from the first section, following the song's play order
+music.setIntensity(1, 2);              // layer 1 fades in over 2 seconds
+music.goTo("fight", "bar");            // at the next bar line, then repeats
+music.then("victory");                 // after the playing section ends
+music.stinger("victory", "beat");      // once, on top, at the next beat
+music.stop(1);                         // fade out over a second
+```
+
+| Method | What it does |
+| --- | --- |
+| `loadSong(name, source)` | render `.slt` text in the browser; resolves with the song's info, rejects with salt's errors |
+| `loadRendered(name, url)` | load an exported folder; resolves with the song's info |
+| `isReady(name)`, `songInfo(name)`, `unloadSong(name)` | info is `{ sections: [{ name, layers, bpm, bars, seconds }], order, warnings }` |
+| `play(name)` | start a song at its first section and follow its `play` order, starting over at the end |
+| `goTo(section, when = "bar", fade = 0)` | switch at `"now"`, `"beat"`, `"bar"` or `"end"` (of the playing section) and repeat it. `section` may be `"song/section"` to change songs |
+| `then(section)` | play `section` once the current one ends; queued sections play in turn, the last repeats |
+| `stinger(section, when = "beat")` | play every layer of `section` once on top |
+| `setIntensity(value, seconds = 1)` | 0 to 9; layer N plays from intensity N, fractions blend it in part way |
+| `setVolume(value)`, `stop(seconds = 1)` | overall volume (1 is normal); fade out and stop |
+| `status()` | `{ song, section, bar, beat, intensity, playing }` |
+| `destroy()` | stop and let go of the audio nodes and the worker |
+
+Browsers start audio only after the player clicks or presses a key. Call
+`music.context.resume()` from an input handler, or pass the game's own context (Phaser does this
+for you).
+
+## Phaser 3
+
+```js
+import { SaltMusicPlugin } from "./salt/salt-phaser.js";
+
+new Phaser.Game({
+  // ...
+  plugins: { global: [{ key: "SaltMusic", plugin: SaltMusicPlugin, start: true, mapping: "music" }] },
+  scene: {
+    async create() {
+      await this.music.loadRendered("battle", "music/battle/");
+      this.music.play("battle");
+    },
+  },
+});
+```
+
+Every `SaltMusic` method is on the plugin (`this.music` in a scene). The music plays through
+Phaser's own audio context and output, so Phaser unlocks the audio, and `this.sound.mute` and
+`this.sound.volume` apply to the music as well. When Phaser pauses its audio (the game loses
+focus, with `pauseOnBlur` on), the music pauses too. Phaser must use Web Audio, its default; with
+`audio.disableWebAudio` the plugin refuses to start. If `salt-worker.js` is not next to
+`salt-phaser.js`, pass `data: { workerUrl }` in the plugin config.
+
+## Notes
+
+- Keep exported stems as WAV. Compressed formats can add a little silence at the start of a file,
+  which shifts the loop and the bar lines; test any you try.
+- In a background tab, browsers run timers once a second; the player then schedules 1.5 seconds
+  ahead instead of 0.25, so the music keeps going.

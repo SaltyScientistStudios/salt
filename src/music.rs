@@ -672,6 +672,22 @@ impl RenderedSong {
 }
 
 /// How to render: see [`MusicEngine::render_with`].
+/// The render's profiling clock (`SALT_PROFILE`). A browser build has no clock here, so it times nothing.
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant as Clock;
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+struct Clock;
+#[cfg(target_arch = "wasm32")]
+impl Clock {
+    fn now() -> Clock {
+        Clock
+    }
+    fn elapsed(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     /// Fold the tail back onto the start, for a seamless loop.
@@ -1243,7 +1259,7 @@ impl MusicEngine {
         let seamless_loop = options.seamless_loop;
         let sr = sample_rate as f64;
         let profiling = profiling();
-        let clock = std::time::Instant::now();
+        let clock = Clock::now();
         let mut drum_time = std::time::Duration::ZERO;
         let mut note_time = std::time::Duration::ZERO;
         // Drums and everything else are mixed apart, so the drums can be
@@ -1256,10 +1272,11 @@ impl MusicEngine {
         let Plan { played, kicks: kick_times, timeline, seconds: t } = self.plan(sample_rate, options);
         let note_count = played.iter().filter(|p| matches!(p, Played::Note { .. })).count();
         let mut line_buffers: HashMap<usize, Vec<f32>> = HashMap::new();
+        let mut chip = crate::snes::Cache::default();
         for item in &played {
             match item {
                 Played::Hit { at, sound, gain, left, right, .. } => {
-                    let drum_clock = std::time::Instant::now();
+                    let drum_clock = Clock::now();
                     let index = (at * sr).round() as usize;
                     match sound {
                         HitSound::Recorded(audio, rate) => {
@@ -1274,17 +1291,24 @@ impl MusicEngine {
                     drum_time += drum_clock.elapsed();
                 }
                 Played::Note { at, held, offset, note, glide, swell, line, left, right, .. } => {
-                    let note_clock = std::time::Instant::now();
-                    let voice = render_played_note(note, *held, *offset, glide, *swell, sample_rate);
+                    let note_clock = Clock::now();
+                    let dry = render_played_note_dry(note, *held, *offset, glide, *swell, sample_rate);
+                    let chipped;
+                    let voice: &[f32] = if note.snes > 0.0 {
+                        chipped = chip.process(&dry, sample_rate, note.snes);
+                        &chipped
+                    } else {
+                        &dry
+                    };
                     match line {
                         Some((id, line_start)) => {
                             let line_start = (line_start * sr).round() as usize;
                             let offset = ((at * sr).round() as usize).saturating_sub(line_start);
-                            mix_into(line_buffers.entry(*id).or_default(), offset, &voice, 1.0);
+                            mix_into(line_buffers.entry(*id).or_default(), offset, voice, 1.0);
                         }
                         None => {
-                            mix_into(&mut music, (at * sr).round() as usize, &voice, *left);
-                            mix_into(&mut music_r, (at * sr).round() as usize, &voice, *right);
+                            mix_into(&mut music, (at * sr).round() as usize, voice, *left);
+                            mix_into(&mut music_r, (at * sr).round() as usize, voice, *right);
                         }
                     }
                     note_time += note_clock.elapsed();
@@ -1300,7 +1324,7 @@ impl MusicEngine {
             }
         }
 
-        let mix_clock = std::time::Instant::now();
+        let mix_clock = Clock::now();
         // Glue the kit together (both sides as one), then let the music duck under each kick.
         let drum_bus = compress_stereo(&mut drums, &mut drums_r, sample_rate);
         if self.sidechain > 0.0 {
@@ -1799,6 +1823,23 @@ pub fn render_played_note(
     swell: Option<(f32, f32)>,
     sample_rate: u32,
 ) -> Vec<f32> {
+    let voice = render_played_note_dry(note, held, offset, glide, swell, sample_rate);
+    if note.snes > 0.0 {
+        return crate::snes::process(&voice, sample_rate, note.snes);
+    }
+    voice
+}
+
+/// [`render_played_note`] before the SNES chip (`snes N`), for callers that run the chip
+/// themselves (through a [`crate::snes::Cache`]).
+fn render_played_note_dry(
+    note: &NoteEvent,
+    held: f64,
+    offset: f64,
+    glide: &[(f64, f64)],
+    swell: Option<(f32, f32)>,
+    sample_rate: u32,
+) -> Vec<f32> {
     let sr = sample_rate as f64;
     let mut voice = if glide.is_empty() {
         render_any_from(note, note.frequency, held, offset, sample_rate)
@@ -1811,9 +1852,6 @@ pub fn render_played_note(
             let x = (i as f64 / samples).min(1.0) as f32;
             *s *= (from + (to - from) * x) / from;
         }
-    }
-    if note.snes > 0.0 {
-        voice = crate::snes::process(&voice, sample_rate, note.snes);
     }
     voice
 }

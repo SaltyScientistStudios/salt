@@ -64,6 +64,24 @@ jobs:
           cc examples/c_smoke.c -Iinclude -Ltarget/release -lsalt -lm -Wl,-rpath,"$PWD/target/release" -o target/c_smoke
           DYLD_LIBRARY_PATH=target/release LD_LIBRARY_PATH=target/release target/c_smoke
 
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # salt in a web page (bindings/web): no sound card, no threads, no files.
+      - run: cargo clippy --target wasm32-unknown-unknown --no-default-features --lib -- -D warnings
+      - run: cargo build --release --locked --target wasm32-unknown-unknown --no-default-features --lib
+      - run: node examples/wasm_smoke.mjs target/wasm32-unknown-unknown/release/salt.wasm
+      - run: node --check bindings/web/salt-music.js && node --check bindings/web/salt-phaser.js && node --check bindings/web/salt-worker.js
+
   msrv:
     runs-on: ubuntu-latest
     steps:

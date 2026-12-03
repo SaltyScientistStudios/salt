@@ -1056,26 +1056,42 @@ fn top_sections(engine: &MusicEngine) -> Vec<String> {
 /// `song.json` manifest, for [`GameMusic::load_rendered`]. Returns the files written.
 pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
-    let data = render_song(engine, sample_rate);
+    let (manifest, stems) = export_data(engine, sample_rate);
     let mut written = Vec::new();
+    let files = manifest["sections"].as_array().into_iter().flatten().flat_map(|s| s["stems"].as_array().into_iter().flatten());
+    for (stem, audio) in files.zip(&stems) {
+        let path = dir.join(stem["file"].as_str().unwrap_or_default());
+        // 16-bit at the section's full scale; "level" in the manifest sets the song's balance.
+        let spec = hound::WavSpec { channels: 1, sample_rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(&path, spec).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
+        for s in audio.iter() {
+            writer.write_sample(*s).map_err(|e| e.to_string())?;
+        }
+        writer.finalize().map_err(|e| e.to_string())?;
+        written.push(path);
+    }
+    let path = dir.join("song.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap())
+        .map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
+    written.push(path);
+    Ok(written)
+}
+
+/// A song as a game plays it: the song.json manifest and every stem's audio (16-bit mono),
+/// in the order the manifest's sections list their stems. [`export_song`] writes these as
+/// files; a web page gets them from salt.wasm.
+pub(crate) fn export_data(engine: &MusicEngine, sample_rate: u32) -> (serde_json::Value, Vec<Arc<Vec<i16>>>) {
+    let data = render_song(engine, sample_rate);
+    let mut audio = Vec::new();
     let mut sections_json = Vec::new();
     for name in top_sections(engine) {
         let Some(section) = data.sections.get(&name) else { continue };
         let timing = engine.section_timing(&name);
         let mut stems = Vec::new();
         for (layer, stem) in &section.stems {
-            let Stem::Memory(audio) = stem else { continue };
-            let file = format!("{}-layer{}.wav", name, layer);
-            let path = dir.join(&file);
-            // 16-bit at the section's full scale; "level" in the manifest sets the song's balance.
-            let spec = hound::WavSpec { channels: 1, sample_rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-            let mut writer = hound::WavWriter::create(&path, spec).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
-            for s in audio.iter() {
-                writer.write_sample(*s).map_err(|e| e.to_string())?;
-            }
-            writer.finalize().map_err(|e| e.to_string())?;
-            written.push(path);
-            stems.push(serde_json::json!({ "layer": layer, "file": file }));
+            let Stem::Memory(samples) = stem else { continue };
+            stems.push(serde_json::json!({ "layer": layer, "file": format!("{}-layer{}.wav", name, layer) }));
+            audio.push(samples.clone());
         }
         sections_json.push(serde_json::json!({
             "name": name,
@@ -1092,15 +1108,11 @@ pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result
         "format": "salt-rendered-song",
         "version": 1,
         "sample_rate": sample_rate,
-        "gain": 1.0,
+        "gain": data.gain,
         "order": data.order,
         "sections": sections_json,
     });
-    let path = dir.join("song.json");
-    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap())
-        .map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
-    written.push(path);
-    Ok(written)
+    (manifest, audio)
 }
 
 /// A song.json number that must be finite and above 0 (`default` when absent).

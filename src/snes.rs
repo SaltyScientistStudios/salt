@@ -43,6 +43,43 @@ pub fn process(input: &[f32], sample_rate: u32, amount: f32) -> Vec<f32> {
     out
 }
 
+/// Notes that sound the same before the chip sound the same after it, and game music repeats
+/// itself (ostinatos, riffs, drum fills): a render keeps what the chip made of each note and
+/// reuses it. Notes are told apart by their length and two independent 64-bit hashes of every
+/// sample, so a mix-up would take a 128-bit collision. Up to `CACHE_BYTES` of results are kept.
+#[derive(Default)]
+pub struct Cache {
+    done: std::collections::HashMap<(usize, u32, u32, u64, u64), std::sync::Arc<Vec<f32>>>,
+    bytes: usize,
+}
+
+const CACHE_BYTES: usize = 256 << 20;
+
+impl Cache {
+    /// [`process`], or what it gave for the same note earlier in this render.
+    pub fn process(&mut self, input: &[f32], sample_rate: u32, amount: f32) -> std::sync::Arc<Vec<f32>> {
+        use std::hash::{Hash, Hasher};
+        let hash = |seed: u8| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            seed.hash(&mut h);
+            for s in input {
+                s.to_bits().hash(&mut h);
+            }
+            h.finish()
+        };
+        let key = (input.len(), sample_rate, amount.to_bits(), hash(0), hash(1));
+        if let Some(out) = self.done.get(&key) {
+            return out.clone();
+        }
+        let out = std::sync::Arc::new(process(input, sample_rate, amount));
+        if self.bytes + out.len() * 4 <= CACHE_BYTES {
+            self.bytes += out.len() * 4;
+            self.done.insert(key, out.clone());
+        }
+        out
+    }
+}
+
 /// Linear-interpolation resampler (the low-pass before it does the anti-aliasing).
 fn resample(data: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to {
@@ -76,18 +113,26 @@ fn low_pass(data: &[f32], cutoff: f32) -> Vec<f32> {
         .collect();
     let sum: f32 = taps.iter().sum();
     let n = data.len() as isize;
-    (0..n)
-        .map(|i| {
-            let mut acc = 0.0f32;
-            for (j, t) in taps.iter().enumerate() {
-                let k = i + j as isize - HALF;
-                if k >= 0 && k < n {
-                    acc += data[k as usize] * t;
-                }
+    let edge = |i: isize| {
+        let mut acc = 0.0f32;
+        for (j, t) in taps.iter().enumerate() {
+            let k = i + j as isize - HALF;
+            if k >= 0 && k < n {
+                acc += data[k as usize] * t;
             }
-            acc / sum
-        })
-        .collect()
+        }
+        acc / sum
+    };
+    // Away from the ends every tap lands inside the buffer: the same sums, in the same order,
+    // without a bounds check per tap (this runs on every sample of every note under `snes`).
+    let width = taps.len();
+    let mut out = Vec::with_capacity(data.len());
+    out.extend((0..HALF.min(n)).map(edge));
+    if data.len() >= width {
+        out.extend(data.windows(width).map(|w| w.iter().zip(&taps).fold(0.0f32, |acc, (x, t)| acc + x * t) / sum));
+    }
+    out.extend((out.len() as isize..n).map(edge));
+    out
 }
 
 fn convolve3(data: &[f32], kernel: &[f32; 3]) -> Vec<f32> {
@@ -121,7 +166,8 @@ fn brr_round_trip(data: &[f32]) -> Vec<f32> {
     let (mut p1, mut p2) = (0i32, 0i32);
     let target: Vec<i32> = data.iter().map(|s| ((s * 16_384.0).round() as i32).clamp(-16_384, 16_383)).collect();
     for block in target.chunks(16) {
-        let mut best: Option<(i64, Vec<i32>, i32, i32)> = None;
+        // A block holds at most 16 samples, so each trial encoding fits in an array.
+        let mut best: Option<(i64, [i32; 16], i32, i32)> = None;
         for filter in 0..4u8 {
             // The scale the block needs: steps of 2^(shift-1) up to 7 of them cover its
             // largest difference from the prediction (judged from the last two decoded
@@ -139,8 +185,8 @@ fn brr_round_trip(data: &[f32]) -> Vec<f32> {
             for shift in needed.saturating_sub(1)..=(needed + 1).min(12) {
                 let (mut q1, mut q2) = (p1, p2);
                 let mut error = 0i64;
-                let mut decoded = Vec::with_capacity(16);
-                for &want in block {
+                let mut decoded = [0i32; 16];
+                for (slot, &want) in decoded.iter_mut().zip(block) {
                     let predicted = predict(filter, q1, q2);
                     // The step that lands nearest the wanted value.
                     let scale = (1i32 << shift) >> 1;
@@ -148,13 +194,16 @@ fn brr_round_trip(data: &[f32]) -> Vec<f32> {
                     let nibble = if scale == 0 {
                         (difference * 2).clamp(-8, 7)
                     } else {
-                        // Rounded to the nearest step (integer division rounds toward zero).
-                        ((difference + difference.signum() * scale / 2) / scale).clamp(-8, 7)
+                        // Rounded to the nearest step. `scale` is a power of two, so the division
+                        // (which rounds toward zero) is a shift of the magnitude.
+                        let x = difference + difference.signum() * (scale >> 1);
+                        let steps = if x >= 0 { x >> (shift - 1) } else { -((-x) >> (shift - 1)) };
+                        steps.clamp(-8, 7)
                     };
                     let value = decode_step(nibble, shift, filter, q1, q2);
                     let e = (value - want) as i64;
                     error += e * e;
-                    decoded.push(value);
+                    *slot = value;
                     q2 = q1;
                     q1 = value;
                 }
@@ -164,7 +213,7 @@ fn brr_round_trip(data: &[f32]) -> Vec<f32> {
             }
         }
         let (_, decoded, q1, q2) = best.expect("a block has a best encoding");
-        out.extend(decoded.iter().map(|v| *v as f32 / 16_384.0));
+        out.extend(decoded[..block.len()].iter().map(|v| *v as f32 / 16_384.0));
         p1 = q1;
         p2 = q2;
     }
@@ -203,6 +252,26 @@ mod tests {
         assert!(mid(&low) > 0.3, "{}", mid(&low));
         assert!(mid(&high) < mid(&low) * 0.6, "12 kHz is softened: {} vs {}", mid(&high), mid(&low));
         assert!(mid(&above) < mid(&low) * 0.1, "nothing above 16 kHz: {}", mid(&above));
+    }
+
+    #[test]
+    fn test_the_cache_gives_what_process_gives_and_reuses_it() {
+        let tone = sine(330.0, 44_100, 0.3);
+        let mut cache = Cache::default();
+        let first = cache.process(&tone, 44_100, 1.0);
+        assert_eq!(*first, process(&tone, 44_100, 1.0));
+        assert!(std::sync::Arc::ptr_eq(&first, &cache.process(&tone, 44_100, 1.0)), "a repeated note is reused");
+        let other = cache.process(&sine(331.0, 44_100, 0.3), 44_100, 1.0);
+        assert!(!std::sync::Arc::ptr_eq(&first, &other), "a different note is not");
+        assert_eq!(*cache.process(&tone, 44_100, 0.5), process(&tone, 44_100, 0.5), "the amount is part of the key");
+    }
+
+    #[test]
+    fn test_the_low_pass_handles_short_buffers() {
+        for len in [0, 1, 5, 16, 32, 33, 34, 100] {
+            let x: Vec<f32> = (0..len).map(|i| (i as f32 * 0.37).sin()).collect();
+            assert_eq!(low_pass(&x, 0.3).len(), len);
+        }
     }
 
     #[test]

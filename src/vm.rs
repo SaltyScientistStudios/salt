@@ -426,6 +426,11 @@ impl VM {
         chunk.strings[chunk.read_index(at)].clone()
     }
 
+    /// `N` constants from `at` on (0 past the end of the table).
+    fn operands<const N: usize>(chunk: &Chunk, at: usize) -> [f64; N] {
+        std::array::from_fn(|k| chunk.constants.get(at + k).copied().unwrap_or(0.0))
+    }
+
     fn pop_number(&mut self, line: u64, what: &str) -> Option<f64> {
         match self.stack.pop() {
             Some(Value::Number(n)) => Some(n),
@@ -542,27 +547,25 @@ impl VM {
                     }
                 }
                 x if x == OpCode::OpNote as u8 => {
-                    let i = chunk.read_index(arg);
-                    let c = chunk.constants.clone();
-                    let is_rest = c[i + 2] != 0.0;
-                    let get = |k: usize| c.get(i + k).copied().unwrap_or(0.0);
-                    let glide = get(5) != 0.0;
+                    // The note's nine operands, copied out (not the whole constant table, which
+                    // grows with the song: copying it per note made long songs quadratic).
+                    let c = Self::operands::<9>(chunk, chunk.read_index(arg));
+                    let is_rest = c[2] != 0.0;
+                    let glide = c[5] != 0.0;
                     let pitch = if is_rest {
                         None
                     } else {
-                        let midi = self.resolve_pitch(get(6) as u8, c[i + 3] as i32, get(4) as i32, get(7) as i32);
-                        self.record_origin(get(8) as usize, midi, get(7) as i32);
+                        let midi = self.resolve_pitch(c[6] as u8, c[3] as i32, c[4] as i32, c[7] as i32);
+                        self.record_origin(c[8] as usize, midi, c[7] as i32);
                         Some(midi)
                     };
-                    self.process_note(c[i] as u8, c[i + 1] != 0.0, pitch, glide, line);
+                    self.process_note(c[0] as u8, c[1] != 0.0, pitch, glide, line);
                 }
                 x if x == OpCode::OpChordNote as u8 => {
-                    let i = chunk.read_index(arg);
-                    let c = chunk.constants.clone();
-                    let get = |k: usize| c.get(i + k).copied().unwrap_or(0.0);
-                    let midi = self.resolve_pitch(get(2) as u8, c[i] as i32, c[i + 1] as i32, get(3) as i32);
-                    self.record_origin(get(4) as usize, midi, get(3) as i32);
-                    self.process_chord_note(midi, c[i] as i32, line);
+                    let c = Self::operands::<5>(chunk, chunk.read_index(arg));
+                    let midi = self.resolve_pitch(c[2] as u8, c[0] as i32, c[1] as i32, c[3] as i32);
+                    self.record_origin(c[4] as usize, midi, c[3] as i32);
+                    self.process_chord_note(midi, c[0] as i32, line);
                 }
                 x if x == OpCode::OpScale as u8 => {
                     let name = Self::string(chunk, arg);

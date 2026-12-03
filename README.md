@@ -132,7 +132,9 @@ enemies are near". The agent's tools:
 | `play_song` | Play in the live player; call again after each edit to hot-swap it at the next bar |
 | `control_player` | Stop, resume, restart, jump to a section, volume |
 | `player_status` | Position, section, version, errors from the latest edit |
-| `render_song` | Write a WAV; with no song given, renders exactly what is playing |
+| `render_song` | Write a WAV; with no song given, renders exactly what is playing; or one section or layer |
+| `game_music` | Play it as the game will: intensity, section switches, stingers |
+| `export_song` | Write the per-section, per-layer stems and `song.json` a game loads |
 
 mcp-name: io.github.SaltyScientistStudios/salt
 
@@ -164,7 +166,7 @@ The full [privacy policy](PRIVACY.md). Questions: contact@salty-scientist-studio
 | Output | Mono (every channel gets the same signal) | Stereo |
 | Cost | About 30 ms of CPU per minute of audio; rendered sections in memory, or streamed from disk | About 3% of one core (orchestral song with hall reverb, Apple M-series); the song's samples in memory |
 | What ships | `.slt` files and samples that may ship, or audio exported with `salt-lang export` (any library) | `.slt` files and the raw samples, so only libraries that may ship |
-| Languages | Rust, C (`include/salt.h`), C# for Unity and Godot (`bindings/csharp`) | Rust |
+| Languages | Rust, C (`include/salt.h`), C# for Unity and Godot (`bindings/csharp`), JavaScript for the web and Phaser (`bindings/web`) | Rust |
 
 `GameMusic` is described in [docs/GAMES.md](docs/GAMES.md). `Player` in a Rust game:
 

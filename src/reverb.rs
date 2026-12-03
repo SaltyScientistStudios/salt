@@ -128,11 +128,7 @@ pub fn room_reverb(left: &mut [f32], right: &mut [f32], amount: f32, room_ir: &R
     let (_, wet) = self::room(amount);
     let (ir_left, ir_right) = room_ir.responses(sample_rate);
     let mid: Vec<f32> = left.iter().zip(right.iter()).map(|(l, r)| 0.5 * (l + r)).collect();
-    std::thread::scope(|scope| {
-        let mid = &mid;
-        scope.spawn(move || convolve_add(mid, &ir_left, left, wet));
-        convolve_add(mid, &ir_right, right, wet);
-    });
+    both(|| convolve_add(&mid, &ir_left, left, wet), || convolve_add(&mid, &ir_right, right, wet));
 }
 
 /// Add the hall to a stereo mix (both channels the same length). The middle of
@@ -144,11 +140,24 @@ pub fn hall(left: &mut [f32], right: &mut [f32], amount: f32, sample_rate: u32) 
     let (_, wet) = room(amount);
     let mid: Vec<f32> = left.iter().zip(right.iter()).map(|(l, r)| 0.5 * (l + r)).collect();
     // The two sides on two threads: the convolution is most of a render's time.
+    both(
+        || convolve_add(&mid, &hall_response(amount, sample_rate, 0x9E37_79B9_7F4A_7C15), left, wet),
+        || convolve_add(&mid, &hall_response(amount, sample_rate, 0xD1B5_4A32_D192_ED03), right, wet),
+    );
+}
+
+/// Run `a` and `b` side by side (one after the other in a browser, which has no threads here).
+fn both(a: impl FnOnce() + Send, b: impl FnOnce()) {
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {
-        let mid = &mid;
-        scope.spawn(move || convolve_add(mid, &hall_response(amount, sample_rate, 0x9E37_79B9_7F4A_7C15), left, wet));
-        convolve_add(mid, &hall_response(amount, sample_rate, 0xD1B5_4A32_D192_ED03), right, wet);
+        scope.spawn(a);
+        b();
     });
+    #[cfg(target_arch = "wasm32")]
+    {
+        a();
+        b();
+    }
 }
 
 /// `out[n] += gain * (input * ir)[n]` for `n < out.len()`, by FFT overlap-add.
