@@ -8,6 +8,14 @@ renders them to WAV, and plays them in a game with music that changes as the gam
 This plugin adds a skill that teaches Claude the workflow: write the song, check it, listen through
 salt's analysis, let you hear it in the live player, and export it.
 
+## Install
+
+In Claude Code:
+
+```
+/plugin install salt-lang --marketplace SaltyScientistStudios/salt
+```
+
 ## What you need
 
 The skill drives the `salt-lang` program, which you install yourself with Rust's package manager:
