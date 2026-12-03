@@ -119,8 +119,8 @@ fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayer
     // Built as floats, stored as 16-bit at the end (once the kit's level is known).
     let mut raw: HashMap<i32, [Vec<(Arc<Vec<f32>>, u32)>; 3]> = HashMap::new();
     let mut peak = 0.0f32;
-    if ext != "exs" && ext != "sfz" && ext != "sf2" && ext != "sf3" {
-        return Err(format!("'{}' is not a drum kit (.exs, .sfz, .sf2 or .sf3)", path.display()));
+    if ext != "exs" && ext != "sfz" && ext != "sf2" && ext != "sf3" && !DAW_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!("'{}' is not a drum kit (.exs, .sfz, .sf2, .sf3, .dspreset, .adv or .adg)", path.display()));
     }
     for (band, velocity) in KIT_VELOCITIES.iter().enumerate() {
         // Variations come from two places: round robins at one velocity (common in
@@ -133,6 +133,7 @@ fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayer
             let loaded = match ext.as_str() {
                 "exs" => load_exs(path, &selection),
                 "sf2" | "sf3" => crate::soundfont::load(path, &selection.velocities, selection.keys.as_deref()),
+                "dspreset" | "adv" | "adg" => load_daw(path, &ext, &selection),
                 _ => load_sfz(path, &selection),
             };
             if let Ok(found) = loaded {
@@ -495,6 +496,8 @@ impl Sampler {
             load_exs(path, &Selection::plain())?
         } else if ext == "sfz" {
             load_sfz(path, &Selection::plain())?
+        } else if DAW_EXTENSIONS.contains(&ext.as_str()) {
+            load_daw(path, &ext, &Selection::plain())?
         } else {
             let root = note_in_name(&path.file_stem().unwrap_or_default().to_string_lossy()).unwrap_or(60);
             let (audio, rate) = read_audio(path, 0, None)?;
@@ -807,7 +810,14 @@ fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option
             read_pcm(&mut file, &layout, start, end)
         }
         Err(_) => {
-            // Compressed (ALAC, AAC, MP3, FLAC): on macOS decode just this slice.
+            // FLAC and Ogg Vorbis: decoded by salt itself, on every platform.
+            if let Some(decoded) = decode_portable(path, &magic, start, end, seconds) {
+                let (channels, rate) = decoded?;
+                let count = channels.len().max(1) as f32;
+                let frames = channels.iter().map(|c| c.len()).min().unwrap_or(0);
+                return Ok(((0..frames).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / count).collect(), rate));
+            }
+            // Compressed (ALAC, AAC, MP3): on macOS decode just this slice.
             #[cfg(target_os = "macos")]
             if let Ok((channels, rate)) = crate::ext_audio::read_slice(path, start, end, seconds) {
                 let count = channels.len().max(1) as f32;
@@ -839,6 +849,12 @@ pub fn read_audio_stereo(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32), Strin
     let (layout, mut file) = match layout {
         Ok(l) => (l, file),
         Err(_) => {
+            if let Some(decoded) = decode_portable(path, &magic, 0, None, None) {
+                let (channels, rate) = decoded?;
+                let left = channels.first().cloned().unwrap_or_default();
+                let right = channels.get(1).cloned().unwrap_or_else(|| left.clone());
+                return Ok((left, right, rate));
+            }
             let converted = convert_with_afconvert(path)?;
             let mut file = File::open(&converted).map_err(|e| e.to_string())?;
             file.read_exact(&mut magic).map_err(|e| e.to_string())?;
@@ -1095,8 +1111,86 @@ fn caf_layout(file: &mut File) -> Result<PcmLayout, String> {
     PcmLayout { frames, ..layout }.checked(file)
 }
 
+/// FLAC and Ogg Vorbis files, which salt decodes itself on every platform: frames
+/// `start..end` (or up to `seconds` of them) of each channel, and the rate. None for
+/// any other format.
+fn decode_portable(
+    path: &Path,
+    magic: &[u8],
+    start: u64,
+    end: Option<u64>,
+    seconds: Option<f64>,
+) -> Option<Result<(Vec<Vec<f32>>, u32), String>> {
+    let slice = |channels: Vec<Vec<f32>>, rate: u32| {
+        let cap = seconds.map(|s| start + (s * rate as f64).ceil() as u64 + 1);
+        let stop = match (end, cap) {
+            (Some(e), Some(c)) => Some(e.min(c)),
+            (e, c) => e.or(c),
+        };
+        channels
+            .into_iter()
+            .map(|c| {
+                let from = (start as usize).min(c.len());
+                let to = stop.map_or(c.len(), |s| (s as usize).clamp(from, c.len()));
+                c[from..to].to_vec()
+            })
+            .collect::<Vec<_>>()
+    };
+    match magic.get(..4)? {
+        b"fLaC" => Some(read_flac(path, start, end, seconds).map(|(c, rate)| (slice(c, rate), rate))),
+        b"OggS" => Some(
+            std::fs::read(path)
+                .map_err(|e| format!("cannot read '{}': {}", path.display(), e))
+                .and_then(|bytes| decode_ogg_vorbis(&bytes, f64::INFINITY))
+                .map(|(mono, rate, _)| (slice(vec![mono], rate), rate))
+                .map_err(|e| format!("cannot decode '{}': {}", path.display(), e)),
+        ),
+        _ => None,
+    }
+}
+
+/// Decode a FLAC file from its start up to frame `end` (or `start` plus `seconds`), every channel.
+fn read_flac(path: &Path, start: u64, end: Option<u64>, seconds: Option<f64>) -> Result<(Vec<Vec<f32>>, u32), String> {
+    let fail = |e: claxon::Error| format!("cannot decode '{}': {}", path.display(), e);
+    let mut reader = claxon::FlacReader::open(path).map_err(fail)?;
+    let info = reader.streaminfo();
+    let (rate, count, bits) = (info.sample_rate, info.channels as usize, info.bits_per_sample);
+    if rate == 0 || count == 0 || !(4..=32).contains(&bits) {
+        return Err(format!("unsupported FLAC layout in '{}'", path.display()));
+    }
+    let cap = seconds.map(|s| start + (s * rate as f64).ceil() as u64 + 1);
+    let stop = match (end, cap) {
+        (Some(e), Some(c)) => Some(e.min(c)),
+        (e, c) => e.or(c),
+    };
+    let scale = 1.0 / (1u64 << (bits - 1)) as f32;
+    let mut channels: Vec<Vec<f32>> = vec![Vec::new(); count];
+    let mut blocks = reader.blocks();
+    let mut buffer = Vec::new();
+    while stop.is_none_or(|s| (channels[0].len() as u64) < s) {
+        let block = match blocks.read_next_or_eof(buffer) {
+            Ok(Some(block)) => block,
+            Ok(None) => break,
+            // A damaged tail: keep what decoded.
+            Err(_) if !channels[0].is_empty() => break,
+            Err(e) => return Err(fail(e)),
+        };
+        for (c, channel) in channels.iter_mut().enumerate() {
+            channel.extend(block.channel(c as u32).iter().map(|v| *v as f32 * scale));
+        }
+        buffer = block.into_buffer();
+    }
+    Ok((channels, rate))
+}
+
 /// Decode any format macOS understands to a cached 16-bit WAV.
 fn convert_with_afconvert(path: &Path) -> Result<PathBuf, String> {
+    if !cfg!(target_os = "macos") {
+        return Err(format!(
+            "'{}' is in a format salt cannot read on this system: convert it to WAV, AIFF, FLAC or Ogg Vorbis",
+            path.display()
+        ));
+    }
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
@@ -1241,7 +1335,7 @@ fn ogg_last_granule(bytes: &[u8]) -> Option<u64> {
 
 // ---- folders of samples ----------------------------------------------------------
 
-const AUDIO_EXTENSIONS: [&str; 7] = ["wav", "aif", "aiff", "caf", "flac", "mp3", "m4a"];
+const AUDIO_EXTENSIONS: [&str; 8] = ["wav", "aif", "aiff", "caf", "flac", "ogg", "mp3", "m4a"];
 
 fn load_folder(dir: &Path) -> Result<Vec<Zone>, String> {
     let mut found: Vec<(i32, PathBuf)> = Vec::new();
@@ -1515,6 +1609,43 @@ fn load_sfz(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
             lovel,
             hivel,
             release: number(r, "ampeg_release").map(|v| v as f32),
+            shape: None,
+        });
+    }
+    Ok(zones)
+}
+
+// ---- Other samplers (Decent Sampler, Ableton Live) ---------------------------------
+
+/// Instruments of other samplers whose regions [`crate::daw`] reads.
+const DAW_EXTENSIONS: [&str; 3] = ["dspreset", "adv", "adg"];
+
+fn load_daw(path: &Path, ext: &str, selection: &Selection) -> Result<Vec<Zone>, String> {
+    let regions = if ext == "dspreset" { crate::daw::decent_sampler(path)? } else { crate::daw::ableton(path)? };
+    let mut zones = Vec::new();
+    let mut seen = Vec::new();
+    for r in regions {
+        if !selection.plays(r.lovel, r.hivel) || !selection.wants(r.lo, r.hi) {
+            continue;
+        }
+        let range = (r.lo, r.hi, r.lovel, r.hivel);
+        if seen.iter().filter(|s| **s == range).count() >= selection.per_range {
+            continue; // round robins beyond what was asked for
+        }
+        seen.push(range);
+        let looping = r.looping.map(|(a, b)| (a.saturating_sub(r.start) as usize, b.saturating_sub(r.start) as usize));
+        zones.push(Zone {
+            root: r.root,
+            lo: r.lo,
+            hi: r.hi,
+            fine_cents: r.cents,
+            gain: r.gain,
+            data: ZoneAudio::lazy(r.sample, r.start, r.end),
+            looping,
+            pitched: true,
+            lovel: r.lovel,
+            hivel: r.hivel,
+            release: r.release,
             shape: None,
         });
     }
@@ -1895,7 +2026,8 @@ fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
     subdirs.iter().find_map(|d| find_file(d, name, depth - 1))
 }
 
-/// Instrument files (.exs, .sfz) in the usual places, for discovery.
+/// Instruments (.exs, .sfz, SoundFont presets, Decent Sampler and Ableton presets) in
+/// the usual places, for discovery.
 pub fn find_instruments(extra_dirs: &[PathBuf], query: &str) -> Vec<PathBuf> {
     let home = crate::setup::home().to_string_lossy().into_owned();
     let samples_dir = std::env::var("SALT_SAMPLES").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join("Music/salt-samples"));
@@ -1903,6 +2035,8 @@ pub fn find_instruments(extra_dirs: &[PathBuf], query: &str) -> Vec<PathBuf> {
     roots.extend(crate::setup::logic_folders());
     roots.extend([PathBuf::from("/Library/Application Support/GarageBand/Instrument Library/Sampler/Sampler Instruments")]);
     roots.extend(crate::setup::own_folders());
+    roots.extend(crate::setup::ableton_folders());
+    roots.extend(crate::setup::decent_sampler_folders());
     let extra: Vec<PathBuf> = extra_dirs.to_vec();
     roots.extend(extra.iter().cloned());
     let query = query.to_ascii_lowercase();
@@ -1920,6 +2054,15 @@ pub fn find_instruments(extra_dirs: &[PathBuf], query: &str) -> Vec<PathBuf> {
     out.retain(|p| extra.iter().any(|e| p.starts_with(e)) || crate::setup::uses(crate::setup::source_of(p)));
     out.sort();
     out.dedup();
+    out
+}
+
+/// Every instrument in `folders` (whatever sources are chosen).
+pub(crate) fn instruments_in(folders: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for folder in folders {
+        collect_instruments(folder, "", 8, &mut out);
+    }
     out
 }
 
@@ -1945,7 +2088,10 @@ fn collect_instruments(dir: &Path, query: &str, depth: usize, out: &mut Vec<Path
             if depth > 0 && !fragments {
                 collect_instruments(&p, query, depth - 1, out);
             }
-        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exs") || e.eq_ignore_ascii_case("sfz"))
+        } else if (p
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exs") || e.eq_ignore_ascii_case("sfz") || e.eq_ignore_ascii_case("dspreset"))
+            || is_ableton_sampler(&p))
             && (query.is_empty() || p.to_string_lossy().to_ascii_lowercase().contains(query))
         {
             out.push(p);
@@ -1961,6 +2107,18 @@ fn collect_instruments(dir: &Path, query: &str, depth: usize, out: &mut Vec<Path
         if out.len() >= 5000 {
             return;
         }
+    }
+}
+
+/// An Ableton Live preset that plays samples: a Sampler or Simpler preset (Live files
+/// them in folders of those names), or an Instrument Rack holding one.
+fn is_ableton_sampler(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let under = |names: &[&str]| path.components().any(|c| names.iter().any(|n| c.as_os_str().eq_ignore_ascii_case(n)));
+    match ext.as_str() {
+        "adv" => under(&["Sampler", "Simpler"]),
+        "adg" => under(&["Instrument Rack"]) && crate::daw::plays_samples(path),
+        _ => false,
     }
 }
 
@@ -2042,6 +2200,92 @@ mod tests {
             w.write_sample((v * 32767.0) as i16).unwrap();
         }
         w.finalize().unwrap();
+    }
+
+    /// A mono 16-bit FLAC file (verbatim frames: valid, if not compressed).
+    fn write_flac(path: &Path, samples: &[i16], rate: u32) {
+        fn crc8(data: &[u8]) -> u8 {
+            data.iter().fold(0u8, |mut c, b| {
+                c ^= b;
+                for _ in 0..8 {
+                    c = if c & 0x80 != 0 { (c << 1) ^ 0x07 } else { c << 1 };
+                }
+                c
+            })
+        }
+        fn crc16(data: &[u8]) -> u16 {
+            data.iter().fold(0u16, |mut c, b| {
+                c ^= (*b as u16) << 8;
+                for _ in 0..8 {
+                    c = if c & 0x8000 != 0 { (c << 1) ^ 0x8005 } else { c << 1 };
+                }
+                c
+            })
+        }
+        const BLOCK: usize = 1024;
+        let mut out = b"fLaC".to_vec();
+        out.extend([0x80, 0, 0, 34]); // the last metadata block: STREAMINFO, 34 bytes
+        out.extend((BLOCK as u16).to_be_bytes());
+        out.extend((BLOCK as u16).to_be_bytes());
+        out.extend([0; 6]); // frame sizes unknown
+                            // 20 bits rate, 3 bits channels-1 (0), 5 bits bits-1 (15), 36 bits total samples
+        let packed: u64 = ((rate as u64) << 44) | (15u64 << 36) | samples.len() as u64;
+        out.extend(packed.to_be_bytes());
+        out.extend([0; 16]); // no MD5
+        for (n, block) in samples.chunks(BLOCK).enumerate() {
+            let mut frame = vec![0xFF, 0xF8, 0x70, 0x08, n as u8];
+            frame.extend(((block.len() - 1) as u16).to_be_bytes());
+            frame.push(crc8(&frame));
+            frame.push(0x02); // a verbatim subframe
+            for s in block {
+                frame.extend(s.to_be_bytes());
+            }
+            frame.extend(crc16(&frame).to_be_bytes());
+            out.extend(frame);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn test_flac_reads_on_every_platform() {
+        let dir = std::env::temp_dir().join(format!("salt_flac_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave: Vec<i16> = (0..3000).map(|i| ((i as f64 * 0.05).sin() * 16000.0) as i16).collect();
+        write_flac(&dir.join("tone.flac"), &wave, 22_050);
+        let (audio, rate) = read_audio(&dir.join("tone.flac"), 0, None).unwrap();
+        assert_eq!((audio.len(), rate), (3000, 22_050));
+        assert!(audio.iter().zip(&wave).all(|(a, w)| (a - *w as f32 / 32768.0).abs() < 1e-6));
+        let (part, _) = read_audio(&dir.join("tone.flac"), 1500, Some(2500)).unwrap();
+        assert_eq!(part.len(), 1000);
+        assert!((part[0] - wave[1500] as f32 / 32768.0).abs() < 1e-6, "frames from the middle, across a block boundary");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_decent_sampler_preset_plays() {
+        let dir = std::env::temp_dir().join(format!("salt_dspreset_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Samples")).unwrap();
+        write_wav(&dir.join("Samples/soft C4.wav"), 261.63, 0.5);
+        write_wav(&dir.join("Samples/loud C4.wav"), 261.63, 0.5);
+        let wave: Vec<i16> =
+            (0..11_025).map(|i| ((i as f64 * 2.0 * std::f64::consts::PI * 440.0 / 22_050.0).sin() * 16000.0) as i16).collect();
+        write_flac(&dir.join("Samples/A4.flac"), &wave, 22_050);
+        std::fs::write(
+            dir.join("Keys.dspreset"),
+            r#"<DecentSampler><groups>
+  <group loVel="1" hiVel="64"><sample path="Samples/soft C4.wav" rootNote="60" loNote="0" hiNote="64"/></group>
+  <group loVel="65" hiVel="127"><sample path="Samples/loud C4.wav" rootNote="60" loNote="0" hiNote="64"/></group>
+  <group><sample path="Samples/A4.flac" rootNote="69" loNote="65" hiNote="127"/></group>
+</groups></DecentSampler>"#,
+        )
+        .unwrap();
+        let keys = Sampler::load(&dir.join("Keys.dspreset")).unwrap();
+        assert_eq!(keys.zones.len(), 3);
+        assert_eq!(keys.zone(50).root, 60);
+        assert_eq!(keys.zone(80).root, 69);
+        let out = keys.render(440.0, 0.3, 1.0, 80, Envelope::default(), 22_050);
+        assert!(out.len() > 6000 && out.iter().any(|s| s.abs() > 0.01), "the FLAC sample plays");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

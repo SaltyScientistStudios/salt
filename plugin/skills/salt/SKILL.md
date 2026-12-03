@@ -34,9 +34,9 @@ Use salt one of two ways:
 ## Workflow
 
 1. **Samples, once.** Look at what is set up (`setup_samples` or `salt-lang setup`). If nothing is
-   chosen, tell the user what was found (Logic Pro or GarageBand libraries, the free libraries salt can
-   download, their own SoundFonts) and ask which to use. Download only with their OK, and say the
-   size. Built-in synthesized sounds always work.
+   chosen, tell the user what was found (Logic Pro or GarageBand libraries, Ableton Live and Decent
+   Sampler instruments, the free libraries salt can download, their own SoundFonts) and ask which
+   to use. Download only with their OK, and say the size. Built-in synthesized sounds always work.
 2. **Learn the language.** Read the reference once, and the example closest to the request (game
    themes: adventure, village, battle; or lofi, rock, orchestral, chiptune, trap, funk, jazz) as a
    template.
@@ -60,9 +60,13 @@ Use salt one of two ways:
   rises. Write sections as whole-bar loops with a calm, complete layer 0.
 - Music a game plays live (`salt::realtime::Player`) ships its raw samples inside the game. Use only
   instruments the catalog marks **[ships]** (the `ship_*` set, VSCO, Salamander) or built-in sounds.
-  Logic, GarageBand, Sonatina and the user's own SoundFonts are for music rendered to WAV. Never use
-  ripped game audio.
+  Logic, GarageBand, Ableton, Decent Sampler libraries, Sonatina and the user's own SoundFonts are for
+  music rendered to WAV. Never use ripped game audio.
 - `snes 1` gives any song the sound of the Super Nintendo's sound chip.
+- Each line can carry its own effects after the instrument (or a drum, before its pattern), run in the
+  order written: `drive`, `crush`, `snes`, `lowpass`, `highpass`, then the sends `reverb N` (how much
+  of the line goes to the song's hall; `reverb 0` keeps it dry) and `delay N` (a beat-long echo):
+  `piano reverb 0.5 volume 1.6 mf ...`, `bass reverb 0 lowpass 900 ...`, `snare reverb 0.7 "..."`.
 - Hear it as the game will before calling it done: play it as game music at intensity 0 (is layer 0
   complete on its own?), raise the intensity, switch sections at the next bar and at the section's
   end, and fire the stingers. Then export the stems and `song.json` for the game.

@@ -1,5 +1,6 @@
 use crate::chunk::{Chunk, OpCode, OPERAND_BYTES};
-use crate::music::{drum_name, midi_to_frequency, synthesize_drum, MusicEngine, NoteEvent, Scale, Wave, DEFAULT_SAMPLE_RATE};
+use crate::effects::{Effect, Effects};
+use crate::music::{drum_name, midi_to_frequency, synthesize_drum, HitLine, MusicEngine, NoteEvent, Scale, Wave, DEFAULT_SAMPLE_RATE};
 use crate::sampler::{Sampler, SamplerRef, GM_DRUM_KEYS};
 use std::collections::HashMap;
 use std::fmt;
@@ -48,9 +49,10 @@ struct Voice {
     release: Option<f32>,
     /// Intensity layer (`layer N`).
     layer: u8,
-    /// Amp distortion (`drive N`), 0 for none.
-    drive: f32,
-    /// The SNES sound chip (`snes N`), 0 for none.
+    /// The line's effects (`drive`, `crush`, `lowpass`... in the order written) and sends
+    /// (`reverb`, `delay`).
+    effects: std::sync::Arc<Effects>,
+    /// The SNES sound chip on each note (`snes N` before any other effect), 0 for none.
     snes: f32,
     /// Stereo place (`pan N`); None: where the instrument usually sits.
     pan: Option<f32>,
@@ -81,7 +83,7 @@ impl Default for Voice {
             attack: None,
             release: None,
             layer: 0,
-            drive: 0.0,
+            effects: Default::default(),
             snes: 0.0,
             pan: None,
             transpose: 0,
@@ -106,6 +108,8 @@ pub struct VM {
     hairpin: Option<Hairpin>,
     /// A drum line's own `layer` (None: the voice's).
     hit_layer: Option<u8>,
+    /// A drum line's own settings (volume, pan, effects) while it is read.
+    hit_line: Option<HitLine>,
     /// Voice settings made outside any section (the song defaults).
     global_voice: Voice,
     /// Voice settings in effect right now.
@@ -150,6 +154,7 @@ impl VM {
             line_voices: HashMap::new(),
             hairpin: None,
             hit_layer: None,
+            hit_line: None,
             global_voice: Voice::default(),
             voice: Voice::default(),
             last_note: None,
@@ -667,7 +672,10 @@ impl VM {
                 }
                 x if x == OpCode::OpVolume as u8 => {
                     let volume = Self::number(chunk, arg) as f32;
-                    self.set_voice(|v| v.volume = volume);
+                    match &mut self.hit_line {
+                        Some(hit_line) => hit_line.volume = volume,
+                        None => self.set_voice(|v| v.volume = volume),
+                    }
                 }
                 x if x == OpCode::OpSwing as u8 => {
                     self.music_engine.set_swing(Self::number(chunk, arg));
@@ -697,19 +705,54 @@ impl VM {
                 }
                 x if x == OpCode::OpSnes as u8 => {
                     let amount = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
+                    if self.hit_line.is_some() {
+                        self.add_effect(Effect::Snes(amount));
+                        continue;
+                    }
                     // For the whole song, it reaches the drums too.
                     if self.music_engine.current_section.is_none() {
                         self.music_engine.snes = amount;
                     }
-                    self.set_voice(|v| v.snes = amount);
+                    // First on a line, the chip plays each note (as on the console); after
+                    // another effect, it runs on the line at that point of the chain.
+                    self.set_voice(|v| {
+                        if v.effects.chain.is_empty() {
+                            v.snes = amount;
+                        } else {
+                            v.snes = 0.0;
+                            std::sync::Arc::make_mut(&mut v.effects).add(Effect::Snes(amount));
+                        }
+                    });
                 }
                 x if x == OpCode::OpPan as u8 => {
                     let pan = Self::number(chunk, arg).clamp(-1.0, 1.0) as f32;
-                    self.set_voice(|v| v.pan = Some(pan));
+                    match &mut self.hit_line {
+                        Some(hit_line) => hit_line.pan = Some(pan),
+                        None => self.set_voice(|v| v.pan = Some(pan)),
+                    }
                 }
                 x if x == OpCode::OpDrive as u8 => {
                     let drive = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
-                    self.set_voice(|v| v.drive = drive);
+                    self.add_effect(Effect::Drive(drive));
+                }
+                x if x == OpCode::OpCrush as u8 => {
+                    let amount = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
+                    self.add_effect(Effect::Crush(amount));
+                }
+                x if x == OpCode::OpLowPass as u8 => {
+                    let hz = Self::number(chunk, arg).clamp(20.0, 20_000.0) as f32;
+                    self.add_effect(Effect::LowPass(hz));
+                }
+                x if x == OpCode::OpHighPass as u8 => {
+                    let hz = Self::number(chunk, arg).clamp(20.0, 20_000.0) as f32;
+                    self.add_effect(Effect::HighPass(hz));
+                }
+                x if x == OpCode::OpDelay as u8 => {
+                    let amount = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
+                    self.change_effects(|e| e.delay = amount);
+                }
+                x if x == OpCode::OpHitLine as u8 => {
+                    self.hit_line = (Self::number(chunk, arg) > 0.0).then(HitLine::default);
                 }
                 x if x == OpCode::OpLayer as u8 => {
                     let layer = Self::number(chunk, arg).clamp(0.0, 9.0) as u8;
@@ -763,7 +806,13 @@ impl VM {
                     }
                 }
                 x if x == OpCode::OpReverb as u8 => {
-                    self.music_engine.reverb = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
+                    let amount = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
+                    // Outside sections, the song's hall; after an instrument or drum, that line's send.
+                    if self.music_engine.current_section.is_none() {
+                        self.music_engine.reverb = amount;
+                    } else {
+                        self.change_effects(|e| e.reverb = Some(amount));
+                    }
                 }
                 _ => {} // OpReturn and arithmetic opcodes are not used by the language yet
             }
@@ -783,6 +832,19 @@ impl VM {
         if self.music_engine.current_section.is_none() {
             change(&mut self.global_voice);
         }
+    }
+
+    /// Change the effects of the drum line being read, or else of the voice.
+    fn change_effects(&mut self, change: impl Fn(&mut Effects)) {
+        match &mut self.hit_line {
+            Some(hit_line) => change(std::sync::Arc::make_mut(&mut hit_line.effects)),
+            None => self.set_voice(|v| change(std::sync::Arc::make_mut(&mut v.effects))),
+        }
+    }
+
+    /// An insert at the end of the line's chain (see [`Effects::add`]).
+    fn add_effect(&mut self, effect: Effect) {
+        self.change_effects(|e| e.add(effect));
     }
 
     /// A dynamic mark: notes from here play at `velocity`; an open hairpin in
@@ -865,6 +927,9 @@ impl VM {
         }
         let layer = self.hit_layer.unwrap_or(self.voice.layer);
         self.music_engine.add_hit_in_layer(instrument, beat, division, gain, layer, line);
+        if let Some(hit_line) = &self.hit_line {
+            self.music_engine.set_hit_line(instrument, line, hit_line);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1016,7 +1081,7 @@ impl VM {
             attack: self.voice.attack,
             release: self.voice.release,
             layer: self.voice.layer,
-            drive: self.voice.drive,
+            effects: self.voice.effects.clone(),
             snes: self.voice.snes,
             pan: self.voice.pan,
         });
@@ -1073,6 +1138,46 @@ mod tests {
         let song = "@salt 1\ntranspose 3\nsection a\n  transpose 0\n  piano wD4 |\n  bass transpose 12 wD2 |\nend\nsection b\n  piano wD4 |\nend\nplay a, b\n";
         assert_eq!(midis(song, "a"), vec![62, 50]);
         assert_eq!(midis(song, "b"), vec![65]);
+    }
+
+    #[test]
+    fn test_line_effects_run_in_the_order_written() {
+        use crate::effects::Effect;
+        let compile = |source: &str| {
+            let compiled = crate::driver::compile_with(source, None, false, None, false);
+            assert!(compiled.ok(), "{:?}", compiled.errors);
+            compiled.song
+        };
+        let song = compile(
+            "@salt 1\nreverb 0.3\nsection a\n  piano reverb 0.5 crush 0.3 drive 0.6 wD4 |\n  guitar drive 0.6 crush 0.3 delay 0.2 wD3 |\n  bass wD2 |\nend\nplay a\n",
+        );
+        let effects = |name: &str| {
+            let members = song.section_members("a");
+            members.iter().find(|m| m.label.as_deref() == Some(name)).unwrap().notes[0].effects.clone()
+        };
+        assert_eq!(effects("piano").chain, vec![Effect::Crush(0.3), Effect::Drive(0.6)]);
+        assert_eq!(effects("piano").reverb, Some(0.5));
+        assert_eq!(effects("guitar").chain, vec![Effect::Drive(0.6), Effect::Crush(0.3)]);
+        assert_eq!((effects("guitar").reverb, effects("guitar").delay), (None, 0.2), "the song's reverb, and an echo");
+        assert!(effects("bass").chain.is_empty() && effects("bass").reverb.is_none());
+        // `snes` first plays on each note (as before); after another effect it joins the chain.
+        let chip = compile("@salt 1\nsection a\n  piano snes 1 drive 0.5 wD4 |\n  organ drive 0.5 snes 1 wD4 |\nend\nplay a\n");
+        let members = chip.section_members("a");
+        let first = |name: &str| members.iter().find(|m| m.label.as_deref() == Some(name)).unwrap().notes[0].clone();
+        let (piano, organ) = (first("piano"), first("organ"));
+        assert_eq!((piano.snes, piano.effects.chain.clone()), (1.0, vec![Effect::Drive(0.5)]));
+        assert_eq!((organ.snes, organ.effects.chain.clone()), (0.0, vec![Effect::Drive(0.5), Effect::Snes(1.0)]));
+        // A drum line keeps its own settings; the next line does not inherit them.
+        let drums = compile(
+            "@salt 1\nsection a\n  snare volume 0.5 pan 0.3 crush 0.2 reverb 0 \"x...\"\n  kick \"x...\"\n  piano wD4 |\nend\nplay a\n",
+        );
+        let section = &drums.sections["a"];
+        assert_eq!(section.hit_lines.len(), 1, "{:?}", section.hit_lines.keys());
+        let snare = section.hit_lines.values().next().unwrap();
+        assert_eq!((snare.volume, snare.pan, snare.effects.reverb), (0.5, Some(0.3), Some(0.0)));
+        assert_eq!(snare.effects.chain, vec![Effect::Crush(0.2)]);
+        let piano = &drums.section_members("a").iter().find(|m| m.label.as_deref() == Some("piano")).unwrap().notes[0];
+        assert!(piano.effects.chain.is_empty() && piano.volume == 1.0 && piano.pan.is_none());
     }
 
     #[test]

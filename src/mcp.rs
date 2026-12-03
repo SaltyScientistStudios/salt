@@ -17,7 +17,7 @@ use std::sync::Arc;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub const INSTRUCTIONS: &str = "Salt is a small music language. First, call setup_samples: if samples are not set up yet, tell the user what it found \
-(Logic Pro or GarageBand libraries, the free libraries salt can download, their own samples) and ask which to use; download only with their OK. \
+(Logic Pro or GarageBand libraries, Ableton Live and Decent Sampler instruments, the free libraries salt can download, their own samples) and ask which to use; download only with their OK. \
 For music a game plays live (salt::realtime::Player) use only instruments instrument_catalog marks [ships]; the rest is for music rendered to WAV. \
 Call salt_reference once to learn the syntax, and song_examples for a complete song in the genre you are writing. \
 Use play_song to hear a song: it keeps looping in the live player (a web page with a play button, URL in the result), \
@@ -141,7 +141,7 @@ impl Server {
                         query
                     ))
                 } else if found.is_empty() {
-                    Ok("No .exs, .sfz or .sf2 instruments found in Logic's folders, ~/Music/Samples, ~/Samples, ~/Documents/soundfonts or the given folders. A folder of samples named by note (Piano C4.wav) also works with `instrument`.".to_string())
+                    Ok("No .exs, .sfz, .sf2, .dspreset or Ableton instruments found in Logic's and Ableton's folders, ~/Music/Samples, ~/Samples, ~/Documents/soundfonts or the given folders. A folder of samples named by note (Piano C4.wav) also works with `instrument`.".to_string())
                 } else {
                     Ok(format!(
                         "{} instrument file(s). Use one with: instrument name = \"<path>\"  (or drumkit \"<path>\" for a General MIDI drum kit)\n{}",
@@ -740,7 +740,7 @@ fn tool_list() -> Value {
         {
             "name": "find_instruments",
             "title": "Find sampled instruments",
-            "description": "List sampled instruments on this machine that `instrument` / `drumkit` can load: Logic Pro .exs instruments, .sfz files and SoundFont presets (`file.sf2#Preset`, one per preset) in the usual folders (and any `folders` given). Filter with `query`, e.g. piano, strings, kit.",
+            "description": "List sampled instruments on this machine that `instrument` / `drumkit` can load: Logic Pro .exs instruments, .sfz files, SoundFont presets (`file.sf2#Preset`, one per preset), Decent Sampler presets (.dspreset) and Ableton Live Sampler/Simpler presets (.adv, .adg) in the usual folders (and any `folders` given). Filter with `query`, e.g. piano, strings, kit.",
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "Only paths containing this text (case-insensitive)."},
                 "folders": {"type": "array", "items": {"type": "string"}, "description": "Extra folders to search."}
@@ -792,10 +792,10 @@ fn tool_list() -> Value {
         {
             "name": "setup_samples",
             "title": "Set up sample libraries",
-            "description": "Which instrument samples salt uses. Call it first. action \"status\" (default): what is on this machine (Logic Pro's or GarageBand's library, Reason, the free libraries: the shippable set (FreePats + MuseScore_General, 140 MB, made to go inside a game; VSCO and Salamander may ship too), VSCO 2, Salamander piano and Sonatina, the user's own SFZ files and SoundFonts), what is in use and which may ship in a game. action \"choose\" with `sources` (e.g. [\"shippable\", \"logic\"], or [\"builtin\"] for synthesized sounds only) saves the choice; instrument_catalog and find_instruments then offer only those. action \"download\" with `sources` fetches free libraries in the background (ask the user first, with the size). Never choose or download without the user's answer.",
+            "description": "Which instrument samples salt uses. Call it first. action \"status\" (default): what is on this machine (Logic Pro's or GarageBand's library, Ableton Live's Sampler and Simpler instruments, Decent Sampler instruments, Reason, the free libraries: the shippable set (FreePats + MuseScore_General, 140 MB, made to go inside a game; VSCO and Salamander may ship too), VSCO 2, Salamander piano and Sonatina, the user's own SFZ files and SoundFonts), what is in use and which may ship in a game. action \"choose\" with `sources` (e.g. [\"shippable\", \"logic\"], or [\"builtin\"] for synthesized sounds only) saves the choice; instrument_catalog and find_instruments then offer only those. action \"download\" with `sources` fetches free libraries in the background (ask the user first, with the size). Never choose or download without the user's answer.",
             "inputSchema": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["status", "choose", "download"]},
-                "sources": {"type": "array", "items": {"type": "string"}, "description": "Source ids: shippable, logic, garageband, vsco, salamander, sonatina, own, builtin."}
+                "sources": {"type": "array", "items": {"type": "string"}, "description": "Source ids: shippable, logic, garageband, ableton, decentsampler, vsco, salamander, sonatina, own, builtin."}
             }}
         },
         {
@@ -924,7 +924,7 @@ tempo 92                  // quarter notes per minute (10-1000); `bpm 92` is the
 time_signature 6/8        // N/M, M = 1 2 4 8 16 32; a bar holds N*4/M quarter notes (6/8 = 3, 7/8 = 3.5)
 key D dorian              // the key (`scale D_dorian` is the same): spelling, scale degrees, the analysis
 swing 0.6                 // 0.5 straight .. 0.66 triplet swing; per section or whole song
-reverb 0.35               // whole-song reverb, 0..1
+reverb 0.35               // the song's hall, 0..1: what every line sends it unless the line sets its own
 
 instrument flute = flute_solo volume 0.8   // a name from instrument_catalog, with settings every line of it starts with
 instrument bass  = finger_bass
@@ -1016,6 +1016,13 @@ play intro, groove*2, intro             // name*N repeats; without `play`, secti
 - `reverb` is a concert hall: 0.25-0.35 for bands and lo-fi, 0.4-0.5 for orchestra, 0.6+ for a cathedral.
   `room "Prince Hall"` (song-wide) uses a recorded space from Logic's library instead: a real hall,
   church, chamber or plate; `reverb` then sets how much of it is heard. instrument_catalog lists them.
+- Effects on a line go after the instrument (or a drum, before its pattern), like `volume`, and run in
+  the order written: `drive N` (amp), `crush N` (bit crusher), `snes N`, `lowpass N` / `highpass N`
+  (Hz, 20-20000). `guitar crush 0.3 drive 0.6 ...` crushes, then distorts. Then two sends:
+  `reverb N` (how much of the line goes to the song's hall; `reverb 0` keeps it dry) and `delay N`
+  (an echo one beat later, ping-ponging left and right). `piano reverb 0.5 volume 1.6 mf ...` puts the
+  tune in the hall while `bass reverb 0 lowpass 900 ...` stays dry and dark; `snare reverb 0.7 "..."`.
+  With no song-wide `reverb`, only lines that ask for it are in the hall.
 - `drive N` (0-1) after an instrument runs the line through a guitar amp: use it on a sampled clean
   guitar (Logic's Vintage Strat) for rock: `strat octave 3 drive 0.65 e1 & 5 e1 & 5 ...` (power chords),
   `drive 0.4` for a lead. Prefer it to the built-in `overdrive`, which sounds harsher.
@@ -1051,8 +1058,8 @@ player.replace(edited, true); // an edit swaps in at the next bar line
 ```
 Live music carries its samples inside the game, so it may use only instruments marked [ships] in
 instrument_catalog (the `ship_*` set: FreePats and MuseScore_General, small, and in listening tests as
-good as Logic's library) or built-in sounds. Logic, GarageBand, Sonatina, sample CDs and the user's own
-SoundFonts are for music rendered to a WAV (a menu theme, a trailer): the WAV is the composition,
+good as Logic's library) or built-in sounds. Logic, GarageBand, Ableton, Decent Sampler libraries, Sonatina,
+sample CDs and the user's own SoundFonts are for music rendered to a WAV (a menu theme, a trailer): the WAV is the composition,
 which their licenses allow; the raw samples are not. Never use ripped game audio in anything that ships.
 MuseScore_General is MIT: the game's credits must carry its license notice. `snes 1` gives the shippable
 set a cartridge sound.
@@ -1105,6 +1112,8 @@ Melodic lines do not repeat on their own, so a phrase with `*N` is how to fill l
 instrument grand = "/Library/Application Support/Logic/Sampler Instruments/01 Acoustic Pianos/Steinway Grand Piano 2.exs"
 instrument pads  = "~/Samples/MyPad.sfz"        // SFZ, a folder of samples named by note, or one audio file
 instrument harp_ = "~/Samples/Font.sf2#Harp"    // a SoundFont preset, by name (or part of it) or #bank:program
+instrument felt  = "~/Documents/Decent Sampler/Felt Piano/Felt Piano.dspreset" or piano  // Decent Sampler
+instrument keys  = "~/Music/Ableton/User Library/Presets/Instruments/Sampler/Keys.adv" or piano // Ableton Sampler/Simpler
 sample snare     = "~/Samples/Font.sf2#Snare"   // one sound from a preset, as a drum
 drumkit "/Library/Application Support/Logic/Sampler Instruments/03 Drums & Percussion/04 Drum Kit Designer/Drum Kit Designer/Stereo/SoCal Kit.exs"
 section a
@@ -1112,7 +1121,8 @@ section a
 end_section
 ```
 SoundFonts (.sf2, and compressed .sf3) hold many presets: find_instruments lists each as `file.sf2#Preset`
-(salt decodes .sf3 itself, on every platform). A GM SoundFont's drum
+(salt decodes .sf3 itself, on every platform). Ableton's Drum Racks and synths, Kontakt and other locked
+libraries cannot load. A GM SoundFont's drum
 kit (usually bank 128) works with `drumkit "file.sf2#128:0"`. `drumkit` replaces the built-in drums with a kit mapped the General MIDI way (kick 36, snare 38, hats 42/46,
 toms 43/47/48, crash 49, ride 51). A second `drumkit` line fills in drums the first kit lacks (e.g. a shaker
 or cowbell). `sidechain 0.2` (0-1, song-wide) ducks the music under the kick so the low end stays clear.

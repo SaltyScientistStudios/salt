@@ -64,10 +64,13 @@ seven genres (lo-fi, rock, orchestral, chiptune, trap, funk, jazz); and the whol
   the ALSA development headers and `pkg-config` (`sudo apt install libasound2-dev pkg-config` on
   Debian and Ubuntu, `sudo dnf install alsa-lib-devel pkgconf-pkg-config` on Fedora). A game built
   with `default-features = false` needs neither.
+- **Everywhere:** salt reads WAV, AIFF, uncompressed CAF, FLAC and Ogg Vorbis audio, SFZ files,
+  `.sf2` and `.sf3` SoundFonts, Decent Sampler presets and Ableton Live's Sampler and Simpler
+  presets itself, and finds SoundFonts where Linux distributions install them
+  (`/usr/share/sounds/sf2`, `/usr/share/soundfonts`, `~/.local/share/soundfonts`).
 - **macOS only:** reading Logic Pro's and GarageBand's sample libraries and Logic's recorded rooms
-  (`room "Prince Hall"`), and decoding compressed audio other than `.sf3` SoundFonts (ALAC CAF, AAC,
-  MP3, FLAC) through AudioToolbox, with `afconvert` as the fallback. Everywhere, salt reads WAV,
-  AIFF, uncompressed CAF, SFZ, `.sf2` and `.sf3` SoundFonts itself.
+  (`room "Prince Hall"`), and decoding ALAC CAF, AAC and MP3 through AudioToolbox, with `afconvert`
+  as the fallback. On Linux and Windows, convert those to WAV or FLAC.
 - **For `salt-lang setup download`:** `git` (VSCO 2, Salamander, Sonatina), `curl` and a `tar` that
   can unpack `.7z` archives (the shippable set). That is bsdtar (libarchive), the `tar` of macOS;
   GNU tar, the usual `tar` on Linux, cannot unpack `.7z`, so put libarchive's `bsdtar` first on your
@@ -135,7 +138,7 @@ enemies are near". The agent's tools:
 | `song_examples` | Complete example songs by genre, to use as templates |
 | `setup_samples` | Which sample libraries are here and in use; choose them, or download the free ones (asks you first) |
 | `instrument_catalog` | Recommended sampled instruments that are installed, with roles, measured tuning, a declaration to copy, and which may ship in a game |
-| `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets) |
+| `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets, Decent Sampler and Ableton presets) |
 | `check_song` | Compile without playing: errors with suggestions, or the arrangement |
 | `analyze_song` | The "ears": the loudness arc, the chords that sound in each bar, clashes, sour melody notes, the melody's shape, tuning, grating sounds and the balance of the mix |
 | `show_notes` | One section bar by bar: every part's notes by name, with the chord |
@@ -234,7 +237,9 @@ The MCP tool `setup_samples` does the same, and asks you before choosing or down
 | `sonatina` | Sonatina Symphonic Orchestra: solo strings, choir, celesta, about 1.5 GB | CC Sampling Plus 1.0 | No: rendered music only |
 | `logic` | Logic Pro's library (macOS, if you own Logic). Logic 11's `Logic Pro Library.bundle` is found in `~/Music` or on another drive (or set `SALT_LOGIC_LIBRARY`); Settings > Sound Library downloads the full library, about 72 GB. | Apple's license | No: rendered music only |
 | `garageband` | GarageBand's smaller library (macOS; Logic's covers it) | Apple's license | No: rendered music only |
-| `own` | Your own `.sfz` files, SoundFonts (`.sf2`, `.sf3`) or folders of samples named by note, in `~/Music/Samples`, `~/Samples`, `~/Documents/soundfonts` or `~/Library/Audio/Sounds/Banks` | Yours to check | No: rendered music only |
+| `ableton` | Ableton Live's Sampler and Simpler presets (`.adv`) and the Instrument Racks built on them (`.adg`), in the User Library, installed Packs and the Core Library (macOS and Windows) | Ableton's license | No: rendered music only |
+| `decentsampler` | Decent Sampler instruments (`.dspreset`), such as Pianobook's free libraries, in `~/Documents/Decent Sampler`, `~/Music/Decent Sampler` or your own sample folders | Each library's own | No: rendered music only |
+| `own` | Your own `.sfz` files, SoundFonts (`.sf2`, `.sf3`) or folders of samples named by note, in `~/Music/Samples`, `~/Samples`, `~/Documents/soundfonts`, `~/Library/Audio/Sounds/Banks` (macOS), or `/usr/share/sounds/sf2`, `/usr/share/soundfonts` and `~/.local/share/soundfonts` (Linux) | Yours to check | No: rendered music only |
 | `builtin` | Salt's synthesized sounds | Part of salt | Yes |
 
 The rule: **music a game plays live ships the raw samples.** A game that plays songs as scripts
@@ -246,8 +251,13 @@ MuseScore_General license notice and the Salamander credit in the game's credits
 Never use ripped game audio. Check each library's license yourself; this table is a guide, not
 legal advice.
 
-Reason's sounds come packed in ReFills, which salt cannot open; samples exported from Reason as WAV
-files (one per note) work as a folder instrument.
+Some sounds stay inside the program that made them. Reason's come packed in ReFills, and Kontakt,
+HALion, Spitfire LABS and Native Instruments' libraries keep their samples in locked formats, which
+salt cannot open. Synthesizers (Ableton's Wavetable and Operator, Logic's Alchemy, any VST synth)
+make their sound as they play and have no samples to read. To use one of those sounds, record it
+into a sampler: export a note every few semitones as WAV files named by note (`Pad C3.wav`,
+`Pad C4.wav`) and use the folder as an instrument, or let Logic's Auto Sampler or Ableton's
+Sampler build the instrument.
 
 ## Command line
 
@@ -338,8 +348,10 @@ The `salt` library (`src/lib.rs`) and the `salt-lang` binary (`src/main.rs`):
 | `music` | Song model, instruments, drum synthesis, the offline renderer, WAV output |
 | `sampler` | Sampled instruments (EXS, SFZ, folders) and audio file reading |
 | `soundfont` | SoundFonts (`.sf2`, `.sf3`) |
+| `daw` | Other samplers' instruments: Decent Sampler (`.dspreset`) and Ableton Live (`.adv`, `.adg`) presets |
 | `ext_audio` | Compressed audio through macOS AudioToolbox (macOS only) |
 | `reverb` | The hall reverb and recorded rooms (impulse responses) |
+| `effects` | A line's effect chain (`drive`, `crush`, `lowpass`, `highpass`) and its sends to the hall and the echo (`reverb`, `delay`) |
 | `snes` | The Super Nintendo sound chip (`snes N`) |
 | `realtime` | Note-by-note playback with live changes (`Player`, `Performance`) |
 | `game` | The game music player (`GameMusic`): sections, layers, stingers, export and streaming |

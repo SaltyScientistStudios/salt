@@ -8,8 +8,8 @@
 //! Each note is rendered when it starts, with the tempo, key and instrument in force at
 //! that moment; drum hits are mixed as recorded. Then the mix goes through what the
 //! offline render does to the whole song: the drum-bus compressor, the duck under the
-//! kick, the hall (a streaming convolution with the same response) and the level the
-//! offline render would normalise to. With no changes the result matches the offline
+//! kick, the hall (a streaming convolution with the same response, fed by what each line
+//! sends it), the echo and the level the offline render would normalise to. With no changes the result matches the offline
 //! render (the tests check it sample by sample, within rounding).
 //!
 //! [`Performance`] does the work, a block at a time, on whatever thread calls it.
@@ -21,10 +21,11 @@
 //! - A note already sounding keeps the tempo, key and instrument it started with.
 //! - A muted track's notes are skipped, not rendered silently: a track brought back in
 //!   comes in with its next note.
-//! - A line with `drive` (an amp) is rendered a section at a time, so changes reach it
-//!   at its next pass.
+//! - A line with effects (`drive`, `crush`, `lowpass`...) is rendered a section at a
+//!   time, so changes reach it at its next pass.
 
-use crate::music::{amp, mix_into, render_played_note, HitSound, MusicEngine, NoteEvent, Played, RenderOptions, TimelineEntry};
+use crate::effects::{apply_chain, Echo, Effects};
+use crate::music::{mix_into, render_played_note, HitSound, MusicEngine, NoteEvent, Played, RenderOptions, Routing, TimelineEntry};
 use crate::sampler::SamplerRef;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -87,10 +88,10 @@ enum Event {
         right: f32,
     },
     Note(Box<PlannedNote>),
-    /// A line through an amp: its notes are mixed, then distorted together.
+    /// A line with effects: its notes are mixed, then run through them together.
     Line {
         notes: Vec<PlannedNote>,
-        drive: f32,
+        effects: Arc<Effects>,
         left: f32,
         right: f32,
     },
@@ -101,6 +102,8 @@ struct Scheduled {
     at: f64,
     track: usize,
     event: Event,
+    /// How much goes to the hall's bus and to the echo.
+    sends: (f32, f32),
 }
 
 /// A sound being played: mono audio placed in the stereo field.
@@ -111,6 +114,8 @@ struct Voice {
     right: f32,
     track: usize,
     drums: bool,
+    /// How much goes to the hall's bus and to the echo.
+    sends: (f32, f32),
 }
 
 /// A gain that glides to its target.
@@ -307,8 +312,12 @@ pub struct Performance {
     reverb: Option<(Convolver, f32)>,
     /// What the reverb is (amount, room), to tell whether a new version can keep its tail.
     reverb_kind: (u32, Option<String>),
+    routing: Routing,
+    echo: Option<Echo>,
     track_gain: Vec<Vec<f32>>,
     bus: [Vec<f32>; 4],
+    /// What the drums and the music send to the hall and the echo, this block.
+    send_bus: [Vec<f32>; 4],
 }
 
 impl Performance {
@@ -328,9 +337,12 @@ impl Performance {
         let mut hit_cache: HashMap<(usize, u32), Arc<Vec<f32>>> = HashMap::new();
         let mut events: Vec<Scheduled> = Vec::new();
         let mut lines: HashMap<usize, Vec<PlannedNote>> = HashMap::new();
+        let routing = engine.routing();
         for item in plan.played {
+            let sends = item.sends();
+            let sends = (if routing.custom { routing.reverb_gain(sends) } else { 0.0 }, sends.delay);
             match item {
-                Played::Hit { at, track, sound, gain, left, right } => {
+                Played::Hit { at, track, sound, gain, left, right, .. } => {
                     let audio = match sound {
                         HitSound::Rendered(audio) => audio,
                         HitSound::Recorded(audio, rate) => {
@@ -339,7 +351,7 @@ impl Performance {
                         }
                     };
                     let track = track_of(&track, true);
-                    events.push(Scheduled { at, track, event: Event::Hit { audio, left: gain * left, right: gain * right } });
+                    events.push(Scheduled { at, track, event: Event::Hit { audio, left: gain * left, right: gain * right }, sends });
                 }
                 Played::Note { at, held, offset, note, glide, swell, line, left, right, track } => {
                     let planned = PlannedNote { at, held, offset, note, glide, swell, left, right };
@@ -347,30 +359,24 @@ impl Performance {
                         Some((id, _)) => lines.entry(id).or_default().push(planned),
                         None => {
                             let track = track_of(&track, false);
-                            events.push(Scheduled { at, track, event: Event::Note(Box::new(planned)) });
+                            events.push(Scheduled { at, track, event: Event::Note(Box::new(planned)), sends });
                         }
                     }
                 }
-                Played::Line { id, start, drive, left, right, track } => {
+                Played::Line { id, start, effects, left, right, track } => {
                     let notes = lines.remove(&id).unwrap_or_default();
                     if !notes.is_empty() {
                         let track = track_of(&track, false);
-                        events.push(Scheduled { at: start, track, event: Event::Line { notes, drive, left, right } });
+                        events.push(Scheduled { at: start, track, event: Event::Line { notes, effects, left, right }, sends });
                     }
                 }
             }
         }
         let kick_track = tracks.iter().position(|t| t == "kick").unwrap_or(usize::MAX);
-        events.extend(plan.kicks.iter().map(|&at| Scheduled { at, track: kick_track, event: Event::Kick }));
+        events.extend(plan.kicks.iter().map(|&at| Scheduled { at, track: kick_track, event: Event::Kick, sends: (0.0, 0.0) }));
         events.sort_by(|a, b| a.at.total_cmp(&b.at));
 
-        let reverb_amount = if engine.reverb > 0.0 {
-            engine.reverb
-        } else if engine.room.is_some() {
-            0.4
-        } else {
-            0.0
-        };
+        let reverb_amount = routing.hall;
         let reverb = (reverb_amount > 0.0).then(|| {
             let (left, right, wet) = crate::reverb::responses(reverb_amount, engine.room.as_deref(), sample_rate);
             (Convolver::new(&left, &right), wet)
@@ -408,8 +414,11 @@ impl Performance {
             last_kick: None,
             reverb,
             reverb_kind: (reverb_amount.to_bits(), engine.room.as_ref().map(|r| r.name.clone())),
+            routing,
+            echo: routing.echo_beat.map(|beat| Echo::new(beat, sample_rate)),
             track_gain: vec![vec![1.0; BLOCK]; count],
             bus: [vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]],
+            send_bus: [vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]],
         }
     }
 
@@ -546,7 +555,17 @@ impl Performance {
             }
         }
         let [music_l, music_r, drums_l, drums_r] = &mut self.bus;
-        for b in [&mut *music_l, &mut *music_r, &mut *drums_l, &mut *drums_r] {
+        let [music_hall, drums_hall, music_echo, drums_echo] = &mut self.send_bus;
+        for b in [
+            &mut *music_l,
+            &mut *music_r,
+            &mut *drums_l,
+            &mut *drums_r,
+            &mut *music_hall,
+            &mut *drums_hall,
+            &mut *music_echo,
+            &mut *drums_echo,
+        ] {
             b.iter_mut().for_each(|s| *s = 0.0);
         }
         self.voices.retain(|voice| {
@@ -554,12 +573,20 @@ impl Performance {
             let until = (voice.start + voice.data.len() as u64).min(end);
             let gains = self.track_gain.get(voice.track);
             let (l, r) = if voice.drums { (&mut *drums_l, &mut *drums_r) } else { (&mut *music_l, &mut *music_r) };
+            let (hall, echo) = if voice.drums { (&mut *drums_hall, &mut *drums_echo) } else { (&mut *music_hall, &mut *music_echo) };
+            let mid = 0.5 * (voice.left + voice.right);
             for f in from..until {
                 let s = voice.data[(f - voice.start) as usize];
                 let i = (f - start) as usize;
                 let g = gains.map_or(1.0, |g| g[i]);
                 l[i] += s * voice.left * g;
                 r[i] += s * voice.right * g;
+                if voice.sends.0 > 0.0 {
+                    hall[i] += s * mid * g * voice.sends.0;
+                }
+                if voice.sends.1 > 0.0 {
+                    echo[i] += s * mid * g * voice.sends.1;
+                }
             }
             voice.start + voice.data.len() as u64 > end
         });
@@ -575,6 +602,8 @@ impl Performance {
                     if self.envelope > threshold { threshold * (self.envelope / threshold).powf(1.0 / 3.0) / self.envelope } else { 1.0 };
                 drums_l[i] *= gain * makeup;
                 drums_r[i] *= gain * makeup;
+                drums_hall[i] *= gain * makeup;
+                drums_echo[i] *= gain * makeup;
             }
         }
 
@@ -597,6 +626,8 @@ impl Performance {
                     let duck = 1.0 - d * shape as f32;
                     music_l[i] *= duck;
                     music_r[i] *= duck;
+                    music_hall[i] *= duck;
+                    music_echo[i] *= duck;
                 }
             }
             self.kicks.drain(..next);
@@ -607,8 +638,17 @@ impl Performance {
             right[i] = music_r[i] + drums_r[i];
         }
         if let Some((convolver, wet)) = &mut self.reverb {
-            let mid: Vec<f32> = left.iter().zip(right.iter()).map(|(l, r)| 0.5 * (l + r)).collect();
+            // Fed by what the lines send it, or by the whole mix when every line sends the same.
+            let mid: Vec<f32> = if self.routing.custom {
+                music_hall.iter().zip(drums_hall.iter()).map(|(m, d)| m + d).collect()
+            } else {
+                left.iter().zip(right.iter()).map(|(l, r)| 0.5 * (l + r)).collect()
+            };
             convolver.process(&mid, left, right, *wet);
+        }
+        if let Some(echo) = &mut self.echo {
+            let send: Vec<f32> = music_echo.iter().zip(drums_echo.iter()).map(|(m, d)| m + d).collect();
+            echo.process(&send, left, right);
         }
         let master = self.levels.master_gain;
         for i in 0..BLOCK {
@@ -651,8 +691,11 @@ impl Performance {
             if self.gains[track].silent() {
                 continue;
             }
+            let sends = self.events[index].sends;
             let voice = match &self.events[index].event {
-                Event::Hit { audio, left, right } => Voice { data: audio.clone(), start, left: *left, right: *right, track, drums: true },
+                Event::Hit { audio, left, right } => {
+                    Voice { data: audio.clone(), start, left: *left, right: *right, track, drums: true, sends }
+                }
                 Event::Note(planned) => {
                     let clock = std::time::Instant::now();
                     let data = self.render(planned, track);
@@ -666,9 +709,9 @@ impl Performance {
                             clock.elapsed().as_secs_f64() * 1000.0
                         );
                     }
-                    Voice { data: Arc::new(data), start, left: planned.left, right: planned.right, track, drums: false }
+                    Voice { data: Arc::new(data), start, left: planned.left, right: planned.right, track, drums: false, sends }
                 }
-                Event::Line { notes, drive, left, right } => {
+                Event::Line { notes, effects, left, right } => {
                     let line_start = self.events[index].at;
                     let mut buffer: Vec<f32> = Vec::new();
                     let sr = self.sample_rate as f64;
@@ -684,8 +727,8 @@ impl Performance {
                     if buffer.is_empty() {
                         continue;
                     }
-                    amp(&mut buffer, *drive, self.sample_rate);
-                    Voice { data: Arc::new(buffer), start, left: *left, right: *right, track, drums: false }
+                    apply_chain(&mut buffer, &effects.chain, self.sample_rate);
+                    Voice { data: Arc::new(buffer), start, left: *left, right: *right, track, drums: false, sends }
                 }
                 Event::Kick => unreachable!(),
             };
@@ -791,6 +834,9 @@ impl Performance {
         self.last_kick = old.last_kick;
         if self.reverb_kind == old.reverb_kind && self.reverb.is_some() {
             self.reverb = old.reverb.take();
+        }
+        if self.routing.echo_beat == old.routing.echo_beat && self.echo.is_some() {
+            self.echo = old.echo.take();
         }
         self.finished = false;
     }
@@ -1293,6 +1339,46 @@ mod tests {
         let until = (offline.arrangement_seconds * rate as f64) as usize - fade;
         let worst_body = offline.left[..until].iter().zip(&left[..until]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(worst_body < 1e-4, "largest difference {} (whole song {})", worst_body, worst);
+    }
+
+    #[test]
+    fn test_line_effects_and_sends_match_the_offline_render() {
+        // Lines with their own chains and sends, drums too, in a looping song.
+        let song = "@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nsidechain 0.5\nsection a\n  piano reverb 0.7 delay 0.3 octave 4 qD4 qF4 qA4 qC5 | h{Dm7} h{Gm7} |\n  bass reverb 0 crush 0.4 lowpass 900 octave 2 hD2 hA1 | hG1 hA1 |\n  kick \"x...x...x...x...\"\n  snare reverb 0.8 volume 0.7 highpass 200 \"....x.......x...\"\n  hihat delay 0.2 \"x.x.x.x.x.x.x.x.\"\nend\nplay a\n";
+        let engine = compile(song);
+        let rate = 22_050;
+        for looping in [false, true] {
+            let offline = engine.render_with(rate, &RenderOptions { seamless_loop: looping, ..RenderOptions::default() });
+            let levels = Levels::measure(&engine, rate, looping);
+            let mut performance = Performance::new(&engine, rate, levels, looping);
+            let length = offline.left.len();
+            if looping {
+                // A loop is heard from its third pass on: the echoes ring longer than one
+                // pass, so the first two have less coming round from before.
+                let (left, right) = perform(&mut performance, 3 * length);
+                let worst = offline
+                    .left
+                    .iter()
+                    .zip(&left[2 * length..])
+                    .chain(offline.right.iter().zip(&right[2 * length..]))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                // Any looping song differs by about 0.015 where the loop comes round, effects
+                // or not (the real-time mix carries its state across; the offline one folds).
+                assert!(worst < 0.025, "third pass of the loop: largest difference {}", worst);
+                continue;
+            }
+            let (left, right) = perform(&mut performance, length);
+            // The offline render fades out its last 50 ms; compare up to there.
+            let (from, until) = (0, (offline.arrangement_seconds * rate as f64) as usize - (rate as f64 * 0.05) as usize);
+            let worst = offline.left[from..until]
+                .iter()
+                .zip(&left[from..until])
+                .chain(offline.right[from..until].iter().zip(&right[from..until]))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "largest difference {}", worst);
+        }
     }
 
     #[test]

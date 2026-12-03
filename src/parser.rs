@@ -7,9 +7,30 @@ use std::collections::{HashMap, HashSet};
 /// Statement words that are not reserved by the scanner but mean something
 /// at the start of a line.
 /// Settings an instrument's declaration may carry.
-const INSTRUMENT_SETTINGS: [&str; 9] = ["octave", "volume", "attack", "release", "layer", "drive", "pan", "transpose", "snes"];
+const INSTRUMENT_SETTINGS: [&str; 14] = [
+    "octave",
+    "volume",
+    "attack",
+    "release",
+    "layer",
+    "drive",
+    "pan",
+    "transpose",
+    "snes",
+    "crush",
+    "lowpass",
+    "highpass",
+    "reverb",
+    "delay",
+];
 
-const CONTEXTUAL_KEYWORDS: [&str; 15] = [
+/// Settings an instrument line may carry after the instrument (`piano reverb 0.4 ...`).
+const LINE_SETTINGS: [&str; 14] = INSTRUMENT_SETTINGS;
+
+/// Settings a drum line may carry (`snare volume 0.8 crush 0.3 reverb 0.5 "..."`).
+const DRUM_LINE_SETTINGS: [&str; 10] = ["layer", "volume", "pan", "drive", "crush", "snes", "lowpass", "highpass", "reverb", "delay"];
+
+const CONTEXTUAL_KEYWORDS: [&str; 19] = [
     "octave",
     "wave",
     "volume",
@@ -25,6 +46,10 @@ const CONTEXTUAL_KEYWORDS: [&str; 15] = [
     "room",
     "transpose",
     "snes",
+    "crush",
+    "lowpass",
+    "highpass",
+    "delay",
 ];
 
 /// Dynamic marks in note lines and the velocity each one plays at.
@@ -68,6 +93,10 @@ pub struct Parser<'a> {
     line_dynamic: f64,
     /// A drum line set its own `layer`, to be reset when the line ends.
     hit_layer_open: bool,
+    /// A drum line with its own settings is open (closed at the end of the line).
+    hit_line_open: bool,
+    /// Reading the settings of one instrument or drum line (where `reverb` is that line's send).
+    line_settings: bool,
     /// Parsing the notes of a `phrase` definition.
     defining_phrase: bool,
     /// Lines of phrase definitions that had errors: using the phrase does not repeat them.
@@ -105,6 +134,8 @@ impl<'a> Parser<'a> {
             hairpin: None,
             line_dynamic: 80.0,
             hit_layer_open: false,
+            hit_line_open: false,
+            line_settings: false,
             defining_phrase: false,
             faulty_phrase_lines: std::collections::HashSet::new(),
             section_token: 0,
@@ -575,10 +606,16 @@ impl<'a> Parser<'a> {
 
     fn parse_instrument_notes(&mut self, chunk: &mut Chunk, instrument: &str) {
         self.hit_layer_open = false;
+        self.hit_line_open = false;
         self.parse_instrument_notes_inner(chunk, instrument);
+        self.line_settings = false;
         if self.hit_layer_open {
             self.hit_layer_open = false;
             chunk.add_hit_layer(-1.0, self.previous().line as u64);
+        }
+        if self.hit_line_open {
+            self.hit_line_open = false;
+            chunk.add_hit_line(false, self.previous().line as u64);
         }
     }
 
@@ -587,6 +624,9 @@ impl<'a> Parser<'a> {
         if self.current_section.is_none() {
             self.error_at(line as u64, format!("'{}' must be inside a section (section name ... end_section)", instrument));
             self.skip_to_end_of_line();
+            return;
+        }
+        if !self.parse_drum_line_settings(chunk, line as u64) {
             return;
         }
         // `kick layer 2 "x..."`: this line's hits belong to intensity layer 2.
@@ -610,6 +650,9 @@ impl<'a> Parser<'a> {
                     return;
                 }
             }
+        }
+        if !self.parse_drum_line_settings(chunk, line as u64) {
+            return;
         }
         let starts_pattern = self.check(TokenType::String)
             || (is_name(self.peek()) && matches!(self.phrases.get(self.peek().lexeme), Some(Phrase::Drums(_))));
@@ -781,6 +824,27 @@ impl<'a> Parser<'a> {
         chunk.add_pattern_bars(instrument, bars.len(), line as u64);
     }
 
+    /// A drum line's own settings, before its pattern: `snare volume 0.8 pan 0.2 crush 0.3
+    /// reverb 0.5 "..."` (`layer` is read apart). False after an error (the line is skipped).
+    fn parse_drum_line_settings(&mut self, chunk: &mut Chunk, line: u64) -> bool {
+        while self.check(TokenType::Identifier) && DRUM_LINE_SETTINGS.contains(&self.peek().lexeme) && self.peek().lexeme != "layer" {
+            if !self.hit_line_open {
+                chunk.add_hit_line(true, line);
+                self.hit_line_open = true;
+            }
+            let word = self.peek().lexeme;
+            self.line_settings = true;
+            let errors_before = self.error_reporter.count();
+            self.parse_voice_setting(chunk, word);
+            self.line_settings = false;
+            if self.error_reporter.count() > errors_before {
+                self.skip_to_end_of_line();
+                return false;
+            }
+        }
+        true
+    }
+
     /// `synth [@] notes...`: one melodic voice. Each synth line starts at the
     /// beginning of the section, so several synth lines play together.
     fn parse_synth_notes(&mut self, chunk: &mut Chunk) {
@@ -803,6 +867,8 @@ impl<'a> Parser<'a> {
         let voice = format!("{}~{}", parent, count);
         chunk.add_section(&voice, line as u64);
         self.last_voice = Some(voice.clone());
+        // Settings read from here to the notes belong to this line (`reverb` is its send).
+        self.line_settings = true;
         if let Some(wave) = instrument {
             chunk.add_wave(wave, line as u64);
             self.apply_instrument_defaults(chunk, wave);
@@ -818,12 +884,13 @@ impl<'a> Parser<'a> {
                 self.advance();
                 chunk.add_wave(word, line as u64);
                 self.apply_instrument_defaults(chunk, word);
-            } else if matches!(word, "octave" | "volume" | "attack" | "release" | "layer" | "drive" | "pan" | "transpose" | "snes") {
+            } else if LINE_SETTINGS.contains(&word) {
                 self.parse_voice_setting(chunk, word);
             } else {
                 break;
             }
         }
+        self.line_settings = false;
         if !self.match_token(TokenType::AtSymbol) {
             self.match_token(TokenType::Colon);
         }
@@ -1427,7 +1494,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `octave N`, `wave name`, `volume N`, `reverb N`.
+    /// `octave N`, `wave name`, `volume N`, `reverb N`, and the line effects (`drive`,
+    /// `crush`, `snes`, `lowpass`, `highpass`, `delay`).
     fn parse_voice_setting(&mut self, chunk: &mut Chunk, keyword: &str) {
         let line = self.advance().line as u64;
         self.match_token(TokenType::Equal);
@@ -1610,13 +1678,69 @@ impl<'a> Parser<'a> {
                 let value = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
                 match value {
                     Some(Ok(amount)) if (0.0..=1.0).contains(&amount) => {
-                        if self.current_section.is_some() {
-                            self.error_at(line, "'reverb' applies to the whole song; put it outside sections".to_string());
+                        // Outside sections: the song's hall. After an instrument or a drum:
+                        // how much of that line goes to it.
+                        if self.current_section.is_some() && !self.line_settings {
+                            self.error_at(
+                                line,
+                                "'reverb' goes outside sections (the whole song) or right after an instrument or drum, like: piano reverb 0.5 q1 q3"
+                                    .to_string(),
+                            );
                         } else {
                             chunk.add_reverb(amount, line);
                         }
                     }
                     _ => self.error_at(line, "Expected a reverb amount from 0 to 1, like: reverb 0.3".to_string()),
+                }
+            }
+            "delay" => {
+                let value = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
+                match value {
+                    Some(Ok(amount)) if (0.0..=1.0).contains(&amount) => {
+                        chunk.add_delay(amount, line);
+                    }
+                    _ => self.error_at(
+                        line,
+                        "Expected an amount from 0 to 1 after 'delay', like: delay 0.3 (an echo a beat later, then softer ones left and right)"
+                            .to_string(),
+                    ),
+                }
+            }
+            "crush" => {
+                let value = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
+                match value {
+                    Some(Ok(amount)) if (0.0..=1.0).contains(&amount) => {
+                        chunk.add_crush(amount, line);
+                    }
+                    _ => self.error_at(
+                        line,
+                        "Expected an amount from 0 to 1 after 'crush', like: crush 0.4 (a bit crusher: fewer bits, a lower sample rate)"
+                            .to_string(),
+                    ),
+                }
+            }
+            "lowpass" | "highpass" => {
+                let value = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
+                match value {
+                    Some(Ok(hz)) if (20.0..=20_000.0).contains(&hz) => {
+                        if keyword == "lowpass" {
+                            chunk.add_lowpass(hz, line);
+                        } else {
+                            chunk.add_highpass(hz, line);
+                        }
+                    }
+                    _ => self.error_at(
+                        line,
+                        format!(
+                            "Expected a frequency in Hz from 20 to 20000 after '{}', like: {}",
+                            keyword,
+                            if keyword == "lowpass" {
+                                "lowpass 800 (darker: cuts what is above)"
+                            } else {
+                                "highpass 300 (thinner: cuts what is below)"
+                            }
+                        ),
+                    ),
                 }
             }
             _ => unreachable!(),
@@ -1977,7 +2101,8 @@ impl<'a> Parser<'a> {
             "section" => self.parse_section_declaration(chunk),
             "end_section" => self.parse_end_section(chunk),
             "play" => self.parse_play_section(chunk),
-            "octave" | "volume" | "wave" | "swing" | "reverb" | "attack" | "release" | "humanize" | "layer" | "drive" | "pan" | "room" => {
+            "octave" | "volume" | "wave" | "swing" | "reverb" | "attack" | "release" | "humanize" | "layer" | "drive" | "pan" | "room"
+            | "crush" | "lowpass" | "highpass" | "delay" => {
                 let errors_before = self.error_reporter.count();
                 self.parse_voice_setting(chunk, keyword);
                 if self.error_reporter.count() > errors_before {
@@ -2976,5 +3101,32 @@ mod tests {
         assert_eq!(count_opcode_occurrences(&chunk, 0x82), 1);
         let (_, errors) = parse_source("section a\nguitar drive 3 q1\nend_section");
         assert!(errors.iter().any(|e| e.contains("after 'drive'")), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_line_effects_and_sends() {
+        // After an instrument: the line's send to the hall, its echo and its chain.
+        let (chunk, errors) =
+            parse_source("reverb 0.3\nsection a\npiano reverb 0.5 volume 1.6 h1 h3 |\nbass crush 0.4 lowpass 800 highpass 40 delay 0.3 w1 |\nend_section");
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert_eq!(count_opcode_occurrences(&chunk, 0x76), 2, "the song's reverb and the line's");
+        assert_eq!(count_opcode_occurrences(&chunk, 0x88), 1);
+        assert_eq!(count_opcode_occurrences(&chunk, 0x89), 1);
+        assert_eq!(count_opcode_occurrences(&chunk, 0x8a), 1);
+        assert_eq!(count_opcode_occurrences(&chunk, 0x8b), 1);
+        // On its own line inside a section, `reverb` has no line to belong to.
+        let (_, errors) = parse_source("section a\nreverb 0.5\npiano q1\nend_section");
+        assert!(errors.iter().any(|e| e.contains("right after an instrument")), "{:?}", errors);
+        // Drum lines take settings before their pattern, `layer` too, in any order.
+        let (chunk, errors) = parse_source(
+            "section a\nsnare reverb 0.6 crush 0.3 volume 0.8 pan 0.2 \"....x...\"\nkick layer 1 delay 0.2 \"x...\"\nend_section",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert_eq!(count_opcode_occurrences(&chunk, 0x8c), 4, "two drum lines opened and closed");
+        // Out of range.
+        let (_, errors) = parse_source("section a\npiano lowpass 5 q1\nend_section");
+        assert!(errors.iter().any(|e| e.contains("after 'lowpass'")), "{:?}", errors);
+        let (_, errors) = parse_source("section a\nsnare crush 2 \"x...\"\nend_section");
+        assert!(errors.iter().any(|e| e.contains("after 'crush'")), "{:?}", errors);
     }
 }

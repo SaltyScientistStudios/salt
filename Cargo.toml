@@ -30,7 +30,10 @@ default = ["playback"]
 playback = ["dep:cpal"]
 
 [dependencies]
+claxon = "0.4"
 cpal = { version = "0.15", optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hound = "3.5"
 lewton = "0.10"
+roxmltree = "0.20"
 serde_json = "1"
