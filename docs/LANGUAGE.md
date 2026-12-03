@@ -13,6 +13,7 @@ and complete songs from `song_examples` (also in [`examples/songs/`](../examples
 - [Melody](#melody)
 - [Expression](#expression)
 - [Phrases](#phrases)
+- [Synth patches](#synth-patches)
 - [Sampled instruments](#sampled-instruments)
 - [Drums](#drums)
 - [Game music: layers and stingers](#game-music-layers-and-stingers)
@@ -228,6 +229,29 @@ section chorus
   kick beat*3 fill                         // drum patterns chain bar after bar
 end_section
 ```
+
+## Synth patches
+Salt's synthesizer makes a sound from oscillators, a filter and envelopes, with no samples, so it ships
+in games like the built-in sounds. Declare a patch before the sections, then play it by name like any
+instrument (`acid octave 2 e1 e1 e8 e1`; also in `then` lines and phrases):
+```salt
+patch acid
+  osc saw                                   // sine, triangle, saw, square, pulse or noise
+  osc square octave -1 level 0.4            // octave, semitones, cents, level (0-4), width (pulse, 0.05-0.95)
+  unison 5 detune 20                        // voices per oscillator (1-9), cents between the outer two
+  filter lowpass 400 resonance 0.75 slope 24 keytrack 0.3   // lowpass, highpass or bandpass at Hz; slope 12 or 24
+  filter_envelope amount 3500 decay 0.18 sustain 0 velocity 0.6   // Hz it opens by; attack, decay, sustain, release
+  envelope attack 0.002 decay 0.3 sustain 0.6 release 0.08        // the level (a line's attack/release still win)
+  pitch_envelope semitones 12 decay 0.05    // starts that far off and falls into the note (kicks, zaps)
+  lfo cutoff rate 0.25 depth 900 shape triangle   // pitch (cents), cutoff (Hz), volume (0-1) or width; delay N
+  drive 0.35                                // saturation after the filter, 0-1
+end_patch
+```
+An lfo's shape is sine, triangle, square, saw or random; its rate is in Hz (at 120 bpm, 2 Hz is once a
+beat). Starting points: a supersaw is `osc saw`, `unison 7 detune 35`, `envelope attack 0.15 sustain 0.85
+release 0.6` and `filter lowpass 2500`; a pluck is `envelope attack 0 decay 0.2 sustain 0` with
+`filter_envelope amount 3000 decay 0.15`; a wobble bass is `filter lowpass 300 resonance 0.5` with
+`lfo cutoff rate 2 depth 1200`; a laser is `osc pulse width 0.25` with `pitch_envelope semitones 24 decay 0.12`.
 
 ## Sampled instruments
 

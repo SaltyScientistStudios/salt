@@ -34,6 +34,10 @@ salt-lang live hello.slt     # loop it with a web player at http://127.0.0.1:787
 salt-lang render hello.slt   # write hello.wav
 ```
 
+Salt has its own synthesizer for electronic sounds: write a patch of oscillators, a filter with its own
+envelope, LFOs and detuned unison ([Synth patches](docs/LANGUAGE.md#synth-patches)), and it plays
+everywhere salt does, games included, with no samples.
+
 Without sample libraries every instrument uses salt's own synthesized sounds; with them, the same
 song plays sampled instruments ([Samples and licensing](#samples-and-licensing)). Complete songs are in
 [`examples/songs/`](examples/songs/): three game themes made only from sounds a game may ship
@@ -363,6 +367,7 @@ The `salt` library (`src/lib.rs`) and the `salt-lang` binary (`src/main.rs`):
 | `analysis` | `analyze_song`, `mix_levels`, tuning, the instrument catalog |
 | `score` | MusicXML sheet music |
 | `midi` | Standard MIDI files: a song out to a DAW, and a MIDI file in as a salt song |
+| `synth` | Synth patches: oscillators with unison, a filter and its envelope, envelopes and LFOs |
 | `upgrade` | Moves songs to the current language version |
 | `setup` | Sample sources, the config file and downloads |
 | `live` | The looping live player with hot swapping (`playback` feature) |

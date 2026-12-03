@@ -94,6 +94,8 @@ pub enum OpCode {
     OpDelay = 0x8b,
     /// A drum line with its own settings starts (1) or ends (0): `snare reverb 0.5 "..."`.
     OpHitLine = 0x8c,
+    /// `patch name ... end_patch`: a synth sound, its name and lines in one string.
+    OpPatch = 0x8d,
 }
 
 impl OpCode {
@@ -494,6 +496,15 @@ impl Chunk {
     }
 
     /// `drumkit "path"`: replace the built-in drums with a sampled kit.
+    /// A synth patch: its name, then each of its lines as "source line<TAB>text".
+    pub fn add_patch(&mut self, name: &str, lines: &[(u64, String)], line: u64) -> usize {
+        let mut text = name.to_string();
+        for (n, l) in lines {
+            text.push_str(&format!("\n{}\t{}", n, l));
+        }
+        self.op_with_string(OpCode::OpPatch, &text, line)
+    }
+
     pub fn add_drumkit(&mut self, path: &str, line: u64) -> usize {
         self.op_with_string(OpCode::OpDrumKit, path, line)
     }

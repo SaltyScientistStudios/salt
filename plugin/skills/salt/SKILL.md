@@ -61,10 +61,14 @@ Use salt one of two ways:
 - Sections are game states that loop until the game switches; `layer N` parts come in as intensity
   rises. Write sections as whole-bar loops with a calm, complete layer 0.
 - Music a game plays live (`salt::realtime::Player`) ships its raw samples inside the game. Use only
-  instruments the catalog marks **[ships]** (the `ship_*` set, VSCO, Salamander) or built-in sounds.
+  instruments the catalog marks **[ships]** (the `ship_*` set, VSCO, Salamander), built-in sounds or
+  synth patches.
   Logic, GarageBand, Ableton, Decent Sampler libraries, Sonatina and the user's own SoundFonts are for
   music rendered to WAV. Never use ripped game audio.
 - `snes 1` gives any song the sound of the Super Nintendo's sound chip.
+- For electronic sounds, write a synth patch (`patch name`, `osc`, `unison`, `filter`,
+  `filter_envelope`, `envelope`, `pitch_envelope`, `lfo`, `drive`, `end_patch`; the reference has the
+  words). Salt makes the sound itself, so a patch needs no samples and ships in any game.
 - Each line can carry its own effects after the instrument (or a drum, before its pattern), run in the
   order written: `drive`, `crush`, `snes`, `lowpass`, `highpass`, then the sends `reverb N` (how much
   of the line goes to the song's hall; `reverb 0` keeps it dry) and `delay N` (a beat-long echo):

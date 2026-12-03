@@ -256,6 +256,8 @@ pub struct NoteEvent {
     pub volume: f32,
     /// A sampled instrument; when set it plays instead of `wave`.
     pub sampler: Option<crate::sampler::SamplerRef>,
+    /// A synth patch (`patch name ... end_patch`); when set it plays instead of `wave`.
+    pub synth: Option<Arc<crate::synth::Patch>>,
     /// Slides: (beats after `start`, frequency) for each note this one glides into.
     pub glide: Vec<(f64, f64)>,
     /// How hard the note is played (MIDI velocity, 1-127; 80 is mf). Picks the
@@ -318,9 +320,13 @@ fn sustains(note: &NoteEvent) -> bool {
             ];
             !short.iter().any(|w| name.contains(w)) && long.iter().any(|w| name.contains(w))
         }
-        None => {
-            matches!(note.wave, Wave::Strings | Wave::Pad | Wave::Choir | Wave::Brass | Wave::Flute | Wave::Sax | Wave::Organ | Wave::Lead)
-        }
+        None => match &note.synth {
+            Some(patch) => patch.sustains(),
+            None => matches!(
+                note.wave,
+                Wave::Strings | Wave::Pad | Wave::Choir | Wave::Brass | Wave::Flute | Wave::Sax | Wave::Organ | Wave::Lead
+            ),
+        },
     }
 }
 
@@ -2021,10 +2027,16 @@ fn render_any_from(note: &NoteEvent, frequency: f64, held: f64, offset: f64, sam
             let envelope = crate::sampler::Envelope { attack: note.attack.map(f64::from), release: note.release.map(f64::from), offset };
             sampler.render(frequency, held, note.volume * gain, note.velocity.round().clamp(1.0, 127.0) as u8, envelope, sample_rate)
         }
-        None => {
-            let steady = NoteEvent { frequency, volume: note.volume * velocity_gain(note.velocity, false), ..note.clone() };
-            render_note(&steady, held, sample_rate)
-        }
+        None => match &note.synth {
+            Some(patch) => {
+                let volume = note.volume * velocity_gain(note.velocity, false);
+                crate::synth::render(patch, frequency, held, volume, note.velocity, (note.attack, note.release), sample_rate)
+            }
+            None => {
+                let steady = NoteEvent { frequency, volume: note.volume * velocity_gain(note.velocity, false), ..note.clone() };
+                render_note(&steady, held, sample_rate)
+            }
+        },
     }
 }
 
@@ -2786,6 +2798,7 @@ mod tests {
             wave: Wave::Sine,
             volume: 1.0,
             sampler: None,
+            synth: None,
             glide: Vec::new(),
             velocity: 80.0,
             velocity_end: 80.0,
@@ -2813,6 +2826,7 @@ mod tests {
             wave: Wave::Bell,
             volume: 1.0,
             sampler: None,
+            synth: None,
             glide: Vec::new(),
             velocity: 80.0,
             velocity_end: 80.0,
@@ -2918,6 +2932,7 @@ mod tests {
                 wave,
                 volume: 1.0,
                 sampler: None,
+                synth: None,
                 glide: Vec::new(),
                 velocity: 80.0,
                 velocity_end: 80.0,
@@ -2966,6 +2981,7 @@ mod tests {
                 wave,
                 volume: 1.0,
                 sampler: None,
+                synth: None,
                 glide: Vec::new(),
                 velocity: 80.0,
                 velocity_end: 80.0,
@@ -3002,6 +3018,7 @@ mod tests {
             wave: Wave::Sine,
             volume: 1.0,
             sampler: None,
+            synth: None,
             glide: vec![(1.0, 659.26)],
             velocity: 80.0,
             velocity_end: 80.0,
@@ -3043,6 +3060,7 @@ mod tests {
                     wave: Wave::Pluck,
                     volume: 1.0,
                     sampler: None,
+                    synth: None,
                     glide: Vec::new(),
                     velocity: 80.0,
                     velocity_end: 80.0,
@@ -3073,6 +3091,7 @@ mod tests {
                 wave: Wave::Sine,
                 volume: 1.0,
                 sampler: None,
+                synth: None,
                 glide: Vec::new(),
                 velocity: v,
                 velocity_end: v,
@@ -3090,6 +3109,7 @@ mod tests {
                 wave: Wave::Sine,
                 volume: 1.0,
                 sampler: None,
+                synth: None,
                 glide: Vec::new(),
                 velocity: 80.0,
                 velocity_end: 80.0,
@@ -3148,6 +3168,7 @@ mod tests {
             wave,
             volume: 1.0,
             sampler: None,
+            synth: None,
             glide: Vec::new(),
             velocity: 80.0,
             velocity_end: 80.0,

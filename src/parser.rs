@@ -239,6 +239,7 @@ impl<'a> Parser<'a> {
             TokenType::HiHat => self.parse_instrument_notes(chunk, "hihat"),
             TokenType::Synth => self.parse_synth_notes(chunk),
             TokenType::Identifier if self.peek().lexeme == "instrument" => self.parse_instrument_declaration(chunk),
+            TokenType::Identifier if self.peek().lexeme == "patch" => self.parse_patch(chunk),
             TokenType::Identifier if self.peek().lexeme == "phrase" => self.parse_phrase_definition(),
             TokenType::Identifier if self.peek().lexeme == "drumkit" => self.parse_drumkit(chunk),
             TokenType::Identifier if self.instrument_names.contains(self.peek().lexeme) => self.parse_synth_notes(chunk),
@@ -1860,6 +1861,71 @@ impl<'a> Parser<'a> {
         chunk.add_instrument(&name, &path, &fallback, tune, line);
         self.instrument_names.insert(name);
         self.end_statement("the instrument");
+    }
+
+    /// `patch name`, lines of settings, `end_patch`: a synth sound lines play by name. The
+    /// lines are read from the source text (`crate::synth` knows their words).
+    fn parse_patch(&mut self, chunk: &mut Chunk) {
+        let line = self.advance().line as u64; // consume 'patch'
+        let Some(name) = self.take_name() else {
+            self.error_at(line, "Expected a name after 'patch', like: patch acid".to_string());
+            self.skip_to_end_of_line();
+            return;
+        };
+        if self.current_section.is_some() {
+            self.error_at(line, format!("Patch '{}' must be outside a section: declare it before the sections that play it", name));
+        }
+        let taken = drum_name(&name).is_some()
+            || CONTEXTUAL_KEYWORDS.contains(&name.as_str())
+            || name == "then"
+            || Wave::parse(&name).is_some()
+            || self.instrument_names.contains(&name);
+        if taken {
+            self.error_at(line, format!("'{}' is already a drum, instrument or keyword; pick another name for the patch", name));
+        }
+        self.end_statement("the patch's name");
+        let source = self.source.clone();
+        let text: Vec<&str> = source.lines().collect();
+        let mut lines: Vec<(u64, String)> = Vec::new();
+        let mut closed = false;
+        while !self.is_at_end() {
+            if self.check(TokenType::NewLine) {
+                self.advance();
+                continue;
+            }
+            let at = self.peek().line;
+            let raw = text.get(at.saturating_sub(1)).copied().unwrap_or("");
+            let words = raw.split("//").next().unwrap_or("").trim().to_string();
+            while !self.is_at_end() && self.peek().line == at {
+                self.advance();
+            }
+            if words == "end_patch" || words == "end" {
+                closed = true;
+                break;
+            }
+            if words.starts_with("section ") || words.starts_with("patch ") || words.starts_with("play ") {
+                self.error_at(at as u64, format!("Patch '{}' needs end_patch before this line", name));
+                break;
+            }
+            lines.push((at as u64, words));
+        }
+        if !closed && lines.last().is_some() && self.is_at_end() {
+            self.error_at(line, format!("Patch '{}' has no end_patch", name));
+        }
+        match crate::synth::Patch::parse(&name, &lines) {
+            Ok(_) => {
+                chunk.add_patch(&name, &lines, line);
+            }
+            Err(errors) => {
+                for (at, message) in errors {
+                    let raw = text.get((at as usize).saturating_sub(1)).copied().unwrap_or("");
+                    let column = raw.len() - raw.trim_start().len() + 1;
+                    let length = raw.split("//").next().unwrap_or("").trim().chars().count().max(1);
+                    self.report(Error::new(at as usize, message).at(column, length));
+                }
+            }
+        }
+        self.instrument_names.insert(name);
     }
 
     /// Apply an instrument's declared settings at the start of one of its lines.
