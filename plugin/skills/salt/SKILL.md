@@ -29,6 +29,8 @@ does the same as the command beside it.
 | Export for a game | `export_song` | `salt-lang export song.slt -o <folder>` |
 | MIDI out | `export_midi` | `salt-lang score song.slt -o song.mid` |
 | MIDI in | `import_midi` | `salt-lang import song.mid -o song.slt` (then name the parts, pick instruments, check it) |
+| Hum a melody | `record_melody` | (the live player's page records it; with `play_along` the song plays while they hum) |
+| From a recording | `listen_audio` | `salt-lang listen song.wav -o sketch.slt`; one voice (a hum): `salt-lang listen hum.m4a --melody --bpm 100` |
 
 ## Workflow
 

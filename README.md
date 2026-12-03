@@ -156,6 +156,8 @@ enemies are near". The agent's tools:
 | `export_song` | Write the per-section, per-layer stems and `song.json` a game loads |
 | `export_midi` | Write the notes and drums as a MIDI file for a DAW |
 | `import_midi` | Read a MIDI file into a salt song to edit |
+| `listen_audio` | Hear a recording and write a salt sketch of it: a song's tempo, key, chords, drums, parts, lead and bass, or one voice (a hum, a sung line, a solo) note by note |
+| `record_melody` | Let someone hum a melody into the microphone (along with the song, if they like) and write it down |
 
 mcp-name: io.github.SaltyScientistStudios/salt
 
@@ -289,6 +291,8 @@ salt-lang perform <song.slt> [--bench]       play in real time and change it as 
 salt-lang export <song.slt> [-o dir] [--rate 48000]
                                              render each section and layer for a game to ship
 salt-lang tuning <instrument file>           measure how far an instrument is from A440
+salt-lang listen <audio> [-o sketch.slt]     hear a recording (tempo, key, chords, drums, parts) and sketch it in salt
+salt-lang listen <audio> --melody [--bpm N]  follow one voice (a hum, a sung line, a solo, a vocal stem) note by note
 salt-lang instruments [query] [--check]      list sampled instruments; --check loads each
 salt-lang catalog                            recommended sampled instruments that are installed
 salt-lang setup                              which sample libraries are here and in use

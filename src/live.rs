@@ -367,6 +367,24 @@ impl LivePlayer {
         self.sample_rate
     }
 
+    /// The loaded song's audio from `from` seconds, `seconds` long (less at the end):
+    /// left, right and sample rate. None when nothing is loaded there.
+    pub fn audio(&self, from: f64, seconds: f64) -> Option<(Vec<f32>, Vec<f32>, u32)> {
+        let (pcm, channels, rate) = {
+            let t = self.transport.lock().unwrap_or_else(PoisonError::into_inner);
+            let track = t.track.as_ref()?;
+            (track.pcm.clone(), track.channels, track.sample_rate)
+        };
+        let track = Track { pcm, channels, bar_starts: Vec::new(), sections: Vec::new(), timeline: Vec::new(), sample_rate: rate };
+        let sr = rate as f64;
+        let (a, b) = ((from.max(0.0) * sr) as usize, (((from + seconds).max(0.0) * sr) as usize).min(track.len()));
+        if a >= b {
+            return None;
+        }
+        let (left, right) = (a..b).map(|i| track.frame(i)).unzip();
+        Some((left, right, rate))
+    }
+
     pub fn info(&self) -> SongInfo {
         self.info.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }

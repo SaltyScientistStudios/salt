@@ -72,6 +72,11 @@ Usage:
   salt-lang upgrade <song.slt> [-o out.slt | --in-place]
                                              rewrite a song in the current language version (note names), checked to play the same
   salt-lang tuning <instrument file>         measure how far an instrument is from A440
+  salt-lang listen <audio> [--lines] [-o sketch.slt] [--from S] [--to S]
+                                             hear a recording: tempo, key, chords, drums, parts, lead and bass;
+                                             write a salt sketch (--lines: the lead, bass and chords bar for bar)
+  salt-lang listen <audio> --melody [--bpm N] [--instrument name] [-o tune.slt]
+                                             follow one voice (a hum, a sung line, a solo, a vocal stem) note by note
   salt-lang setup                            which sample libraries are here and in use
   salt-lang setup use logic,vsco,salamander  choose the sample sources to use (builtin: none)
   salt-lang setup download shippable,vsco   download free libraries: shippable (FreePats and MuseScore_General,
@@ -116,6 +121,7 @@ fn main() {
         Some("perform") => with_file(&args[1..], |path, rest| cmd_perform(path, rest.iter().any(|a| a == "--bench"))),
         Some("export") => with_file(&args[1..], cmd_export),
         Some("analyze") => with_file(&args[1..], |path, _| cmd_analyze(path)),
+        Some("listen") => with_file(&args[1..], cmd_listen),
         Some("notes") => with_file(&args[1..], cmd_notes),
         Some("levels") => with_file(&args[1..], |path, _| cmd_levels(path)),
         Some("upgrade") => with_file(&args[1..], cmd_upgrade),
@@ -198,6 +204,44 @@ fn cmd_analyze(path: &Path) -> i32 {
     let levels = salt::analysis::part_levels(&compiled.song);
     println!("{}", salt::analysis::balance_report(&compiled.song, &levels));
     0
+}
+
+/// Listen to a recording: print what salt heard, and write (or print) a salt sketch.
+fn cmd_listen(path: &Path, rest: &[String]) -> i32 {
+    let seconds = |name: &str| option(rest, name).and_then(|v| v.parse::<f64>().ok());
+    let (from, to) = (seconds("--from"), seconds("--to"));
+    let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "recording".to_string());
+    let heard = if rest.iter().any(|a| a == "--melody") {
+        let instrument = option(rest, "--instrument").unwrap_or_else(|| "ship_piano".to_string());
+        salt::listen::melody_file(path, seconds("--bpm"), from, to).map(|m| (m.report(), m.to_salt(&title, &instrument)))
+    } else {
+        let lines = rest.iter().any(|a| a == "--lines");
+        salt::listen::listen_file(path, from, to).map(|l| (l.report(), if lines { l.lines_to_salt(&title) } else { l.to_salt(&title) }))
+    };
+    let (report, sketch) = match heard {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 65;
+        }
+    };
+    println!("{}", report);
+    match option(rest, "-o") {
+        Some(out) => match std::fs::write(&out, &sketch) {
+            Ok(()) => {
+                println!("Wrote the sketch to {}", out);
+                0
+            }
+            Err(e) => {
+                eprintln!("error: cannot write {}: {}", out, e);
+                74
+            }
+        },
+        None => {
+            println!("SKETCH\n{}", sketch);
+            0
+        }
+    }
 }
 
 fn cmd_score(path: &Path, rest: &[String]) -> i32 {

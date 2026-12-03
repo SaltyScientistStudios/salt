@@ -7,8 +7,8 @@ use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 7878;
 
@@ -16,6 +16,132 @@ pub const DEFAULT_PORT: u16 = 7878;
 const MAX_CONNECTIONS: usize = 16;
 /// Request line and headers together.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// A request body: a song's source. A recorded take may be larger.
+const MAX_BODY_BYTES: usize = 1 << 20;
+const MAX_TAKE_BYTES: usize = 32 << 20;
+
+/// A melody recorded on the page: mono audio, and where the song was when it started.
+#[derive(Clone)]
+pub struct Take {
+    pub id: u64,
+    pub samples: Vec<f32>,
+    pub rate: u32,
+    /// Seconds into the song when the recording started, when the song played along.
+    pub song_position: Option<f64>,
+}
+
+/// A take asked for from chat: the page shows `prompt` until the person records.
+#[derive(Clone)]
+struct Request {
+    id: u64,
+    prompt: String,
+    play_along: bool,
+}
+
+struct Takes {
+    request: Option<Request>,
+    latest: Option<Take>,
+    next_id: u64,
+    /// When the page last asked for the player's state (it does five times a second).
+    page_seen: Option<Instant>,
+}
+
+/// Takes recorded on the page, handed to whoever asked for them (the MCP server's
+/// record_melody).
+pub struct Recorder {
+    takes: Mutex<Takes>,
+    arrived: Condvar,
+}
+
+pub static RECORDER: Recorder =
+    Recorder { takes: Mutex::new(Takes { request: None, latest: None, next_id: 1, page_seen: None }), arrived: Condvar::new() };
+
+impl Recorder {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Takes> {
+        self.takes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ask the page for a take: it shows `prompt` and, with `play_along`, plays the song
+    /// while recording. Returns the take's id, for [`Recorder::wait`].
+    pub fn ask(&self, prompt: &str, play_along: bool) -> u64 {
+        let mut t = self.lock();
+        let id = t.next_id;
+        t.next_id += 1;
+        t.request = Some(Request { id, prompt: prompt.to_string(), play_along });
+        id
+    }
+
+    /// Wait up to `timeout` for take `id`.
+    pub fn wait(&self, id: u64, timeout: Duration) -> Option<Take> {
+        let guard = self.lock();
+        let (guard, _) = self
+            .arrived
+            .wait_timeout_while(guard, timeout, |t| t.latest.as_ref().is_none_or(|take| take.id != id))
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.latest.clone().filter(|take| take.id == id)
+    }
+
+    /// The last take recorded, asked for or not.
+    pub fn latest(&self) -> Option<Take> {
+        self.lock().latest.clone()
+    }
+
+    /// Whether the page is open in a browser (it asked for the state in the last few seconds).
+    pub fn page_open(&self) -> bool {
+        self.lock().page_seen.is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+    }
+
+    fn seen(&self) {
+        self.lock().page_seen = Some(Instant::now());
+    }
+
+    fn deliver(&self, samples: Vec<f32>, rate: u32, song_position: Option<f64>) -> u64 {
+        let mut t = self.lock();
+        let id = match t.request.take() {
+            Some(r) => r.id,
+            None => {
+                t.next_id += 1;
+                t.next_id - 1
+            }
+        };
+        t.latest = Some(Take { id, samples, rate, song_position });
+        self.arrived.notify_all();
+        id
+    }
+
+    fn state(&self) -> serde_json::Value {
+        let t = self.lock();
+        match &t.request {
+            Some(r) => json!({"armed": true, "id": r.id, "prompt": r.prompt, "play_along": r.play_along}),
+            None => json!({"armed": false, "last": t.latest.as_ref().map(|k| k.id)}),
+        }
+    }
+}
+
+/// Write a take as a 16-bit mono WAV.
+pub fn write_take(take: &Take, path: &std::path::Path) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    }
+    let data = take.samples.len() * 2;
+    let mut bytes = Vec::with_capacity(44 + data);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&take.rate.to_le_bytes());
+    bytes.extend_from_slice(&(take.rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(data as u32).to_le_bytes());
+    for v in &take.samples {
+        bytes.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
 
 /// Start the web page in a background thread; returns its URL.
 pub fn serve(player: Arc<LivePlayer>, port: Option<u16>) -> Result<String, String> {
@@ -99,15 +225,44 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
     if !allowed(&method, host.as_deref(), origin.as_deref(), x_salt, port) {
         return respond(&mut out, "403 Forbidden", "text/plain", "forbidden");
     }
-    let mut reader = reader.into_inner();
-    let mut body = vec![0u8; content_length.min(1 << 20)];
-    reader.read_exact(&mut body)?;
-    let body = String::from_utf8_lossy(&body).to_string();
-
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let limit = if path == "/api/take" { MAX_TAKE_BYTES } else { MAX_BODY_BYTES };
+    if content_length > limit {
+        return respond(&mut out, "413 Payload Too Large", "text/plain", "too large");
+    }
+    let mut reader = reader.into_inner();
+    let mut raw = vec![0u8; content_length];
+    reader.read_exact(&mut raw)?;
+    let body = if path == "/api/take" { String::new() } else { String::from_utf8_lossy(&raw).to_string() };
+    let param = |name: &str| query.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| percent_decode(v));
+
     match (method.as_str(), path) {
         ("GET", "/") => respond(&mut out, "200 OK", "text/html; charset=utf-8", PAGE),
-        ("GET", "/api/state") => respond(&mut out, "200 OK", "application/json", &state_json(player)),
+        ("GET", "/api/state") => {
+            RECORDER.seen();
+            respond(&mut out, "200 OK", "application/json", &state_json(player))
+        }
+        ("POST", "/api/record/start") => {
+            // The page is about to record: with play=1 the song starts where it stands.
+            if param("play").as_deref() == Some("1") {
+                player.play();
+            }
+            let s = player.status();
+            respond(&mut out, "200 OK", "application/json", &json!({"position": s.position, "playing": s.playing}).to_string())
+        }
+        ("POST", "/api/take") => {
+            // 16-bit little-endian mono samples at `rate`.
+            let Some(rate) = param("rate").and_then(|r| r.parse::<u32>().ok()).filter(|r| (8_000..=192_000).contains(r)) else {
+                return respond(&mut out, "400 Bad Request", "text/plain", "rate missing");
+            };
+            let samples: Vec<f32> = raw.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
+            if samples.len() < rate as usize / 2 {
+                return respond(&mut out, "400 Bad Request", "text/plain", "That take is under half a second: record a little longer.");
+            }
+            let position = param("position").and_then(|p| p.parse::<f64>().ok());
+            let id = RECORDER.deliver(samples, rate, position);
+            respond(&mut out, "200 OK", "application/json", &json!({"id": id}).to_string())
+        }
         ("POST", "/api/play") => {
             player.play();
             respond(&mut out, "200 OK", "application/json", &state_json(player))
@@ -215,6 +370,7 @@ pub fn state_json(player: &LivePlayer) -> String {
         "errors": s.info.errors,
         "warnings": s.info.warnings,
         "realtime": realtime_json(player),
+        "record": RECORDER.state(),
     })
     .to_string()
 }
@@ -314,6 +470,14 @@ const PAGE: &str = r##"<!DOCTYPE html>
   #tracks select, #live select { font:inherit; font-size:12px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:3px 6px; }
   input[type=range] { accent-color: var(--accent); }
   .num { font-variant-numeric: tabular-nums; min-width:3.2em; display:inline-block; text-align:right; }
+  #rec { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:grid; gap:8px; }
+  #rec.armed { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+  #rec strong { font-weight:600; }
+  #recbtn { min-width:110px; font-weight:600; }
+  #recbtn.on { background:var(--err); color:#1a0808; border-color:var(--err); }
+  #recprompt.ask { color:var(--accent); font-size:13px; }
+  #meter { width:140px; height:8px; background:var(--bg); border:1px solid var(--line); border-radius:4px; overflow:hidden; }
+  #meterbar { height:100%; width:0; background:var(--accent); transition:width .05s; }
 </style>
 </head>
 <body>
@@ -325,6 +489,16 @@ const PAGE: &str = r##"<!DOCTYPE html>
     <span id="status">loading…</span>
   </div>
   <div id="timeline"><div id="head"></div></div>
+  <div id="rec">
+    <div class="row"><strong>Record a melody</strong><span class="hint" id="recprompt">Hum or sing a line and salt writes it down as notes for Claude.</span></div>
+    <div class="row" style="flex-wrap:wrap">
+      <button id="recbtn">● Record</button>
+      <span class="num" id="rectime"></span>
+      <div id="meter" title="Microphone level"><div id="meterbar"></div></div>
+      <label class="hint"><input type="checkbox" id="along"> Play the song while I record (wear headphones, so the mic hears only you)</label>
+    </div>
+    <div class="hint" id="recstatus">Hum on "da" or "doo": each note's start is what salt listens for.</div>
+  </div>
   <div id="live">
     <div class="row"><label><input type="checkbox" id="rt"> Live controls</label><span class="hint" id="rthint">Plays the song note by note so you can change it while it plays. Takes as long as a render to prepare.</span></div>
     <div id="rtcontrols" hidden>
@@ -384,7 +558,70 @@ function render(s) {
   tl.querySelectorAll(".seg").forEach(e => e.classList.toggle("active", e.textContent === s.section));
   $("head").style.left = (s.duration ? s.position / s.duration * 100 : 0) + "%";
   if (s.realtime) renderLive(s.realtime);
+  renderRecord(s.record);
 }
+
+// ---- recording ----
+let rec = null, askedId = null;
+function renderRecord(r) {
+  if (!r) return;
+  $("rec").classList.toggle("armed", r.armed);
+  $("recprompt").classList.toggle("ask", r.armed);
+  $("recprompt").textContent = r.armed ? "Claude asks: " + (r.prompt || "hum a melody") : "Hum or sing a line and salt writes it down as notes for Claude.";
+  if (r.armed && askedId !== r.id) { askedId = r.id; $("along").checked = !!r.play_along; if (!rec) $("recstatus").textContent = "Press Record when you are ready, and Stop when you are done."; }
+}
+async function startRecording() {
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) { $("recstatus").textContent = "No microphone: " + e.message + " (allow the microphone for this page and try again)"; return; }
+  const ctx = new AudioContext();
+  const source = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const r = { ctx, stream, node, chunks: [], rate: ctx.sampleRate, position: null, started: false, t0: 0 };
+  node.onaudioprocess = e => {
+    const d = e.inputBuffer.getChannelData(0);
+    if (r.started) r.chunks.push(new Float32Array(d));
+    let peak = 0; for (let i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+    $("meterbar").style.width = Math.min(100, peak * 140) + "%";
+  };
+  source.connect(node); node.connect(ctx.destination);
+  const along = $("along").checked;
+  // Keep the audio from the moment the song is asked to start, not from the answer.
+  r.started = true; r.t0 = performance.now();
+  rec = r;
+  const started = await fetch("/api/record/start" + (along ? "?play=1" : ""), { method: "POST", headers: { "X-Salt": "1" } }).then(x => x.json());
+  r.position = along ? started.position : null;
+  $("recbtn").textContent = "■ Stop"; $("recbtn").classList.add("on");
+  $("recstatus").textContent = along ? "Recording, with the song from " + fmt(started.position) + "…" : "Recording…";
+}
+async function stopRecording() {
+  const r = rec; rec = null;
+  $("recbtn").textContent = "● Record"; $("recbtn").classList.remove("on"); $("rectime").textContent = ""; $("meterbar").style.width = "0";
+  r.node.disconnect(); r.stream.getTracks().forEach(t => t.stop()); await r.ctx.close();
+  if (r.position !== null && state && state.playing) call("/api/stop");
+  // Mono, about 22 kHz, 16-bit: plenty for a voice.
+  const factor = Math.max(1, Math.round(r.rate / 22050));
+  const total = r.chunks.reduce((n, c) => n + c.length, 0);
+  const out = new Int16Array(Math.floor(total / factor));
+  let acc = 0, k = 0, o = 0;
+  for (const c of r.chunks) for (let i = 0; i < c.length; i++) {
+    acc += c[i];
+    if (++k === factor) { out[o++] = Math.max(-1, Math.min(1, acc / factor)) * 32767; acc = 0; k = 0; }
+  }
+  const rate = Math.round(r.rate / factor), secs = (o / rate).toFixed(1);
+  $("recstatus").textContent = "Sending " + secs + " s…";
+  const q = "rate=" + rate + (r.position !== null ? "&position=" + r.position : "");
+  const res = await fetch("/api/take?" + q, { method: "POST", headers: { "X-Salt": "1", "Content-Type": "application/octet-stream" }, body: out.slice(0, o).buffer });
+  $("recstatus").textContent = res.ok ? "Sent " + secs + " s to salt: Claude has it now. Record again to replace it." : "Not sent: " + await res.text();
+}
+$("recbtn").onclick = () => rec ? stopRecording() : startRecording();
+setInterval(() => {
+  if (!rec) return;
+  const t = (performance.now() - rec.t0) / 1000;
+  $("rectime").textContent = fmt(t);
+  if (t > 180) stopRecording();
+}, 100);
 
 let trackKey = "", preparing = false, dragging = null;
 const control = q => fetch("/api/control?" + q, { method: "POST", headers: { "X-Salt": "1" } }).then(r => r.ok ? r.json().then(render) : r.text().then(t => { $("rthint").textContent = t; }));
@@ -454,7 +691,7 @@ call("/api/state");
 
 #[cfg(test)]
 mod tests {
-    use super::allowed;
+    use super::*;
 
     #[test]
     fn test_only_the_page_itself_may_use_the_player() {
@@ -472,5 +709,40 @@ mod tests {
         assert!(!allowed("POST", host, Some("https://evil.example"), false, 7878));
         assert!(!allowed("POST", host, Some("https://evil.example"), true, 7878));
         assert!(!allowed("POST", host, None, false, 7878));
+    }
+
+    #[test]
+    fn a_take_reaches_whoever_asked_for_it() {
+        let recorder =
+            Recorder { takes: Mutex::new(Takes { request: None, latest: None, next_id: 1, page_seen: None }), arrived: Condvar::new() };
+        let recorder = Arc::new(recorder);
+        let id = recorder.ask("Hum the hook", true);
+        assert_eq!(recorder.state()["prompt"], "Hum the hook");
+        let page = recorder.clone();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            page.deliver(vec![0.0; 22_050], 22_050, Some(4.5))
+        });
+        let take = recorder.wait(id, Duration::from_secs(5)).expect("the take arrives");
+        assert_eq!(sender.join().unwrap(), id);
+        assert_eq!((take.id, take.rate, take.song_position), (id, 22_050, Some(4.5)));
+        assert_eq!(recorder.state()["armed"], false, "answered requests leave the page");
+        // Nobody asked: the take is still kept, as the latest.
+        let other = recorder.deliver(vec![0.0; 22_050], 22_050, None);
+        assert!(other > id);
+        assert_eq!(recorder.latest().unwrap().id, other);
+        assert!(recorder.wait(other + 1, Duration::from_millis(20)).is_none());
+    }
+
+    #[test]
+    fn a_take_is_written_as_a_wav_salt_reads_back() {
+        let dir = std::env::temp_dir().join(format!("salt-take-test-{}", std::process::id()));
+        let path = dir.join("take.wav");
+        let samples: Vec<f32> = (0..2205).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        write_take(&Take { id: 1, samples: samples.clone(), rate: 22_050, song_position: None }, &path).unwrap();
+        let (back, rate) = crate::sampler::read_audio(&path, 0, None).unwrap();
+        assert_eq!((rate, back.len()), (22_050, samples.len()));
+        assert!(back.iter().zip(&samples).all(|(a, b)| (a - b).abs() < 1e-3));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
