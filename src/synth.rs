@@ -349,7 +349,7 @@ impl Patch {
     /// Whether notes hold their level (pads, leads) rather than fade (plucks, keys): those
     /// play legato.
     pub fn sustains(&self) -> bool {
-        self.envelope.sustain >= 0.5
+        false
     }
 
     /// The built-in wave closest to it, for what needs one (placement, MIDI export).
@@ -453,20 +453,29 @@ impl Svf {
     }
 }
 
-/// Play one note of `patch` at `frequency`, the key held `held` seconds. `volume` already
-/// carries the line's volume and the velocity's loudness; `velocity` (1-127) also shapes
-/// the filter envelope. A line's own `attack` and `release` (`line_envelope`) win over the
-/// patch's.
-pub fn render(
-    patch: &Patch,
-    frequency: f64,
-    held: f64,
-    volume: f32,
-    velocity: f32,
-    line_envelope: (Option<f32>, Option<f32>),
-    sample_rate: u32,
-) -> Vec<f32> {
-    let (attack, release) = line_envelope;
+/// One note for [`render`] to play.
+pub struct Note<'a> {
+    pub frequency: f64,
+    /// Seconds the key is held.
+    pub held: f64,
+    /// The line's volume and the velocity's loudness together.
+    pub volume: f32,
+    /// 1-127: also shapes the filter envelope.
+    pub velocity: f32,
+    /// The line's own `attack` and `release`, which win over the patch's.
+    pub attack: Option<f32>,
+    pub release: Option<f32>,
+    /// Slides: (seconds after the start, frequency) for each note it glides into.
+    pub glide: &'a [(f64, f64)],
+}
+
+/// The most a note's release rings for: longer releases are cut here (and they are inaudible
+/// long before, under the rest of the song).
+const LONGEST_RING: f64 = 10.0;
+
+/// Play one note of `patch`.
+pub fn render(patch: &Patch, note: &Note, sample_rate: u32) -> Vec<f32> {
+    let Note { frequency, held, volume, velocity, attack, release, glide } = *note;
     let sr = sample_rate as f64;
     let mut envelope = patch.envelope;
     if let Some(a) = attack {
@@ -475,6 +484,7 @@ pub fn render(
     if let Some(r) = release {
         envelope.release = (r as f64).max(0.005);
     }
+    envelope.release = envelope.release.min(LONGEST_RING);
     let hold = (held * 0.95).max(0.01);
     let n = ((hold + envelope.release) * sr) as usize + 1;
 
@@ -498,7 +508,11 @@ pub fn render(
     let unison_gain = 1.0 / (patch.unison as f64).sqrt();
 
     let filter = patch.filter.as_ref();
+    // Resonance lifts the cutoff by about 1/k; the input is turned down as it rises, so a
+    // resonant sweep stays near the level of the open filter. A 24 dB filter is a plain
+    // (Butterworth) stage then the resonant one: two resonant stages would multiply it.
     let k = filter.map_or(2.0, |f| 2.0 - 1.96 * f.resonance);
+    let input_gain = filter.map_or(1.0, |f| 1.0 / (1.0 + 2.0 * f.resonance));
     let tracked = filter.map_or(0.0, |f| f.cutoff * (frequency / 261.63).powf(f.keytrack));
     let velocity_scale =
         patch.filter_envelope.as_ref().map_or(1.0, |e| 1.0 - e.velocity + e.velocity * (velocity as f64 / 127.0).clamp(0.0, 1.0));
@@ -550,7 +564,10 @@ pub fn render(
         if let Some((semitones, decay)) = patch.pitch_envelope {
             cents += semitones * 100.0 * (-4.6 * t / decay).exp();
         }
-        let bend = if cents == 0.0 { 1.0 } else { (cents / 1200.0).exp2() };
+        let mut bend = if cents == 0.0 { 1.0 } else { (cents / 1200.0).exp2() };
+        if !glide.is_empty() {
+            bend *= crate::music::glide_ratio(t.min(hold), frequency, glide);
+        }
 
         let mut mix = 0.0;
         for (osc, voices) in oscillators.iter_mut() {
@@ -583,15 +600,21 @@ pub fn render(
                 let cutoff = (tracked + opened + cutoff_shift).clamp(20.0, 0.45 * sr);
                 g = (PI * cutoff / sr).tan();
             }
-            x = stages[0].run(x, g, k, f.kind);
+            x *= input_gain;
             if f.slope == 24 {
-                x = stages[1].run(x, g, k, f.kind);
+                x = stages[0].run(x, g, std::f64::consts::SQRT_2, f.kind);
             }
+            x = stages[1].run(x, g, k, f.kind);
         }
         if patch.drive > 0.0 {
             x = (x * drive).tanh() / drive_norm;
         }
-        let level = envelope.at(t, hold) * (1.0 - dip.min(1.0));
+        let shape = envelope.at(t, hold);
+        // Silent for good: a pluck that has died away, or the end of the release.
+        if shape < 1e-5 && t > envelope.attack && (t > hold || envelope.sustain < 1e-5) {
+            break;
+        }
+        let level = shape * (1.0 - dip.min(1.0));
         out.push((x * level * 0.6 * 0.28 * volume as f64) as f32);
     }
     out
@@ -666,8 +689,14 @@ mod tests {
         let sr = 22_050.0;
         for shape in ["sine", "saw", "square", "triangle", "pulse"] {
             let p = patch(&format!("osc {}\nenvelope release 0.1", shape)).unwrap();
-            let out = render(&p, 220.0, 1.0, 1.0, 80.0, (None, None), sr as u32);
-            assert_eq!(out.len(), ((0.95 + 0.1) * sr) as usize + 1, "{}", shape);
+            let out = render(
+                &p,
+                &Note { frequency: 220.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+                sr as u32,
+            );
+            // It ends with its release, a few samples early where the release is silent.
+            let full = ((0.95 + 0.1) * sr) as usize + 1;
+            assert!(out.len() <= full && out.len() > full - 100, "{}: {} of {}", shape, out.len(), full);
             let found = peak(&out[2000..10000], sr, 200.0, 240.0);
             assert!((found - 220.0).abs() <= 0.5, "{}: {} Hz", shape, found);
             assert!(out.iter().all(|s| s.is_finite() && s.abs() < 1.0), "{}", shape);
@@ -675,7 +704,11 @@ mod tests {
         }
         // An octave down sounds an octave down.
         let p = patch("osc sine octave -1").unwrap();
-        let out = render(&p, 440.0, 1.0, 1.0, 80.0, (None, None), sr as u32);
+        let out = render(
+            &p,
+            &Note { frequency: 440.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+            sr as u32,
+        );
         assert!((peak(&out[2000..10000], sr, 200.0, 240.0) - 220.0).abs() <= 0.5);
     }
 
@@ -698,14 +731,20 @@ mod tests {
             }
             rms(&signal.iter().map(|x| *x as f32).collect::<Vec<f32>>())
         };
-        let render_of = |p: &Patch| render(p, 110.0, 1.0, 1.0, 80.0, (None, None), sr);
+        let render_of = |p: &Patch| {
+            render(p, &Note { frequency: 110.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] }, sr)
+        };
         let (b, d, s) = (render_of(&bright), render_of(&dark), render_of(&swept));
         assert!(highs(&d[..]) < highs(&b[..]) * 0.1, "the filter takes the highs out: {} vs {}", highs(&d[..]), highs(&b[..]));
         // The envelope opens it at the start and closes it again.
         assert!(highs(&s[200..2000]) > highs(&s[15000..18000]) * 4.0);
         // Resonance lifts the cutoff: ringing at 1 kHz.
         let ringing = patch("osc noise\nfilter bandpass 1000 resonance 0.9").unwrap();
-        let out = render(&ringing, 100.0, 1.0, 1.0, 80.0, (None, None), sr);
+        let out = render(
+            &ringing,
+            &Note { frequency: 100.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+            sr,
+        );
         let found = peak(&out[2000..8000], sr as f64, 600.0, 1400.0);
         assert!((found - 1000.0).abs() < 60.0, "{}", found);
     }
@@ -714,26 +753,59 @@ mod tests {
     fn test_unison_lfo_and_envelopes() {
         let sr = 22_050u32;
         // Unison: about as loud as one voice, and the voices beat against each other.
-        let one = render(&patch("osc saw").unwrap(), 220.0, 1.0, 1.0, 80.0, (None, None), sr);
-        let five = render(&patch("osc saw\nunison 5 detune 30").unwrap(), 220.0, 1.0, 1.0, 80.0, (None, None), sr);
+        let one = render(
+            &patch("osc saw").unwrap(),
+            &Note { frequency: 220.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+            sr,
+        );
+        let five = render(
+            &patch("osc saw\nunison 5 detune 30").unwrap(),
+            &Note { frequency: 220.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+            sr,
+        );
         let (a, b) = (rms(&one[2000..15000]), rms(&five[2000..15000]));
         assert!(b > a * 0.6 && b < a * 1.6, "{} vs {}", a, b);
         assert_ne!(one, five);
         // The same note renders the same each time.
-        assert_eq!(five, render(&patch("osc saw\nunison 5 detune 30").unwrap(), 220.0, 1.0, 1.0, 80.0, (None, None), sr));
+        assert_eq!(
+            five,
+            render(
+                &patch("osc saw\nunison 5 detune 30").unwrap(),
+                &Note { frequency: 220.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+                sr
+            )
+        );
         // A tremolo makes the level rise and fall 4 times a second.
-        let trem = render(&patch("osc sine\nlfo volume rate 4 depth 0.8").unwrap(), 440.0, 2.0, 1.0, 80.0, (None, None), sr);
+        let trem = render(
+            &patch("osc sine\nlfo volume rate 4 depth 0.8").unwrap(),
+            &Note { frequency: 440.0, held: 2.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+            sr,
+        );
         let windows: Vec<f64> = trem[..sr as usize].chunks(sr as usize / 40).map(rms).collect();
         let (low, high) = windows.iter().fold((f64::MAX, 0.0f64), |(l, h), w| (l.min(*w), h.max(*w)));
         assert!(low < high * 0.4, "{} {}", low, high);
         // A short decay and no sustain: a pluck, quiet long before the key is let go.
-        let pluck = render(&patch("osc saw\nenvelope attack 0 decay 0.1 sustain 0").unwrap(), 220.0, 2.0, 1.0, 80.0, (None, None), sr);
-        assert!(rms(&pluck[sr as usize..sr as usize + 2000]) < rms(&pluck[100..2000]) * 0.01);
+        let pluck = render(
+            &patch("osc saw\nenvelope attack 0 decay 0.1 sustain 0").unwrap(),
+            &Note { frequency: 220.0, held: 2.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+            sr,
+        );
+        // It stops rendering once it has died away, long before the key is let go.
+        assert!(pluck.len() < sr as usize / 2, "{}", pluck.len());
+        assert!(rms(&pluck[pluck.len() - 500..]) < rms(&pluck[100..2000]) * 0.01);
         // A line's release wins over the patch's.
-        let short = render(&patch("osc saw\nenvelope release 2").unwrap(), 220.0, 1.0, 1.0, 80.0, (None, Some(0.1)), sr);
-        assert_eq!(short.len(), ((0.95 + 0.1) * sr as f64) as usize + 1);
+        let short = render(
+            &patch("osc saw\nenvelope release 2").unwrap(),
+            &Note { frequency: 220.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: Some(0.1), glide: &[] },
+            sr,
+        );
+        assert!(short.len() <= ((0.95 + 0.1) * sr as f64) as usize + 1 && short.len() > sr as usize);
         // A pitch envelope starts high and falls into the note.
-        let zap = render(&patch("osc sine\npitch_envelope semitones 12 decay 0.5").unwrap(), 220.0, 1.0, 1.0, 80.0, (None, None), sr);
+        let zap = render(
+            &patch("osc sine\npitch_envelope semitones 12 decay 0.5").unwrap(),
+            &Note { frequency: 220.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+            sr,
+        );
         assert!(peak(&zap[0..2000], sr as f64, 200.0, 480.0) > 300.0);
     }
 
@@ -756,13 +828,22 @@ mod tests {
             ("patch p\n  osc saw\n  filter lowpass 90000\nend_patch", "cutoff goes from 20 to 20000", 3),
             ("patch p\n  osc saw\n  wobble 3\nend_patch", "A patch line starts with", 3),
             ("patch kick\n  osc saw\nend_patch", "already a drum", 1),
-            ("patch saw\n  osc saw\nend_patch", "already a drum, instrument or keyword", 1),
+            ("patch saw\n  osc saw\nend_patch", "already a drum, built-in sound or keyword", 1),
+            ("patch p\nend_patch", "has no oscillator", 1),
+            ("patch p", "has no end_patch", 1),
+            ("patch p\n  osc saw\nend_patch\npatch p\n  osc sine\nend_patch", "already a patch called 'p'", 4),
+            ("patch p\n  osc saw\nend_patch\ninstrument p = \"x.wav\" or piano", "already a synth patch", 4),
+            ("section a\n  p q1\nend_section\npatch p\n  osc saw\nend_patch", "declared further down", 2),
             ("patch p\n  osc saw\n", "has no end_patch", 1),
-            ("patch p\n  osc saw\nsection a\n  p q1\nend_section", "needs end_patch", 3),
+            ("patch p\n  osc saw\nsection a\n  p q1\nend_section\nplay a", "needs end_patch", 3),
             ("section a\npatch p\n  osc saw\nend_patch\nend_section", "outside a section", 2),
         ] {
             let compiled = crate::driver::compile_with(source, None, false, None, false);
             let all = compiled.errors.join("\n");
+            if source.contains("section a\n  p q1\nend_section\nplay a") {
+                // only the one error: the section after it is read as it is
+                assert_eq!(compiled.errors.len(), 1, "{}", all);
+            }
             assert!(all.contains(wanted), "{}: {}", source, all);
             assert!(all.contains(&format!("{} |", line)) || all.contains(&format!(":{}:", line)), "line {} in {}", line, all);
         }
@@ -790,8 +871,69 @@ mod tests {
             pan: None,
         };
         let built_in = render_note(&note, 1.0, 22_050);
-        let own = render(&patch("osc saw").unwrap(), 220.0, 1.0, 1.0, 80.0, (None, None), 22_050);
+        let own = render(
+            &patch("osc saw").unwrap(),
+            &Note { frequency: 220.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+            22_050,
+        );
         let (a, b) = (rms(&built_in[2000..15000]), rms(&own[2000..15000]));
         assert!(b > a * 0.7 && b < a * 1.6, "built-in {} patch {}", a, b);
+    }
+
+    #[test]
+    fn test_resonance_stays_near_the_open_level() {
+        let sr = 22_050u32;
+        let note = Note { frequency: 110.0, held: 1.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] };
+        let peak_of = |text: &str| render(&patch(text).unwrap(), &note, sr).iter().fold(0f32, |m, s| m.max(s.abs()));
+        let open = peak_of("osc saw");
+        for text in [
+            "osc saw\nfilter lowpass 300 resonance 1 slope 24\nfilter_envelope amount 20000 decay 0.5",
+            "osc saw\nfilter lowpass 300 resonance 1\nfilter_envelope amount 20000 decay 0.5",
+            "osc saw\nfilter bandpass 800 resonance 1 slope 24",
+            "osc noise\nfilter bandpass 800 resonance 1 slope 24",
+        ] {
+            let loudest = peak_of(text);
+            assert!(loudest < open * 4.0, "{}: {} against {}", text, loudest, open);
+        }
+    }
+
+    #[test]
+    fn test_a_slide_keeps_the_lfo_in_time_and_rings_no_longer_than_ten_seconds() {
+        let sr = 22_050u32;
+        let p = patch("osc sine\nlfo volume rate 4 depth 0.9").unwrap();
+        // An octave up halfway through: the tremolo still dips 4 times a second after it.
+        let glide = [(1.0, 440.0)];
+        let out =
+            render(&p, &Note { frequency: 220.0, held: 2.0, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &glide }, sr);
+        let windows: Vec<f64> = out[sr as usize + 2205..2 * sr as usize - 1000].chunks(sr as usize / 100).map(rms).collect();
+        let dips =
+            windows.windows(3).filter(|w| w[1] < w[0] && w[1] <= w[2] && w[1] < 0.5 * windows.iter().cloned().fold(0.0, f64::max)).count();
+        assert!((3..=5).contains(&dips), "{} dips in 0.85 s", dips);
+        // And it plays an octave up there.
+        assert!((peak(&out[(1.5 * sr as f64) as usize..(1.5 * sr as f64) as usize + 4000], sr as f64, 400.0, 480.0) - 440.0).abs() < 2.0);
+        // A 30-second release rings for at most 10.
+        let long = render(
+            &patch("osc sine\nenvelope release 30").unwrap(),
+            &Note { frequency: 220.0, held: 0.5, volume: 1.0, velocity: 80.0, attack: None, release: None, glide: &[] },
+            sr,
+        );
+        assert!(long.len() <= ((0.475 + 10.0) * sr as f64) as usize + 1);
+    }
+
+    #[test]
+    fn test_a_song_cannot_ask_for_hours_of_synth_work() {
+        // 512 notes of a 36-voice patch with a long release: refused before any is rendered.
+        let mut song = String::from("bpm 240\npatch big\n  osc saw\n  osc saw octave 1\n  osc square\n  osc triangle\n  unison 9 detune 30\n  envelope release 30\nend_patch\nsection a\n");
+        for _ in 0..4 {
+            song.push_str("  big ");
+            song.push_str(&"s1 ".repeat(128));
+            song.push('\n');
+        }
+        song.push_str("end_section\nplay a");
+        let compiled = crate::driver::compile_with(&song, None, false, None, false);
+        assert!(compiled.errors.join("\n").contains("voice-seconds"), "{:?}", compiled.errors);
+        // An ordinary synth song is far under the limit.
+        let fine = "patch wash\n  osc saw\n  unison 7 detune 30\n  envelope attack 0.3 release 1\nend_patch\nsection a\n  wash w1 & 3 & 5 | w1 & 3 & 5 |\nend_section\nplay a*20";
+        assert!(crate::driver::compile_with(fine, None, false, None, false).ok());
     }
 }

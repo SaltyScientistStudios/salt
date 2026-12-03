@@ -16,7 +16,7 @@
 //! written once and played again.
 
 use crate::music::MusicEngine;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 
 /// Ticks per quarter note in the files salt writes.
@@ -533,6 +533,14 @@ fn write(tracks: &[Vec<(u64, Vec<u8>)>]) -> Vec<u8> {
     out
 }
 
+/// The longest song salt reads from a MIDI file, in bars.
+const MAX_BARS: usize = 10_000;
+/// The most lines one part plays at once in a section; notes past them are left out.
+const MAX_VOICES: usize = 16;
+
+/// A text event in every file salt writes, so salt knows which files it may write over.
+pub(crate) const WRITTEN_BY: &[u8] = b"Written by salt";
+
 fn meta(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut m = vec![0xFF, kind];
     write_varlen(&mut m, body.len() as u32);
@@ -554,7 +562,7 @@ pub fn to_midi(engine: &MusicEngine, title: &str) -> (Vec<u8>, Vec<String>) {
         events: Vec<(u64, u8, Vec<u8>)>,
     }
     let ppq = PPQ as f64;
-    let mut conductor: Vec<(u64, u8, Vec<u8>)> = vec![(0, 0, meta(0x03, title.as_bytes()))];
+    let mut conductor: Vec<(u64, u8, Vec<u8>)> = vec![(0, 0, meta(0x03, title.as_bytes())), (0, 0, meta(0x01, WRITTEN_BY))];
     let mut tracks: Vec<Track> = Vec::new();
     let mut drums: Vec<(u64, u8, Vec<u8>)> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -798,35 +806,7 @@ fn identifier(text: &str, taken: &[String]) -> String {
     if name.starts_with(|c: char| c.is_ascii_digit()) {
         name = format!("part_{}", name);
     }
-    const RESERVED: [&str; 26] = [
-        "section",
-        "end",
-        "end_section",
-        "play",
-        "phrase",
-        "then",
-        "instrument",
-        "sample",
-        "drumkit",
-        "key",
-        "scale",
-        "bpm",
-        "tempo",
-        "time_signature",
-        "loop",
-        "layer",
-        "var",
-        "print",
-        "wave",
-        "octave",
-        "volume",
-        "transpose",
-        "swing",
-        "reverb",
-        "humanize",
-        "synth",
-    ];
-    if RESERVED.contains(&name.as_str()) || crate::music::drum_name(&name).is_some() {
+    if !crate::parser::free_name(&name) {
         name.push_str("_part");
     }
     let base = name.clone();
@@ -985,13 +965,16 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
     let mut drums: Vec<(i64, u8, u8)> = Vec::new();
     let mut drum_program: Option<u8> = None;
     let mut report: Vec<String> = Vec::new();
+    // Program, volume and pan belong to a channel, whichever track sets them: a part takes
+    // its channel's when its own track sets none.
+    let mut channel_sound: [(Option<u8>, Option<u8>, Option<u8>); 16] = [(None, None, None); 16];
 
     for (t, events) in file.tracks.iter().enumerate() {
         let track_name = events.iter().find_map(|e| match &e.kind {
             Kind::Name(n) if !n.is_empty() => Some(n.clone()),
             _ => None,
         });
-        let mut open: HashMap<(u8, u8), Vec<(u64, u8)>> = HashMap::new();
+        let mut open: HashMap<(u8, u8), VecDeque<(u64, u8)>> = HashMap::new();
         let part = |parts: &mut Vec<Part>, channel: u8| -> usize {
             match parts.iter().position(|p| p.track == t && p.channel == channel) {
                 Some(i) => i,
@@ -1014,9 +997,9 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
         for e in events {
             match e.kind {
                 Kind::On { channel: 9, key, velocity } => drums.push((grid(e.tick), key, velocity)),
-                Kind::On { channel, key, velocity } => open.entry((channel, key)).or_default().push((e.tick, velocity)),
+                Kind::On { channel, key, velocity } => open.entry((channel, key)).or_default().push_back((e.tick, velocity)),
                 Kind::Off { channel, key } if channel != 9 => {
-                    if let Some((start, velocity)) = open.get_mut(&(channel, key)).filter(|v| !v.is_empty()).map(|v| v.remove(0)) {
+                    if let Some((start, velocity)) = open.get_mut(&(channel, key)).and_then(|v| v.pop_front()) {
                         let i = part(&mut parts, channel);
                         parts[i].notes.push(Placed { start: grid(start), end: grid(e.tick), key, velocity });
                     }
@@ -1027,16 +1010,20 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
                 Kind::Program { channel, program } => {
                     let i = part(&mut parts, channel);
                     parts[i].program.get_or_insert(program);
+                    channel_sound[channel as usize & 15].0.get_or_insert(program);
                 }
                 Kind::Control { channel, control: 7, value } if channel != 9 => {
                     let i = part(&mut parts, channel);
                     parts[i].volume.get_or_insert(value);
+                    channel_sound[channel as usize & 15].1.get_or_insert(value);
                 }
                 Kind::Control { channel, control: 10, value } if channel != 9 => {
                     let i = part(&mut parts, channel);
                     parts[i].pan.get_or_insert(value);
+                    channel_sound[channel as usize & 15].2.get_or_insert(value);
                 }
-                Kind::Tempo(micros) if micros > 0 => tempos.push((grid(e.tick), 60_000_000.0 / micros as f64)),
+                // Salt plays 10 to 1000 bpm.
+                Kind::Tempo(micros) if micros > 0 => tempos.push((grid(e.tick), (60_000_000.0 / micros as f64).clamp(10.0, 1000.0))),
                 Kind::Meter(n, d) if n > 0 => meters.push((grid(e.tick), (n, d))),
                 Kind::Key(f, minor) => {
                     key.get_or_insert((f, minor));
@@ -1055,6 +1042,12 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
     parts.retain(|p| !p.notes.is_empty());
     if parts.is_empty() && drums.is_empty() {
         return Err("The MIDI file has no notes".into());
+    }
+    for p in &mut parts {
+        let (program, volume, pan) = channel_sound[p.channel as usize & 15];
+        p.program = p.program.or(program);
+        p.volume = p.volume.or(volume);
+        p.pan = p.pan.or(pan);
     }
     let mut out_of_range = 0;
     for p in &mut parts {
@@ -1095,12 +1088,15 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
 
     // Bars: (start, length) in sixteenths, under the meter in force.
     let last = parts.iter().flat_map(|p| p.notes.iter().map(|n| n.end)).chain(drums.iter().map(|d| d.0 + 1)).max().unwrap_or(1);
-    let meter_at = |at: i64| meters.iter().rev().find(|m| m.0 <= at).map_or((4, 4), |m| m.1);
-    let tempo_at = |at: i64| tempos.iter().rev().find(|t| t.0 <= at).map_or(120.0, |t| t.1);
+    let meter_at = |at: i64| meters[..meters.partition_point(|m| m.0 <= at)].last().map_or((4, 4), |m| m.1);
+    let tempo_at = |at: i64| tempos[..tempos.partition_point(|t| t.0 <= at)].last().map_or(120.0, |t| t.1);
     let mut bars: Vec<(i64, i64, (u8, u8), f64)> = Vec::new();
     let mut at = 0i64;
     let mut odd_meter = false;
     while at < last || bars.is_empty() {
+        if bars.len() >= MAX_BARS {
+            return Err(format!("The MIDI file is longer than {} bars, more than salt reads", MAX_BARS));
+        }
         let (mut n, mut d) = meter_at(at);
         if !(1..=16).contains(&d) || (n as i64 * 16) % d as i64 != 0 {
             odd_meter = true;
@@ -1144,6 +1140,7 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
     let spelling = Spelling::of(key);
     let (song_meter, song_bpm) = (bars[0].2, bars[0].3);
     let mut bodies: Vec<(String, String)> = Vec::new(); // name, text
+    let mut crowded = 0usize;
     let mut order: Vec<String> = Vec::new();
     let letters = "abcdefghijklmnopqrstuvwxyz";
     for &(first, end) in &sections {
@@ -1158,7 +1155,7 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
             let _ = writeln!(text, "  time_signature {}/{}", bars[first].2 .0, bars[first].2 .1);
         }
         // Lines, with how far each reaches.
-        let mut lines: Vec<(String, i64)> = Vec::new();
+        let mut lines: Vec<(LineWriter, String, i64)> = Vec::new();
         for p in &parts {
             // The notes sounding in this section (one held on from before is struck again).
             let here: Vec<Placed> = p
@@ -1172,24 +1169,30 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
             }
             // Chords: notes that start and end together. Voices: chords that do not overlap.
             let mut chords: Vec<(i64, i64, Vec<u8>, u8)> = Vec::new();
+            let mut chord_at: HashMap<(i64, i64), usize> = HashMap::new();
             for n in here {
-                match chords.iter_mut().find(|c| c.0 == n.start && c.1 == n.end) {
-                    Some(c) => {
+                match chord_at.get(&(n.start, n.end)) {
+                    Some(&i) => {
+                        let c = &mut chords[i];
                         if !c.2.contains(&n.key) {
                             c.2.push(n.key);
                         }
                         c.3 = c.3.max(n.velocity);
                     }
-                    None => chords.push((n.start, n.end, vec![n.key], n.velocity)),
+                    None => {
+                        chord_at.insert((n.start, n.end), chords.len());
+                        chords.push((n.start, n.end, vec![n.key], n.velocity));
+                    }
                 }
             }
             chords.sort_by_key(|c| (c.0, -(c.1 - c.0)));
             let mut voices: Vec<Vec<(i64, i64, Vec<u8>, u8)>> = Vec::new();
             for mut c in chords {
                 c.2.sort();
-                match voices.iter_mut().find(|v| v.last().is_none_or(|l| l.1 <= c.0)) {
-                    Some(v) => v.push(c),
-                    None => voices.push(vec![c]),
+                match voices.iter().position(|v| v.last().is_none_or(|l| l.1 <= c.0)) {
+                    Some(i) => voices[i].push(c),
+                    None if voices.len() < MAX_VOICES => voices.push(vec![c]),
+                    None => crowded += 1,
                 }
             }
             for voice in voices {
@@ -1200,20 +1203,19 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
                     w.chord(*s, *e, keys, *velocity);
                     at = *e;
                 }
-                lines.push((w.text(&p.name), at));
+                lines.push((w, p.name.clone(), at));
             }
         }
         // The section must last all its bars: the line that reaches furthest rests to the end.
         let length = stop - start;
-        if let Some(i) = (0..lines.len()).max_by_key(|&i| lines[i].1) {
-            if lines[i].1 < length {
-                let mut w = LineWriter::new(&bar_ends, spelling);
-                w.rest(lines[i].1, length);
-                // A bar line already closes the line where it ended on one.
-                lines[i].0 = format!("{} {}", lines[i].0, w.tokens.join(" "));
+        if let Some(i) = (0..lines.len()).max_by_key(|&i| lines[i].2) {
+            let reach = lines[i].2;
+            if reach < length {
+                lines[i].0.rest(reach, length);
             }
         }
-        for (line, _) in &lines {
+        let lines: Vec<String> = lines.into_iter().map(|(w, name, _)| w.text(&name)).collect();
+        for line in &lines {
             let _ = writeln!(text, "{}", line.trim_end());
         }
         // Drums, one pattern line each, a bar at a time.
@@ -1273,7 +1275,7 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
                         .join("|")
                 );
             } else {
-                let _ = writeln!(text, "  {} {}", who, w.tokens.join(" "));
+                let _ = writeln!(text, "{}", w.text(&who).trim_end());
             }
         }
         let name = match bodies.iter().find(|(_, t)| *t == text) {
@@ -1290,6 +1292,10 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
             }
         };
         order.push(name);
+    }
+
+    if crowded > 0 {
+        report.push(format!("{} chords left out where one part played more than {} lines at once.", crowded, MAX_VOICES));
     }
 
     // The song.
@@ -1465,6 +1471,64 @@ mod tests {
         bytes.extend(4u32.to_be_bytes());
         bytes.extend([0, 0x90, 60]); // cut short
         assert!(to_salt(&bytes, "x").is_err());
+    }
+
+    /// A format 1 file from tracks of (delta, bytes) events, at `division` ticks a beat.
+    fn smf(tracks: &[&[(u32, &[u8])]], division: u16) -> Vec<u8> {
+        let mut bytes = b"MThd".to_vec();
+        bytes.extend(6u32.to_be_bytes());
+        bytes.extend([0, 1]);
+        bytes.extend((tracks.len() as u16).to_be_bytes());
+        bytes.extend(division.to_be_bytes());
+        for events in tracks {
+            let mut track = Vec::new();
+            for (delta, data) in events.iter() {
+                write_varlen(&mut track, *delta);
+                track.extend_from_slice(data);
+            }
+            write_varlen(&mut track, 0);
+            track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+            bytes.extend(b"MTrk");
+            bytes.extend((track.len() as u32).to_be_bytes());
+            bytes.extend(track);
+        }
+        bytes
+    }
+
+    #[test]
+    fn test_odd_and_hostile_files() {
+        // A note held for a quarter of a billion ticks at one tick a beat: refused, not read.
+        let long = smf(&[&[(0, &[0x90, 60, 90]), (0x0FFF_FFFF, &[0x80, 60, 0])]], 1);
+        assert!(to_salt(&long, "x").err().is_some_and(|e| e.contains("bars")));
+
+        // The program set in another track than the notes (the channel's), a tempo far
+        // too fast, and part names that are salt's own words.
+        let file = smf(
+            &[
+                &[(0, &meta(0x51, &[0, 0, 1])), (0, &[0xC0, 73])],
+                &[(0, &meta(0x03, b"loop")), (0, &[0x90, 60, 90]), (96, &[0x80, 60, 0])],
+                &[(0, &meta(0x03, b"if")), (0, &[0x91, 64, 90]), (96, &[0x81, 64, 0])],
+                &[(0, &meta(0x03, b"tempo")), (0, &[0x92, 67, 90]), (96, &[0x82, 67, 0])],
+            ],
+            96,
+        );
+        let read = to_salt(&file, "x").unwrap();
+        let s = &read.salt;
+        assert!(s.contains("bpm 1000\n"), "{}", s);
+        assert!(s.contains("instrument loop_part = ") && s.contains("#0:73\" or flute"), "{}", s);
+        assert!(s.contains("instrument if_part = ") && s.contains("instrument tempo_part = "), "{}", s);
+        assert_eq!(notes_of(&compile(s).song), vec![(0, 4, 60), (0, 4, 64), (0, 4, 67)], "{}", s);
+
+        // A line that stops early in a section, and a silent section: the rests that fill
+        // them go on in `then` lines like any other.
+        let file =
+            smf(&[&[(0, &[0x90, 60, 90]), (96, &[0x80, 60, 0]), (96 * 4 * 16 - 96, &[0x90, 62, 90]), (96 * 4 * 8, &[0x80, 62, 0])]], 96);
+        let read = to_salt(&file, "x").unwrap();
+        let s = &read.salt;
+        assert!(s.contains("section b\n  grand_piano w_ | _ | _ | _ |\n  then w_ |"), "{}", s);
+        let song = compile(s);
+        let notes = notes_of(&song.song);
+        assert_eq!(notes, vec![(0, 4, 60), (256, 128, 62)], "{}", s);
     }
 
     #[test]

@@ -343,13 +343,15 @@ pub struct Listening {
 /// follow its lead line. `from` and `to` (seconds) listen to part of it.
 pub fn listen_file(path: &Path, from: Option<f64>, to: Option<f64>) -> Result<Listening, String> {
     let (left, right, rate) = crate::sampler::read_audio_stereo(path)?;
-    let cut = |x: Vec<f32>| -> Result<Vec<f32>, String> {
+    let cut = |mut x: Vec<f32>| -> Result<Vec<f32>, String> {
         let start = (from.unwrap_or(0.0).max(0.0) * rate as f64) as usize;
-        let end = to.map_or(x.len(), |t| ((t * rate as f64) as usize).min(x.len()));
+        let end = to.map_or(x.len(), |t| ((t.max(0.0) * rate as f64) as usize).min(x.len()));
         if start >= end {
             return Err(format!("Nothing to listen to between {:?} and {:?} seconds", from, to));
         }
-        Ok(x[start..end].to_vec())
+        x.truncate(end);
+        x.drain(..start);
+        Ok(x)
     };
     listen_stereo(&cut(left)?, &cut(right)?, rate)
 }
@@ -375,6 +377,7 @@ fn read_part(path: &Path, from: Option<f64>, to: Option<f64>) -> Result<(Vec<f32
 
 /// Measure a song: mono `audio` at `rate` (without its lead line: see [`listen_stereo`]).
 pub fn listen(audio: &[f32], rate: u32) -> Result<Listening, String> {
+    usable(rate, None, 0.0)?;
     let (x, sr) = decimate(audio, rate);
     let seconds = x.len() as f64 / sr;
     if seconds < 4.0 {
@@ -1201,6 +1204,7 @@ fn yin(x: &[f32], start: usize, window: usize, min_lag: usize, max_lag: usize) -
 /// Follow one voice: mono `audio` at `rate`. `bpm` sets the tempo (else salt guesses
 /// it from where the notes start, preferring tempos near 100).
 pub fn melody(audio: &[f32], rate: u32, bpm: Option<f64>) -> Result<Melody, String> {
+    usable(rate, bpm, 0.0)?;
     let (pitch, level, fps) = voice_frames(audio, rate);
     let (merged, offset) = notes_from_frames(pitch, &level, fps, SOLO)?;
     // Tempo: the given one, or the one whose 8th-note grid the starts fit best.
@@ -1216,9 +1220,25 @@ pub fn melody(audio: &[f32], rate: u32, bpm: Option<f64>) -> Result<Melody, Stri
 /// the recording, in seconds (negative when the recording started later in the song), so
 /// the notes land on the song's own bars.
 pub fn melody_on_grid(audio: &[f32], rate: u32, bpm: f64, bar_one: f64) -> Result<Melody, String> {
+    usable(rate, Some(bpm), bar_one)?;
     let (pitch, level, fps) = voice_frames(audio, rate);
     let (merged, offset) = notes_from_frames(pitch, &level, fps, SOLO)?;
     Ok(place(&merged, bpm, true, bar_one, offset))
+}
+
+/// Refuse what the listening cannot work with: rates too low to hold a voice (or absurdly
+/// high), and tempos or starting points that would spread the notes over millions of bars.
+fn usable(rate: u32, bpm: Option<f64>, bar_one: f64) -> Result<(), String> {
+    if !(4_000..=768_000).contains(&rate) {
+        return Err(format!("A recording at {} Hz is not something salt can listen to (4000 Hz or more)", rate));
+    }
+    if let Some(b) = bpm.filter(|b| !(20.0..=400.0).contains(b)) {
+        return Err(format!("A tempo of {} bpm is out of range: give one between 20 and 400", b));
+    }
+    if !(-86_400.0..=86_400.0).contains(&bar_one) {
+        return Err(format!("Bar 1 at {} s is out of range", bar_one));
+    }
+    Ok(())
 }
 
 /// The pitch (fractional MIDI, by YIN) and loudness of one voice, frame by frame.
@@ -2037,6 +2057,9 @@ const BASS_TOP: f64 = 185.0;
 /// The lead and bass lines of a stereo mix (a mono one works too, without the help of
 /// the stereo field). `grid` is (bpm, seconds of bar 1) when the song's tempo is known.
 pub fn lead_and_bass(left: &[f32], right: &[f32], rate: u32, grid: Option<(f64, f64)>) -> (Result<Melody, String>, Result<Melody, String>) {
+    if let Err(e) = usable(rate, grid.map(|g| g.0), grid.map_or(0.0, |g| g.1)) {
+        return (Err(e.clone()), Err(e));
+    }
     let lines = lines_of(left, right, rate);
     let line = |lines: &Lines, low: f64, high: f64| -> Result<Melody, String> {
         let (pitch, level) = follow(lines, low, high);
@@ -2640,5 +2663,16 @@ mod tests {
         let key = Key { root: 0, minor: false };
         assert_eq!(write_bar(&[(Some(60), 1.25), (None, 0.75), (Some(62), 2.0)], key), "qC4 s_ e._ hD4");
         assert_eq!(compact("eC5 eD5 qE5 qG5 | e_ eA5 h.C5"), "eC5 D5 qE5 G5 | e_ A5 h.C5");
+    }
+
+    #[test]
+    fn listening_refuses_what_it_cannot_work_with() {
+        let quiet = vec![0.0f32; 20_000];
+        assert!(listen(&quiet, 2_000).unwrap_err().contains("Hz"));
+        assert!(melody(&quiet, 1_000, None).unwrap_err().contains("Hz"));
+        assert!(melody(&quiet, 22_050, Some(0.001)).unwrap_err().contains("tempo"));
+        assert!(melody_on_grid(&quiet, 22_050, 120.0, 1e12).unwrap_err().contains("Bar 1"));
+        let (lead, bass) = lead_and_bass(&quiet, &quiet, 22_050, Some((f64::INFINITY, 0.0)));
+        assert!(lead.is_err() && bass.is_err());
     }
 }

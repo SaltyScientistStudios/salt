@@ -73,6 +73,13 @@ pub fn compile_with(source: &str, base_dir: Option<PathBuf>, echo: bool, file: O
                 .with_suggestion("Use fewer repeats (loop N, play name*N)".to_string()),
         );
     }
+    let work = synth_work(&song);
+    if work > MAX_SYNTH_VOICE_SECONDS {
+        runtime.push(
+            Error::new(1, format!("The synth patches would play {:.0} voice-seconds; the limit is {:.0}", work, MAX_SYNTH_VOICE_SECONDS))
+                .with_suggestion("Use fewer unison voices or oscillators, shorter notes or releases, or fewer notes".to_string()),
+        );
+    }
     if runtime.is_empty() {
         warnings.extend(arrangement_notes(&song));
     }
@@ -226,6 +233,29 @@ pub fn arrangement_notes(song: &MusicEngine) -> Vec<String> {
     }
     notes.truncate(8);
     notes
+}
+
+/// The most synth sound a song may ask for: each note of a patch counts its voices (unison
+/// times oscillators) times the seconds it sounds. About ten seconds of work for a computer.
+pub const MAX_SYNTH_VOICE_SECONDS: f64 = 100_000.0;
+
+/// How much synth sound the song asks for, in voice-seconds (see [`MAX_SYNTH_VOICE_SECONDS`]).
+fn synth_work(song: &crate::music::MusicEngine) -> f64 {
+    let mut work = 0.0;
+    for name in song.arrangement() {
+        let Some(timing) = song.section_timing(&name) else { continue };
+        let seconds_per_beat = 60.0 / timing.bpm.max(1.0);
+        for member in song.section_members(&name) {
+            for note in &member.notes {
+                let Some(patch) = &note.synth else { continue };
+                let voices: usize =
+                    patch.oscillators.iter().map(|o| if o.shape == crate::synth::Shape::Noise { 1 } else { patch.unison }).sum();
+                let release = note.release.map_or(patch.envelope.release, |r| r as f64).min(10.0);
+                work += voices as f64 * (note.duration * seconds_per_beat + release) * timing.loops.max(1) as f64;
+            }
+        }
+    }
+    work
 }
 
 /// Longest song `compile` accepts.

@@ -41,6 +41,11 @@ struct Request {
 struct Takes {
     request: Option<Request>,
     latest: Option<Take>,
+    /// The latest take answered a request that nobody has collected yet (the wait for it
+    /// ran out before the person recorded).
+    unclaimed: bool,
+    /// The prompt of the last request.
+    asked_for: Option<String>,
     next_id: u64,
     /// When the page last asked for the player's state (it does five times a second).
     page_seen: Option<Instant>,
@@ -53,8 +58,10 @@ pub struct Recorder {
     arrived: Condvar,
 }
 
-pub static RECORDER: Recorder =
-    Recorder { takes: Mutex::new(Takes { request: None, latest: None, next_id: 1, page_seen: None }), arrived: Condvar::new() };
+pub static RECORDER: Recorder = Recorder {
+    takes: Mutex::new(Takes { request: None, latest: None, unclaimed: false, asked_for: None, next_id: 1, page_seen: None }),
+    arrived: Condvar::new(),
+};
 
 impl Recorder {
     fn lock(&self) -> std::sync::MutexGuard<'_, Takes> {
@@ -63,11 +70,23 @@ impl Recorder {
 
     /// Ask the page for a take: it shows `prompt` and, with `play_along`, plays the song
     /// while recording. Returns the take's id, for [`Recorder::wait`].
+    /// Asking again with the same prompt keeps waiting for the same take, so a take recorded
+    /// after an earlier wait ran out is not lost.
     pub fn ask(&self, prompt: &str, play_along: bool) -> u64 {
         let mut t = self.lock();
+        if let Some(r) = t.request.as_mut().filter(|r| r.prompt == prompt) {
+            r.play_along = play_along;
+            return r.id;
+        }
+        if t.unclaimed && t.asked_for.as_deref() == Some(prompt) {
+            if let Some(take) = &t.latest {
+                return take.id;
+            }
+        }
         let id = t.next_id;
         t.next_id += 1;
         t.request = Some(Request { id, prompt: prompt.to_string(), play_along });
+        t.asked_for = Some(prompt.to_string());
         id
     }
 
@@ -78,7 +97,12 @@ impl Recorder {
             .arrived
             .wait_timeout_while(guard, timeout, |t| t.latest.as_ref().is_none_or(|take| take.id != id))
             .unwrap_or_else(PoisonError::into_inner);
-        guard.latest.clone().filter(|take| take.id == id)
+        let mut guard = guard;
+        let take = guard.latest.clone().filter(|take| take.id == id);
+        if take.is_some() {
+            guard.unclaimed = false;
+        }
+        take
     }
 
     /// The last take recorded, asked for or not.
@@ -97,7 +121,9 @@ impl Recorder {
 
     fn deliver(&self, samples: Vec<f32>, rate: u32, song_position: Option<f64>) -> u64 {
         let mut t = self.lock();
-        let id = match t.request.take() {
+        let asked = t.request.take();
+        t.unclaimed = asked.is_some();
+        let id = match asked {
             Some(r) => r.id,
             None => {
                 t.next_id += 1;
@@ -118,8 +144,32 @@ impl Recorder {
     }
 }
 
-/// Write a take as a 16-bit mono WAV.
-pub fn write_take(take: &Take, path: &std::path::Path) -> Result<(), String> {
+/// Where takes are kept when nobody chose a file: a folder this process made for itself
+/// (only its owner can open it), so another user of the machine cannot plant or read one.
+pub fn takes_folder() -> Result<std::path::PathBuf, String> {
+    static FOLDER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    if let Some(dir) = FOLDER.get() {
+        return Ok(dir.clone());
+    }
+    let base = std::env::temp_dir();
+    for n in 0..100 {
+        let dir = base.join(format!("salt-takes-{}-{}", std::process::id(), n));
+        // Only unix sets the mode (Windows folders in the user's temp are private already).
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&dir) {
+            Ok(()) => return Ok(FOLDER.get_or_init(|| dir).clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create {}: {}", dir.display(), e)),
+        }
+    }
+    Err(format!("cannot make a folder for takes in {}", base.display()))
+}
+
+/// Write a take as a 16-bit mono WAV. An existing file is replaced only with `overwrite`.
+pub fn write_take(take: &Take, path: &std::path::Path, overwrite: bool) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     }
@@ -140,7 +190,15 @@ pub fn write_take(take: &Take, path: &std::path::Path) -> Result<(), String> {
     for v in &take.samples {
         bytes.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
     }
-    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    std::io::Write::write_all(&mut options.open(path).map_err(|e| format!("cannot write {}: {}", path.display(), e))?, &bytes)
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
 /// Start the web page in a background thread; returns its URL.
@@ -259,7 +317,8 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
             if samples.len() < rate as usize / 2 {
                 return respond(&mut out, "400 Bad Request", "text/plain", "That take is under half a second: record a little longer.");
             }
-            let position = param("position").and_then(|p| p.parse::<f64>().ok());
+            // Where the song was: a time in it, so a day at most.
+            let position = param("position").and_then(|p| p.parse::<f64>().ok()).filter(|p| (0.0..=86_400.0).contains(p));
             let id = RECORDER.deliver(samples, rate, position);
             respond(&mut out, "200 OK", "application/json", &json!({"id": id}).to_string())
         }
@@ -713,8 +772,10 @@ mod tests {
 
     #[test]
     fn a_take_reaches_whoever_asked_for_it() {
-        let recorder =
-            Recorder { takes: Mutex::new(Takes { request: None, latest: None, next_id: 1, page_seen: None }), arrived: Condvar::new() };
+        let recorder = Recorder {
+            takes: Mutex::new(Takes { request: None, latest: None, unclaimed: false, asked_for: None, next_id: 1, page_seen: None }),
+            arrived: Condvar::new(),
+        };
         let recorder = Arc::new(recorder);
         let id = recorder.ask("Hum the hook", true);
         assert_eq!(recorder.state()["prompt"], "Hum the hook");
@@ -739,10 +800,50 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("salt-take-test-{}", std::process::id()));
         let path = dir.join("take.wav");
         let samples: Vec<f32> = (0..2205).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
-        write_take(&Take { id: 1, samples: samples.clone(), rate: 22_050, song_position: None }, &path).unwrap();
+        write_take(&Take { id: 1, samples: samples.clone(), rate: 22_050, song_position: None }, &path, false).unwrap();
         let (back, rate) = crate::sampler::read_audio(&path, 0, None).unwrap();
         assert_eq!((rate, back.len()), (22_050, samples.len()));
         assert!(back.iter().zip(&samples).all(|(a, b)| (a - b).abs() < 1e-3));
+        // Never over an existing file unless asked.
+        let take = Take { id: 2, samples: vec![0.0; 10], rate: 22_050, song_position: None };
+        assert!(write_take(&take, &path, false).is_err());
+        write_take(&take, &path, true).unwrap();
         let _ = std::fs::remove_dir_all(dir);
+        let folder = takes_folder().unwrap();
+        assert_eq!(folder, takes_folder().unwrap(), "one folder per process");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o077, 0, "only its owner can open it");
+        }
+        let _ = std::fs::remove_dir(folder);
+    }
+
+    #[test]
+    fn a_take_recorded_after_the_wait_ran_out_is_not_lost() {
+        let recorder = Recorder {
+            takes: Mutex::new(Takes { request: None, latest: None, unclaimed: false, asked_for: None, next_id: 1, page_seen: None }),
+            arrived: Condvar::new(),
+        };
+        let id = recorder.ask("Hum the hook", false);
+        assert!(recorder.wait(id, Duration::from_millis(10)).is_none());
+        // Asked again while still waiting: the same request.
+        assert_eq!(recorder.ask("Hum the hook", false), id);
+        assert!(recorder.wait(id, Duration::from_millis(10)).is_none());
+        // The person records between the two calls.
+        assert_eq!(recorder.deliver(vec![0.0; 22_050], 22_050, None), id);
+        let again = recorder.ask("Hum the hook", false);
+        assert_eq!(again, id, "the waiting take answers the same prompt");
+        assert!(recorder.wait(again, Duration::from_millis(10)).is_some());
+        // Collected: the next ask is a new take.
+        assert_ne!(recorder.ask("Hum the hook", false), id);
+        // A different prompt never gets an old take.
+        let other = Recorder {
+            takes: Mutex::new(Takes { request: None, latest: None, unclaimed: false, asked_for: None, next_id: 1, page_seen: None }),
+            arrived: Condvar::new(),
+        };
+        let first = other.ask("Hum the hook", false);
+        other.deliver(vec![0.0; 22_050], 22_050, None);
+        assert_ne!(other.ask("Sing the bass", false), first);
     }
 }
