@@ -39,6 +39,8 @@ struct Voice {
     volume: f32,
     /// A sampled instrument chosen by name; overrides `wave`.
     sampler: Option<SamplerRef>,
+    /// A synth patch chosen by name (`patch name ... end_patch`); overrides `wave`.
+    synth: Option<std::sync::Arc<crate::synth::Patch>>,
     /// `wave` stands in for a sampled instrument, so it keeps that
     /// instrument's default octave (both versions play the same notes).
     stand_in: bool,
@@ -78,6 +80,7 @@ impl Default for Voice {
             wave: Wave::Piano,
             volume: 1.0,
             sampler: None,
+            synth: None,
             stand_in: false,
             velocity: 80.0,
             attack: None,
@@ -122,6 +125,8 @@ pub struct VM {
     base_dir: Option<PathBuf>,
     /// Sampled instruments declared with `instrument name = "path"`.
     instruments: HashMap<String, SamplerRef>,
+    /// Synth patches declared with `patch name ... end_patch`.
+    patches: HashMap<String, std::sync::Arc<crate::synth::Patch>>,
     /// Instruments playing their built-in fallback (samples missing or turned off).
     fallbacks: HashMap<String, Wave>,
     /// Drums already provided by a drum kit (later kits only fill gaps).
@@ -161,6 +166,7 @@ impl VM {
             pitch_origins: HashMap::new(),
             base_dir: None,
             instruments: HashMap::new(),
+            patches: HashMap::new(),
             fallbacks: HashMap::new(),
             kit_drums: std::collections::HashSet::new(),
             drums_used: std::collections::HashSet::new(),
@@ -592,18 +598,30 @@ impl VM {
                             }
                         }
                     }
-                    if let Some(sampler) = self.instruments.get(&name).cloned() {
-                        self.set_voice(|v| v.sampler = Some(sampler.clone()));
+                    if let Some(patch) = self.patches.get(&name).cloned() {
+                        self.set_voice(|v| {
+                            v.wave = patch.wave();
+                            v.synth = Some(patch.clone());
+                            v.sampler = None;
+                            v.stand_in = false;
+                        });
+                    } else if let Some(sampler) = self.instruments.get(&name).cloned() {
+                        self.set_voice(|v| {
+                            v.sampler = Some(sampler.clone());
+                            v.synth = None;
+                        });
                     } else if let Some(wave) = self.fallbacks.get(&name).copied() {
                         self.set_voice(|v| {
                             v.wave = wave;
                             v.sampler = None;
+                            v.synth = None;
                             v.stand_in = true;
                         });
                     } else if let Some(wave) = Wave::parse(&name) {
                         self.set_voice(|v| {
                             v.wave = wave;
                             v.sampler = None;
+                            v.synth = None;
                             v.stand_in = false;
                         });
                     }
@@ -634,6 +652,17 @@ impl VM {
                                 ),
                             ),
                         ),
+                    }
+                }
+                x if x == OpCode::OpPatch as u8 => {
+                    let text = Self::string(chunk, arg);
+                    let mut parts = text.split('\n');
+                    let name = parts.next().unwrap_or_default().to_string();
+                    let lines: Vec<(u64, String)> =
+                        parts.filter_map(|l| l.split_once('\t')).map(|(n, l)| (n.parse().unwrap_or(line), l.to_string())).collect();
+                    // The parser has reported any mistakes already.
+                    if let Ok(patch) = crate::synth::Patch::parse(&name, &lines) {
+                        self.patches.insert(name, std::sync::Arc::new(patch));
                     }
                 }
                 x if x == OpCode::OpDrumKit as u8 => {
@@ -1076,6 +1105,7 @@ impl VM {
             wave: self.voice.wave,
             volume: self.voice.volume,
             sampler: self.voice.sampler.clone(),
+            synth: self.voice.synth.clone(),
             glide: Vec::new(),
             velocity: self.voice.velocity,
             velocity_end: self.voice.velocity,

@@ -1145,7 +1145,7 @@ player.replace(edited, true); // an edit swaps in at the next bar line
 ```
 Live music carries its samples inside the game, so it may use only instruments marked [ships] in
 instrument_catalog (the `ship_*` set: FreePats and MuseScore_General, small, and in listening tests as
-good as Logic's library) or built-in sounds. Logic, GarageBand, Ableton, Decent Sampler libraries, Sonatina,
+good as Logic's library), built-in sounds or synth patches. Logic, GarageBand, Ableton, Decent Sampler libraries, Sonatina,
 sample CDs and the user's own SoundFonts are for music rendered to a WAV (a menu theme, a trailer): the WAV is the composition,
 which their licenses allow; the raw samples are not. Never use ripped game audio in anything that ships.
 MuseScore_General is MIT: the game's credits must carry its license notice. `snes 1` gives the shippable
@@ -1157,6 +1157,7 @@ Write the instrument first: `harp e1 e3 e5 e8`. Settings may follow it, before t
 `bass octave 1 volume 0.8 h1 h5`. Default octaves: bass, sub and upright 2; guitar and overdrive 3;
 celesta, bell, flute and vibes 5; others 4. Notes outside C0-C9 are an error.
 `synth <instrument> ...` also works, and plain `synth q1 q3` uses the section's `wave` (default piano).
+For sounds of your own (supersaws, acid basses, plucks, wobbles, lasers) write a synth patch (below).
 `808` is a sub-bass with a long decay (default octave 1) for trap and hip hop: `808 q.1 q1 ~ q.8`.
 Roles: bass/sub/upright/808 for bass lines; epiano/piano/organ/guitar/harpsichord for chords;
 lead/sax/flute/brass/overdrive/square for melodies; strings/pad/choir for sustained chords;
@@ -1164,6 +1165,29 @@ celesta/bell/vibes/marimba/harp/pluck for sparkle and arpeggios.
 
 Statements that set the voice for following lines (inside a section they last until `end_section`,
 outside a section they set the song default): `scale`, `octave N` (0-8), `transpose N` (semitones, -48..48), `wave <instrument>`, `volume N` (0-2).
+
+## Synth patches: your own electronic sounds
+Salt's synthesizer makes a sound from oscillators, a filter and envelopes, with no samples, so it ships
+in games like the built-in sounds. Declare a patch before the sections, then play it by name like any
+instrument (`acid octave 2 e1 e1 e8 e1`; also in `then` lines and phrases):
+```salt
+patch acid
+  osc saw                                   // sine, triangle, saw, square, pulse or noise
+  osc square octave -1 level 0.4            // octave, semitones, cents, level (0-4), width (pulse, 0.05-0.95)
+  unison 5 detune 20                        // voices per oscillator (1-9), cents between the outer two
+  filter lowpass 400 resonance 0.75 slope 24 keytrack 0.3   // lowpass, highpass or bandpass at Hz; slope 12 or 24
+  filter_envelope amount 3500 decay 0.18 sustain 0 velocity 0.6   // Hz it opens by; attack, decay, sustain, release
+  envelope attack 0.002 decay 0.3 sustain 0.6 release 0.08        // the level (a line's attack/release still win)
+  pitch_envelope semitones 12 decay 0.05    // starts that far off and falls into the note (kicks, zaps)
+  lfo cutoff rate 0.25 depth 900 shape triangle   // pitch (cents), cutoff (Hz), volume (0-1) or width; delay N
+  drive 0.35                                // saturation after the filter, 0-1
+end_patch
+```
+An lfo's shape is sine, triangle, square, saw or random; its rate is in Hz (at 120 bpm, 2 Hz is once a
+beat). Starting points: a supersaw is `osc saw`, `unison 7 detune 35`, `envelope attack 0.15 sustain 0.85
+release 0.6` and `filter lowpass 2500`; a pluck is `envelope attack 0 decay 0.2 sustain 0` with
+`filter_envelope amount 3000 decay 0.15`; a wobble bass is `filter lowpass 300 resonance 0.5` with
+`lfo cutoff rate 2 depth 1200`; a laser is `osc pulse width 0.25` with `pitch_envelope semitones 24 decay 0.12`.
 
 ## Drum kit
 {drums}
