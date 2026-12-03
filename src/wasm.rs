@@ -8,8 +8,12 @@
 //!
 //! ```json
 //! {"ok": true, "errors": [], "warnings": [], "printed": [], "seconds": 30.0,
-//!  "sample_rate": 44100, "sections": [{"name": "a", "start": 0.0, "end": 7.5, "bar": 1.875}]}
+//!  "sample_rate": 44100, "sections": [{"name": "a", "start": 0.0, "end": 7.5, "bar": 1.875}],
+//!  "hits": {"kick": [0.0, 0.94], "snare": [0.47]}}
 //! ```
+//!
+//! `hits` are the seconds at which the kick, snare and clap play, for a page that moves
+//! with the beat.
 //!
 //! For game music, `salt_render_game` renders what `salt-lang export` writes: the report's
 //! `manifest` is the song.json (lengths in samples), and the stems are 16-bit mono, one per
@@ -145,6 +149,7 @@ fn render(source: &str, sample_rate: u32) -> Output {
     if seconds <= 0.0 {
         return failed(vec!["The song plays nothing yet: add `play` with a section.".to_string()], compiled.warnings);
     }
+    let hits = drum_hits(&compiled.song, sample_rate);
     let rendered = compiled.song.render(sample_rate, true);
     let sections: Vec<serde_json::Value> = rendered
         .timeline
@@ -162,6 +167,7 @@ fn render(source: &str, sample_rate: u32) -> Output {
         "seconds": rendered.duration_seconds(),
         "sample_rate": sample_rate,
         "sections": sections,
+        "hits": hits,
     });
     let (left, right) = if rendered.channels() == 2 {
         (rendered.left, rendered.right)
@@ -170,6 +176,24 @@ fn render(source: &str, sample_rate: u32) -> Output {
         (mono.clone(), mono)
     };
     Output { ok: true, left, right, report: report.to_string(), ..Output::default() }
+}
+
+/// When the kick, snare and clap play (seconds, to the millisecond), drum by drum.
+fn drum_hits(song: &crate::music::MusicEngine, sample_rate: u32) -> serde_json::Value {
+    const DRUMS: [&str; 3] = ["kick", "snare", "clap"];
+    let plan = song.plan(sample_rate, &crate::music::RenderOptions::default());
+    let mut hits = serde_json::Map::new();
+    for played in &plan.played {
+        if let crate::music::Played::Hit { at, track, .. } = played {
+            if DRUMS.contains(&track.as_str()) {
+                let list = hits.entry(track.clone()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                if let serde_json::Value::Array(times) = list {
+                    times.push(serde_json::json!((at * 1000.0).round() / 1000.0));
+                }
+            }
+        }
+    }
+    serde_json::Value::Object(hits)
 }
 
 fn failed(errors: Vec<String>, warnings: Vec<String>) -> Output {
@@ -253,6 +277,7 @@ mod tests {
         assert_eq!(out.left.len(), out.right.len());
         let report: serde_json::Value = serde_json::from_str(&out.report).unwrap();
         assert_eq!(report["sections"].as_array().unwrap().len(), 2, "{}", report);
+        assert!(report["hits"].as_object().unwrap().is_empty(), "no drums, no hits: {}", report);
         // A seamless loop is exactly as long as the arrangement.
         let seconds = report["seconds"].as_f64().unwrap();
         assert!((out.left.len() as f64 / 44100.0 - seconds).abs() < 0.01, "{} frames for {}s", out.left.len(), seconds);
@@ -281,6 +306,12 @@ mod tests {
         assert_eq!(stems, 3, "calm has layers 0 and 1, fight has 0: {}", manifest);
         assert_eq!(game.stems.len(), 3);
         assert!(manifest["sections"][0]["body"].as_u64().unwrap() > 0);
+
+        let drums = render("bpm 120\nsection a\n  kick \"x...x...\"\n  snare \"..x...x.\"\nend_section", 44100);
+        let report: serde_json::Value = serde_json::from_str(&drums.report).unwrap();
+        let kicks: Vec<f64> = report["hits"]["kick"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap()).collect();
+        assert_eq!(kicks, vec![0.0, 1.0], "{}", report);
+        assert_eq!(report["hits"]["snare"].as_array().unwrap().len(), 2, "{}", report);
 
         let long = render("section a\n  sine q1 q1 q1 q1 |\nend_section\nplay a*100", 44100);
         assert!(long.report.contains("at most"), "{}", long.report);

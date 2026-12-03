@@ -15,7 +15,8 @@
 //
 // `left` and `right` are Float32Arrays: the song as a seamless stereo loop. `report` holds
 // `errors` and `warnings` (strings, with line numbers), `seconds`, `sample_rate` and
-// `sections` ({ name, start, end, bar } in seconds, in the order they play). On errors `ok`
+// `sections` ({ name, start, end, bar } in seconds, in the order they play) and `hits` (the
+// seconds at which the kick, snare and clap play: { kick: [...], ... }). On errors `ok`
 // is false and there is no audio. When `crashed` is true the engine stopped: start a new worker.
 //
 // salt in a browser plays its built-in sounds; sampled instruments play their fallback.
