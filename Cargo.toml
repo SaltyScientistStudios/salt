@@ -1,6 +1,6 @@
 [package]
 name = "salt-lang"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 description = "Salt: an AI-friendly music language and audio engine for games, with a real-time player and an MCP server"
 license = "MIT OR Apache-2.0"
