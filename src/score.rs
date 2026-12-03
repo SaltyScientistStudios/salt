@@ -29,7 +29,7 @@ struct Played {
     parts: Vec<(String, Vec<Event>)>,
 }
 
-fn fifths_of(tonic: i32, minor: bool) -> i32 {
+pub(crate) fn fifths_of(tonic: i32, minor: bool) -> i32 {
     let major = if minor { (tonic + 3).rem_euclid(12) } else { tonic.rem_euclid(12) };
     match major {
         0 => 0,

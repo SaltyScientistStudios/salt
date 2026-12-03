@@ -1701,7 +1701,7 @@ pub fn swing_beat(beat: f64, swing: f64) -> f64 {
 
 /// [`swing_beat`] counted from the bar line, so a bar that starts between beats
 /// (the second bar of 7/8) starts on time.
-fn swing_in_bar(beat: f64, swing: f64, beats_per_bar: f64) -> f64 {
+pub(crate) fn swing_in_bar(beat: f64, swing: f64, beats_per_bar: f64) -> f64 {
     let bar = ((beat + 1e-9) / beats_per_bar).floor() * beats_per_bar;
     bar + swing_beat(beat - bar, swing)
 }
