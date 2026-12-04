@@ -383,3 +383,21 @@ fn every_genre_has_a_way_to_every_other() {
         }
     }
 }
+
+#[test]
+fn a_key_in_words_keeps_its_sharp_or_flat() {
+    for (words, pc) in [
+        ("F sharp minor", 6),
+        ("B flat", 10),
+        ("Fs", 6),
+        ("F#", 6),
+        ("Bb minor", 10),
+        ("bb minor", 10),
+        ("E blues", 4),
+        ("B blues", 11),
+        ("F minor", 5),
+        ("E♭", 3),
+    ] {
+        assert_eq!(super::parse_tonic(words), Some(pc), "{}", words);
+    }
+}

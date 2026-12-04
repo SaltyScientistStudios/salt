@@ -102,7 +102,8 @@ for testing the server or for agents that cannot load MCP servers.
 
 Songs can be passed as `source` text, as a `path` to a `.slt` file, or both (the source is
 written to the file, which the player then watches, so you can edit it too). `check_song`, `analyze_song`, `mix_levels`, `play_song` and `render_song` take
-`samples: false` for the samples-free version.
+`samples: false` for the samples-free version. salt never writes through a symbolic link: a
+`path` or `output` that is one is refused, so a link named like a song cannot replace another file.
 
 The same checks are on the command line: `salt-lang check`, `analyze`, `levels`, `notes`,
 `tuning` and `catalog`.

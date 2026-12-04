@@ -119,6 +119,8 @@ fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayer
     // Built as floats, stored as 16-bit at the end (once the kit's level is known).
     let mut raw: HashMap<i32, [Vec<(Arc<Vec<f32>>, u32)>; 3]> = HashMap::new();
     let mut peak = 0.0f32;
+    // The same recording turns up for each nearby velocity and each band: decode it once.
+    let mut decoded: HashMap<String, (Vec<f32>, u32)> = HashMap::new();
     if ext != "exs" && ext != "sfz" && ext != "sf2" && ext != "sf3" && !DAW_EXTENSIONS.contains(&ext.as_str()) {
         return Err(format!("'{}' is not a drum kit (.exs, .sfz, .sf2, .sf3, .dspreset, .adv or .adg)", path.display()));
     }
@@ -145,7 +147,13 @@ fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayer
         let velocity_gain = (*velocity as f32 / 127.0).powf(1.7);
         for zone in zones {
             // A drum hit needs a few seconds at most (a crash's tail fades under the mix).
-            let (audio, rate) = zone.hit(KIT_MAX_SECONDS);
+            let (audio, rate) = match &zone.data.file {
+                Some(source) => {
+                    let key = format!("{:?}|{:?}|{:?}|{:?}", source, zone.looping, zone.shape, zone.release);
+                    decoded.entry(key).or_insert_with(|| zone.hit(KIT_MAX_SECONDS)).clone()
+                }
+                None => zone.hit(KIT_MAX_SECONDS),
+            };
             let mut audio: Vec<f32> = audio.iter().map(|s| s * velocity_gain).collect();
             // A hit cut short (a cymbal still ringing) dies away over its last second.
             if audio.len() as f64 >= (KIT_MAX_SECONDS - 0.01) * rate as f64 {

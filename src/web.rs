@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 7878;
 
-/// Connections served at once; more wait until one closes.
+/// Connections served at once; more are turned away with 503 until one closes.
 const MAX_CONNECTIONS: usize = 16;
+/// How long a client has to send its whole request (headers and body), however it trickles in.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// Request line and headers together.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// A request body: a song's source. A recorded take may be larger.
@@ -190,6 +192,22 @@ pub fn write_take(take: &Take, path: &std::path::Path, overwrite: bool) -> Resul
     for v in &take.samples {
         bytes.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
     }
+    write_file(path, &bytes, overwrite)
+}
+
+/// Refuses a path whose last part is a symbolic link: a link named like a song file can point
+/// at any file, and writing through it would replace (or create) that file instead.
+pub fn not_a_link(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symbolic link; salt writes only to plain files", path.display())),
+        _ => Ok(()),
+    }
+}
+
+/// Writes a file salt was asked to write, never through a symbolic link. Without `overwrite`
+/// only a new file is made: nothing that is there (a dangling link included) is replaced.
+pub fn write_file(path: &std::path::Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    not_a_link(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
     if overwrite {
@@ -197,8 +215,67 @@ pub fn write_take(take: &Take, path: &std::path::Path, overwrite: bool) -> Resul
     } else {
         options.create_new(true);
     }
-    std::io::Write::write_all(&mut options.open(path).map_err(|e| format!("cannot write {}: {}", path.display(), e))?, &bytes)
-        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    let mut file = options.open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("{} exists already; salt does not write over it", path.display()),
+        _ => format!("cannot write {}: {}", path.display(), e),
+    })?;
+    file.write_all(bytes).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+/// Reads a request until one deadline for all of it, not a timeout for each read: a client
+/// that sends a byte every few seconds cannot hold a connection (and its thread) for long.
+pub struct Deadline {
+    stream: TcpStream,
+    until: Instant,
+}
+
+impl Deadline {
+    pub fn new(stream: TcpStream, within: Duration) -> Deadline {
+        Deadline { stream, until: Instant::now() + within }
+    }
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the request took too long"));
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+/// Counts the connections being served, so a server turns away more than it can hold.
+pub struct Connections {
+    open: Arc<AtomicUsize>,
+    most: usize,
+}
+
+/// One connection being served; dropping it (the request done, or its thread never started)
+/// frees the place.
+pub struct Slot(Arc<AtomicUsize>);
+
+impl Connections {
+    pub fn new(most: usize) -> Connections {
+        Connections { open: Arc::new(AtomicUsize::new(0)), most }
+    }
+
+    /// A place for one more connection, or None when the server is full. Called from the one
+    /// thread that accepts connections, so the count cannot change between the check and the add.
+    pub fn take(&self) -> Option<Slot> {
+        if self.open.load(Ordering::SeqCst) >= self.most {
+            return None;
+        }
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Some(Slot(self.open.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Start the web page in a background thread; returns its URL.
@@ -211,17 +288,18 @@ pub fn serve(player: Arc<LivePlayer>, port: Option<u16>) -> Result<String, Strin
                 std::thread::Builder::new()
                     .name("salt-web".into())
                     .spawn(move || {
-                        let open = Arc::new(AtomicUsize::new(0));
-                        for stream in listener.incoming().flatten() {
-                            if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                        let connections = Connections::new(MAX_CONNECTIONS);
+                        for mut stream in listener.incoming().flatten() {
+                            let Some(slot) = connections.take() else {
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                                let _ = respond(&mut stream, "503 Service Unavailable", "text/plain", "busy");
                                 continue;
-                            }
-                            open.fetch_add(1, Ordering::SeqCst);
+                            };
                             let player = player.clone();
-                            let open = open.clone();
-                            std::thread::spawn(move || {
+                            // A thread that cannot start drops the connection and its slot.
+                            let _ = std::thread::Builder::new().name("salt-web-request".into()).spawn(move || {
+                                let _slot = slot;
                                 let _ = handle(stream, &player, candidate);
-                                open.fetch_sub(1, Ordering::SeqCst);
                             });
                         }
                     })
@@ -246,8 +324,8 @@ fn allowed(method: &str, host: Option<&str>, origin: Option<&str>, x_salt: bool,
 }
 
 fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let mut reader = BufReader::new(stream.try_clone()?).take(MAX_HEADER_BYTES as u64);
+    stream.set_write_timeout(Some(REQUEST_DEADLINE))?;
+    let mut reader = BufReader::new(Deadline::new(stream.try_clone()?, REQUEST_DEADLINE)).take(MAX_HEADER_BYTES as u64);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
     let mut parts = request_line.split_whitespace();
@@ -353,7 +431,7 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
             if compiled.ok() {
                 if let Some(p) = &path {
                     // Keep the file the song came from in sync with the page.
-                    let _ = std::fs::write(p, &body);
+                    let _ = write_file(p, body.as_bytes(), true);
                     player.load(&body, Some(p), false);
                 }
             }
@@ -402,13 +480,17 @@ fn control(player: &LivePlayer, query: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Headers on every answer: no other site may show the page in a frame (and trick clicks on it).
+pub const FRAME_HEADERS: &str = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
+
 fn respond(out: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
     write!(
         out,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n{}",
         status,
         content_type,
         body.len(),
+        FRAME_HEADERS,
         body
     )?;
     out.flush()
@@ -817,6 +899,31 @@ mod tests {
             assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o077, 0, "only its owner can open it");
         }
         let _ = std::fs::remove_dir(folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_take_is_never_written_through_a_symbolic_link() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("salt-take-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let take = Take { id: 1, samples: vec![0.0; 10], rate: 22_050, song_position: None };
+        // Over a link, even with overwrite: refused, and the file it points at is untouched.
+        let linked = dir.join("take.wav");
+        symlink(&victim, &linked).unwrap();
+        let error = write_take(&take, &linked, true).unwrap_err();
+        assert!(error.contains("symbolic link"), "{}", error);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        // A dangling link does not create its target.
+        let missing = dir.join("planted.wav");
+        let dangling = dir.join("new.wav");
+        symlink(&missing, &dangling).unwrap();
+        assert!(write_take(&take, &dangling, false).is_err());
+        assert!(write_take(&take, &dangling, true).is_err());
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

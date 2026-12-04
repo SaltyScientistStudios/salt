@@ -155,14 +155,94 @@ pub fn hall_from(send: &[f32], left: &mut [f32], right: &mut [f32], amount: f32,
         return;
     }
     let (_, wet) = room(amount);
-    // The two sides on two threads: the convolution is most of a render's time.
-    both(
-        || convolve_add(send, &hall_response(amount, sample_rate, 0x9E37_79B9_7F4A_7C15), left, wet),
-        || convolve_add(send, &hall_response(amount, sample_rate, 0xD1B5_4A32_D192_ED03), right, wet),
-    );
+    let spectra = hall_spectra(amount, sample_rate);
+    convolve_add_pair(send, &spectra, left, right, wet);
+}
+
+type Spectrum = Vec<(f64, f64)>;
+
+/// The hall's two responses as spectra, made once per amount and rate.
+fn hall_spectra(amount: f32, sample_rate: u32) -> std::sync::Arc<(Spectrum, Spectrum)> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(u32, u32), Arc<(Spectrum, Spectrum)>>>> = OnceLock::new();
+    let key = (amount.to_bits(), sample_rate);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(found) = cache.lock().unwrap().get(&key) {
+        return found.clone();
+    }
+    let spectrum = |ir: &[f32]| {
+        let block = ir.len().next_power_of_two().max(1024);
+        let mut sp = vec![(0.0f64, 0.0f64); block * 2];
+        for (i, h) in ir.iter().enumerate() {
+            sp[i].0 = *h as f64;
+        }
+        fft(&mut sp, false);
+        sp
+    };
+    let made = Arc::new((
+        spectrum(&hall_response(amount, sample_rate, 0x9E37_79B9_7F4A_7C15)),
+        spectrum(&hall_response(amount, sample_rate, 0xD1B5_4A32_D192_ED03)),
+    ));
+    cache.lock().unwrap().insert(key, made.clone());
+    made
+}
+
+/// Both sides at once: one forward FFT per block shared by the two responses, and one
+/// inverse FFT giving left (real part) and right (imaginary part), both being real.
+fn convolve_add_pair(input: &[f32], spectra: &(Spectrum, Spectrum), left: &mut [f32], right: &mut [f32], gain: f32) {
+    let (hl, hr) = (&spectra.0, &spectra.1);
+    let size = hl.len();
+    let block = size / 2;
+    // One block: its share of both sides (left in .0, right in .1).
+    let one = |start: usize| -> Vec<(f64, f64)> {
+        let end = (start + block).min(input.len());
+        let mut buffer = vec![(0.0f64, 0.0f64); size];
+        for (i, x) in input[start..end].iter().enumerate() {
+            buffer[i].0 = *x as f64;
+        }
+        fft(&mut buffer, false);
+        for ((b, l), r) in buffer.iter_mut().zip(hl.iter()).zip(hr.iter()) {
+            let yl = (b.0 * l.0 - b.1 * l.1, b.0 * l.1 + b.1 * l.0);
+            let yr = (b.0 * r.0 - b.1 * r.1, b.0 * r.1 + b.1 * r.0);
+            *b = (yl.0 - yr.1, yl.1 + yr.0);
+        }
+        fft(&mut buffer, true);
+        buffer
+    };
+    let starts: Vec<usize> = (0..input.len()).step_by(block).collect();
+    let threads = 4;
+    for group in starts.chunks(threads) {
+        // Blocks side by side; added in order, so the sums are the same as one at a time.
+        let done: Vec<Vec<(f64, f64)>> = side_by_side(group, |&s| one(s));
+        for (&start, buffer) in group.iter().zip(done) {
+            let n = size.min(left.len().saturating_sub(start));
+            for i in 0..n {
+                left[start + i] += gain * buffer[i].0 as f32;
+                right[start + i] += gain * buffer[i].1 as f32;
+            }
+        }
+    }
 }
 
 /// Run `a` and `b` side by side (one after the other in a browser, which has no threads here).
+/// `work` on each item, side by side on threads (one after the other in a browser, which
+/// has no threads here), the results in the items' order.
+pub(crate) fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let work = &work;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = items.iter().map(|item| scope.spawn(move || work(item))).collect();
+            handles.into_iter().map(|h| h.join().expect("a render thread failed")).collect()
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        items.iter().map(work).collect()
+    }
+}
+
 fn both(a: impl FnOnce() + Send, b: impl FnOnce()) {
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {
@@ -234,17 +314,23 @@ pub(crate) fn fft(data: &mut [(f64, f64)], inverse: bool) {
     while length <= n {
         let angle = 2.0 * std::f64::consts::PI / length as f64 * if inverse { 1.0 } else { -1.0 };
         let (wr, wi) = (angle.cos(), angle.sin());
-        for start in (0..n).step_by(length) {
-            let (mut cr, mut ci) = (1.0f64, 0.0f64);
-            for k in 0..length / 2 {
-                let a = data[start + k];
-                let b = data[start + k + length / 2];
+        // The same twiddle sequence every block of this stage: compute it once.
+        let half = length / 2;
+        let mut twiddles = Vec::with_capacity(half);
+        let (mut cr, mut ci) = (1.0f64, 0.0f64);
+        for _ in 0..half {
+            twiddles.push((cr, ci));
+            let next = cr * wr - ci * wi;
+            ci = cr * wi + ci * wr;
+            cr = next;
+        }
+        for chunk in data.chunks_exact_mut(length) {
+            let (lo, hi) = chunk.split_at_mut(half);
+            for ((a, b), &(cr, ci)) in lo.iter_mut().zip(hi.iter_mut()).zip(twiddles.iter()) {
                 let t = (b.0 * cr - b.1 * ci, b.0 * ci + b.1 * cr);
-                data[start + k] = (a.0 + t.0, a.1 + t.1);
-                data[start + k + length / 2] = (a.0 - t.0, a.1 - t.1);
-                let next = cr * wr - ci * wi;
-                ci = cr * wi + ci * wr;
-                cr = next;
+                let a0 = *a;
+                *a = (a0.0 + t.0, a0.1 + t.1);
+                *b = (a0.0 - t.0, a0.1 - t.1);
             }
         }
         length <<= 1;

@@ -1055,12 +1055,19 @@ fn top_sections(engine: &MusicEngine) -> Vec<String> {
 /// Render a song's sections (one WAV per section and layer) into `dir` with a
 /// `song.json` manifest, for [`GameMusic::load_rendered`]. Returns the files written.
 pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result<Vec<PathBuf>, String> {
+    // Never through a symbolic link: the folder and each file in it must be plain.
+    let plain = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symbolic link; salt writes only to plain files", path.display())),
+        _ => Ok(()),
+    };
+    plain(dir)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     let (manifest, stems) = export_data(engine, sample_rate);
     let mut written = Vec::new();
     let files = manifest["sections"].as_array().into_iter().flatten().flat_map(|s| s["stems"].as_array().into_iter().flatten());
     for (stem, audio) in files.zip(&stems) {
         let path = dir.join(stem["file"].as_str().unwrap_or_default());
+        plain(&path)?;
         // 16-bit at the section's full scale; "level" in the manifest sets the song's balance.
         let spec = hound::WavSpec { channels: 1, sample_rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
         let mut writer = hound::WavWriter::create(&path, spec).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
@@ -1071,6 +1078,7 @@ pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result
         written.push(path);
     }
     let path = dir.join("song.json");
+    plain(&path)?;
     std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap())
         .map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
     written.push(path);
@@ -1139,8 +1147,8 @@ fn render_song(engine: &MusicEngine, sample_rate: u32) -> SongData {
     let mut peak = 0.0f32;
     for name in top_sections(engine) {
         let Some(timing) = engine.section_timing(&name) else { continue };
-        let mut stems = Vec::new();
-        for layer in engine.section_layers(&name) {
+        // A section's layers render side by side (each is independent).
+        let stems: Vec<(u8, Vec<f32>)> = crate::reverb::side_by_side(&engine.section_layers(&name), |&layer| {
             let options = RenderOptions {
                 seamless_loop: false,
                 normalize: false,
@@ -1148,9 +1156,8 @@ fn render_song(engine: &MusicEngine, sample_rate: u32) -> SongData {
                 layer: Some(layer),
                 stereo: false,
             };
-            let rendered = engine.render_with(sample_rate, &options);
-            stems.push((layer, rendered.samples));
-        }
+            (layer, engine.render_with(sample_rate, &options).samples)
+        });
         // The section's loudest moment with every layer playing: it is stored at
         // full scale straight away (only one section is ever held as floats).
         let length = stems.iter().map(|(_, s): &(u8, Vec<f32>)| s.len()).max().unwrap_or(0);
@@ -1296,6 +1303,23 @@ play calm, duel
         let seconds = clock.elapsed().as_secs_f64();
         eprintln!("fill: a minute of audio in {:.1} ms", seconds * 1000.0);
         assert!(seconds < 2.0, "{:.3}s", seconds);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_export_never_writes_through_a_symbolic_link() {
+        let compiled = driver::compile_with(SONG, None, false, None, false);
+        let base = std::env::temp_dir().join(format!("salt_export_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("out")).unwrap();
+        std::fs::write(base.join("victim.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(base.join("victim.txt"), base.join("out/song.json")).unwrap();
+        let err = export_song(&compiled.song, 8_000, &base.join("out")).unwrap_err();
+        assert!(err.contains("symbolic link"), "{}", err);
+        assert_eq!(std::fs::read_to_string(base.join("victim.txt")).unwrap(), "keep");
+        std::os::unix::fs::symlink(base.join("out"), base.join("linked")).unwrap();
+        assert!(export_song(&compiled.song, 8_000, &base.join("linked")).unwrap_err().contains("symbolic link"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

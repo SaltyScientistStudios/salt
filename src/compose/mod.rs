@@ -459,13 +459,21 @@ fn parse_tonic(name: &str) -> Option<i32> {
         'B' => 11,
         _ => return None,
     };
+    // A sign right after the letter (`F#`, `Bb`, `Fs`, `F♯`), or a word after a space
+    // (`F sharp`, `B flat`). `b` or `s` followed by more letters is a word (`E blues`).
     let rest: String = chars.collect::<String>().to_lowercase();
-    let shift = if rest.starts_with('#') || rest.starts_with("sharp") || rest.starts_with('♯') {
-        1
-    } else if rest.starts_with('b') || rest.starts_with("flat") || rest.starts_with('♭') {
-        -1
-    } else {
-        0
+    let mut after = rest.chars();
+    let sign = after.next();
+    let alone = after.next().is_none_or(|c| !c.is_alphabetic());
+    let word = rest.trim_start();
+    let shift = match sign {
+        Some('#' | '♯') => 1,
+        Some('♭') => -1,
+        Some('b') if alone => -1,
+        Some('s') if alone => 1,
+        _ if word.starts_with("sharp") => 1,
+        _ if word.starts_with("flat") => -1,
+        _ => 0,
     };
     Some((base + shift).rem_euclid(12))
 }

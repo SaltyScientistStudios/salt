@@ -226,6 +226,13 @@ impl<'a> Parser<'a> {
             TokenType::NewLine | TokenType::Whitespace | TokenType::Tab | TokenType::Semicolon => {
                 self.advance();
             }
+            // A wrapped line (indented under an instrument line) carries that line on, whatever
+            // note item it starts with.
+            _ if self.current_section.is_some() && self.starts_note_item() && self.wrapped_voice().is_some() => {
+                let voice = self.wrapped_voice().unwrap_or_default();
+                let line = self.peek().line;
+                self.continue_voice(chunk, &voice, line, "Expected notes");
+            }
             TokenType::AtSymbol if self.peek_next_lexeme() == Some("salt") => self.parse_version_line(),
             TokenType::Identifier if self.peek().lexeme == "tempo" => self.parse_bpm(chunk),
             TokenType::Identifier if self.peek().lexeme == "end" => self.parse_end_section(chunk),
@@ -868,7 +875,7 @@ impl<'a> Parser<'a> {
     /// `synth [@] notes...`: one melodic voice. Each synth line starts at the
     /// beginning of the section, so several synth lines play together.
     fn parse_synth_notes(&mut self, chunk: &mut Chunk) {
-        let indent = self.span_of(self.peek()).map_or(1, |(column, _)| column);
+        let indent = self.indent_of(self.peek()).unwrap_or(1);
         let first = self.advance(); // 'synth' or an instrument name like 'bass'
         let line = first.line;
         let first_lexeme = first.lexeme;
@@ -974,8 +981,36 @@ impl<'a> Parser<'a> {
         if !between.iter().all(|t| matches!(t.token_type, TokenType::NewLine | TokenType::Whitespace | TokenType::Tab)) {
             return None;
         }
-        let (column, _) = self.span_of(self.peek())?;
+        let column = self.indent_of(self.peek())?;
         (column > indent && self.peek().line > self.tokens.get(after.checked_sub(1)?)?.line).then_some(voice)
+    }
+
+    /// Whether the next token can start a line of notes: a note, a bar line, a slide, a
+    /// hairpin, a dynamic mark or a phrase name.
+    fn starts_note_item(&self) -> bool {
+        match self.peek().token_type {
+            TokenType::Note
+            | TokenType::Pipe
+            | TokenType::Tilde
+            | TokenType::Less
+            | TokenType::Greater
+            | TokenType::BraceLeft
+            | TokenType::BracketLeft => true,
+            TokenType::Identifier => {
+                let word = self.peek().lexeme.trim_end_matches(':');
+                DYNAMICS.iter().any(|(d, _)| *d == word) || self.phrases.contains_key(word)
+            }
+            _ => false,
+        }
+    }
+
+    /// The column a token starts at, counting a tab as reaching the next multiple of four
+    /// (so a line indented with tabs wraps like one indented with spaces).
+    fn indent_of(&self, token: &Token) -> Option<usize> {
+        let (column, _) = self.span_of(token)?;
+        let line_start = *self.line_starts.get(token.line.checked_sub(1)?)?;
+        let before: String = self.source[line_start..].chars().take(column - 1).collect();
+        Some(before.chars().fold(0, |at, c| if c == '\t' { at / 4 * 4 + 4 } else { at + 1 }) + 1)
     }
 
     /// A line of bare notes inside a section: they continue where the previous

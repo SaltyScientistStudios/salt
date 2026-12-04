@@ -23,6 +23,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use salt::compose::{self, Brief, Song};
 use salt::game::{GameMusic, When};
+use salt::web::{Connections, Deadline, FRAME_HEADERS, REQUEST_DEADLINE};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -36,6 +37,8 @@ pub const DEFAULT_PORT: u16 = 7879;
 const DEFAULT_SONG: &str = include_str!("../../examples/songs/work_moods.slt");
 const MOODS: [&str; 3] = ["focus", "work", "tension"];
 const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Connections served at once: the page and a few sessions need a handful; more are turned away.
+const MAX_CONNECTIONS: usize = 16;
 /// While resting: how often it steps down a layer, then a little softer.
 const REST_STEP: Duration = Duration::from_secs(12);
 /// The first step comes this soon, so waiting is heard at once.
@@ -69,7 +72,8 @@ salt-lang mood [song.slt] [--style WORDS] [--port N]
     /api/save (writes the playing song to --save-dir, default ~/Music/salt, as title.slt)
     /api/play   /api/stop   /api/quit
   GET /api/state answers what is playing (intensity: asked for; layers: playing now; towards:
-  the style it is on the way to). --keepalive S quits after S seconds without a request.
+  the style it is on the way to). --keepalive S quits after S seconds without a request from
+  the page or a client that sends X-Salt: 1.
   --print writes one song in the style and prints it instead of playing (--seed N: the same one again).";
 
 /// One loaded song.
@@ -335,7 +339,8 @@ pub fn run(args: &[String]) -> i32 {
         std::thread::sleep(TICK);
         tick(&ticking);
         if let Some(seconds) = keepalive.filter(|s| *s > 0.0) {
-            let idle = ticking.started.elapsed().as_millis() as u64 - ticking.last_request.load(Ordering::Relaxed);
+            // A request may land between the two reads, so the last one can be later than "now".
+            let idle = (ticking.started.elapsed().as_millis() as u64).saturating_sub(ticking.last_request.load(Ordering::Relaxed));
             if idle as f64 > seconds * 1000.0 {
                 eprintln!("No request for {:.0} seconds: stopping.", seconds);
                 ticking.music.stop(1.5);
@@ -349,15 +354,26 @@ pub fn run(args: &[String]) -> i32 {
     println!("salt mood player: http://127.0.0.1:{}/ playing {} ({})", port, mood, first.title);
     let _ = std::io::stdout().flush();
 
-    for stream in listener.incoming().flatten() {
+    let connections = Connections::new(MAX_CONNECTIONS);
+    for mut stream in listener.incoming().flatten() {
+        let Some(slot) = connections.take() else {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let _ = respond(&mut stream, "503 Service Unavailable", "text/plain", "busy");
+            continue;
+        };
         let shared = shared.clone();
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().name("salt-mood-request".into()).spawn(move || {
+            let _slot = slot;
             if let Ok(Reply::Quit) = handle(stream, &shared, port) {
                 shared.music.stop(0.8);
                 std::thread::sleep(Duration::from_millis(900));
                 std::process::exit(0);
             }
         });
+        // No thread for it: the connection closes and the next one tries again.
+        if let Err(e) = spawned {
+            eprintln!("Cannot answer a request: {}", e);
+        }
     }
     0
 }
@@ -583,25 +599,56 @@ enum Reply {
     Quit,
 }
 
+/// What a request says about where it comes from.
+#[derive(Default)]
+struct Caller {
+    host: Option<String>,
+    origin: Option<String>,
+    /// The browser's `Sec-Fetch-Site`: same-origin, same-site, cross-site or none.
+    site: Option<String>,
+    /// `X-Salt: 1`: sent by the player's own page and the salt-music plugin.
+    x_salt: bool,
+    /// Whether a `Referer` came with it (browsers send one; the plugin does not).
+    referer: bool,
+}
+
+impl Caller {
+    /// Whether this request may keep the player alive: the page and the plugin say so with
+    /// `X-Salt`, and a client that is not a browser (no Origin, Sec-Fetch-Site or Referer, like
+    /// the salt-music plugin before 1.5.1) asking for `/api/` counts too. A page on another site
+    /// polling the player cannot keep it alive: its requests are refused, or carry those headers.
+    fn keeps_alive(&self, path: &str) -> bool {
+        let browser = self.origin.is_some() || self.site.is_some() || self.referer;
+        self.x_salt || (!browser && path.starts_with("/api/"))
+    }
+}
+
 /// Only this machine's own clients: the Host must be this server (no DNS rebinding), and a POST
 /// must carry `X-Salt: 1` (another site's page cannot send it without a preflight this server
-/// never answers) and no foreign Origin.
-fn allowed(method: &str, host: Option<&str>, origin: Option<&str>, x_salt: bool, port: u16) -> bool {
+/// never answers) and no foreign Origin. Another site's page may not read `/api/` either: its
+/// Origin, or the browser's Sec-Fetch-Site, gives it away. The page at `/` opens from anywhere.
+fn allowed(method: &str, path: &str, from: &Caller, port: u16) -> bool {
     let ours = |h: &str| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}");
-    let host_ok = host.is_some_and(ours);
-    let origin_ok = origin.is_none_or(|o| o.strip_prefix("http://").is_some_and(ours));
-    host_ok && (method == "GET" || (x_salt && origin_ok))
+    let host_ok = from.host.as_deref().is_some_and(ours);
+    let origin_ok = from.origin.as_deref().is_none_or(|o| o.strip_prefix("http://").is_some_and(ours));
+    let site_ok = from.site.as_deref().is_none_or(|s| s != "cross-site" && s != "same-site");
+    let api = path.starts_with("/api/");
+    host_ok
+        && match method {
+            "GET" => !api || (origin_ok && site_ok),
+            _ => from.x_salt && origin_ok && site_ok,
+        }
 }
 
 fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result<Reply> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(stream.try_clone()?).take(16 * 1024);
+    stream.set_write_timeout(Some(REQUEST_DEADLINE))?;
+    let mut reader = BufReader::new(Deadline::new(stream.try_clone()?, REQUEST_DEADLINE)).take(16 * 1024);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
-    let (mut host, mut origin, mut x_salt, mut length) = (None, None, false, 0usize);
+    let (mut from, mut length) = (Caller::default(), 0usize);
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header == "\r\n" || header == "\n" {
@@ -610,15 +657,18 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result
         let lower = header.to_ascii_lowercase();
         let (name, value) = lower.split_once(':').map(|(n, v)| (n.trim(), v.trim())).unwrap_or(("", ""));
         match name {
-            "host" => host = Some(value.to_string()),
-            "origin" => origin = Some(value.to_string()),
-            "x-salt" => x_salt = value == "1",
+            "host" => from.host = Some(value.to_string()),
+            "origin" => from.origin = Some(value.to_string()),
+            "sec-fetch-site" => from.site = Some(value.to_string()),
+            "x-salt" => from.x_salt = value == "1",
+            "referer" => from.referer = true,
             "content-length" => length = value.parse().unwrap_or(0),
             _ => {}
         }
     }
     let mut out = stream;
-    if !allowed(&method, host.as_deref(), origin.as_deref(), x_salt, port) {
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    if !allowed(&method, path, &from, port) {
         respond(&mut out, "403 Forbidden", "text/plain", "forbidden")?;
         return Ok(Reply::Done);
     }
@@ -628,9 +678,12 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result
     }
     let mut body = vec![0u8; length];
     reader.into_inner().read_exact(&mut body)?;
-    shared.last_request.store(shared.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    // Only the page and the plugin keep the player alive: a page somewhere else that polls it
+    // cannot keep music playing after the last session has gone.
+    if from.keeps_alive(path) {
+        shared.last_request.store(shared.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
 
-    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let pairs: Vec<(String, String)> =
         query.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_string(), percent_decode(v))).collect();
     let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
@@ -863,6 +916,8 @@ fn state_json(shared: &Shared) -> String {
         "next": wish.next,
         "style": wish.brief.style.clone().unwrap_or_else(|| wish.song.style.clone()),
         "version": env!("CARGO_PKG_VERSION"),
+        // How a client knows it reached salt's mood player and not something else on the port.
+        "player": "salt-mood",
     })
     .to_string()
 }
@@ -870,10 +925,11 @@ fn state_json(shared: &Shared) -> String {
 fn respond(out: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
     write!(
         out,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n{}",
         status,
         content_type,
         body.len(),
+        FRAME_HEADERS,
         body
     )?;
     out.flush()
@@ -946,7 +1002,7 @@ $("toggle").onclick = () => post(state && state.playing ? "/api/stop" : "/api/pl
 $("keep").onclick = () => post("/api/keep?on=" + (state && state.keep ? 0 : 1));
 $("save").onclick = () => post("/api/save");
 $("next").onclick = () => post("/api/next");
-const poll = () => fetch("/api/state").then(r => r.json()).then(render).catch(() => { $("status").textContent = "the mood player is not running"; });
+const poll = () => fetch("/api/state", { headers: { "X-Salt": "1" } }).then(r => r.json()).then(render).catch(() => { $("status").textContent = "the mood player is not running"; });
 setInterval(poll, 1000); poll();
 </script></body></html>"#;
 
@@ -954,13 +1010,43 @@ setInterval(poll, 1000); poll();
 mod tests {
     use super::*;
 
+    fn from(host: &str, origin: Option<&str>, site: Option<&str>, x_salt: bool) -> Caller {
+        Caller { host: Some(host.into()), origin: origin.map(String::from), site: site.map(String::from), x_salt, referer: false }
+    }
+
     #[test]
     fn only_local_clients_may_change_the_music() {
-        assert!(allowed("GET", Some("127.0.0.1:7879"), None, false, 7879));
-        assert!(allowed("POST", Some("127.0.0.1:7879"), None, true, 7879));
-        assert!(!allowed("POST", Some("127.0.0.1:7879"), None, false, 7879));
-        assert!(!allowed("POST", Some("evil.example:7879"), None, true, 7879));
-        assert!(!allowed("POST", Some("127.0.0.1:7879"), Some("http://evil.example"), true, 7879));
+        let ours = "127.0.0.1:7879";
+        assert!(allowed("GET", "/api/state", &from(ours, None, None, false), 7879));
+        assert!(allowed("POST", "/api/play", &from(ours, None, None, true), 7879));
+        assert!(!allowed("POST", "/api/play", &from(ours, None, None, false), 7879));
+        assert!(!allowed("POST", "/api/play", &from("evil.example:7879", None, None, true), 7879));
+        assert!(!allowed("POST", "/api/play", &from(ours, Some("http://evil.example"), None, true), 7879));
+    }
+
+    #[test]
+    fn another_site_may_not_read_the_player() {
+        let ours = "127.0.0.1:7879";
+        // The page itself, and the plugin (no Origin, no Sec-Fetch-Site).
+        assert!(allowed("GET", "/api/state", &from(ours, None, Some("same-origin"), true), 7879));
+        assert!(allowed("GET", "/api/state", &from(ours, Some("http://127.0.0.1:7879"), None, true), 7879));
+        assert!(allowed("GET", "/api/state", &from(ours, None, None, true), 7879));
+        // Another site's page polling the state.
+        assert!(!allowed("GET", "/api/state", &from(ours, Some("https://evil.example"), None, false), 7879));
+        assert!(!allowed("GET", "/api/state", &from(ours, Some("null"), None, false), 7879));
+        assert!(!allowed("GET", "/api/state", &from(ours, None, Some("cross-site"), false), 7879));
+        assert!(!allowed("GET", "/api/state", &from(ours, None, Some("same-site"), false), 7879));
+        // The page opens from a link anywhere.
+        assert!(allowed("GET", "/", &from(ours, None, Some("cross-site"), false), 7879));
+        assert!(allowed("GET", "/", &from(ours, None, Some("none"), false), 7879));
+    }
+
+    #[test]
+    fn answers_may_not_be_framed() {
+        assert!(FRAME_HEADERS.contains("X-Frame-Options: DENY"));
+        assert!(FRAME_HEADERS.contains("frame-ancestors 'none'"));
+        // The page keeps the player alive.
+        assert!(PAGE.contains(r#"fetch("/api/state", { headers: { "X-Salt": "1" } })"#));
     }
 
     #[test]

@@ -2081,6 +2081,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_a_wrapped_line_may_start_with_any_note_item() {
+        // A phrase, a dynamic, a slide, or tabs for the indent: still the line above, carried on.
+        for wrapped in ["       hook |", "       mf q4 q5 h6 |", "       mf: q4 q5 h6 |", "\t\tq4 q5 h6 |"] {
+            let source = format!("phrase hook = q4 q5 h6 |\nsection m\n    bell octave 6 q1 q2 h3 |\n{}\nend_section", wrapped);
+            let compiled = crate::driver::compile(&source, None, false);
+            assert!(compiled.ok(), "{:?}: {:?}", wrapped, compiled.errors);
+            let line = &compiled.song.sections["m~1"];
+            assert_eq!(line.notes.len(), 6, "{:?}", wrapped);
+            assert_eq!(line.notes[3].start, 4.0, "{:?}", wrapped);
+            assert!(!compiled.song.sections.contains_key("m~2"), "{:?}", wrapped);
+        }
+    }
+
     // ---- sample libraries are optional ------------------------------------------
 
     #[test]

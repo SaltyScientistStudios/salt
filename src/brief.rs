@@ -25,6 +25,7 @@
 
 use crate::music::{MusicEngine, RenderedSong};
 use std::collections::BTreeSet;
+use std::path::Path;
 
 /// What a game or a track needs from the song.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,12 +82,11 @@ pub struct Brief {
 pub type Problem = (usize, String, Option<String>);
 
 const FIELDS: &str = "mood, for, tempo, key, time, length, form, climax, quiet, lead, parts, avoid, layers, character";
-const MODES: [&str; 9] = ["major", "minor", "dorian", "phrygian", "lydian", "mixolydian", "locrian", "pentatonic", "blues"];
 
 /// The brief in `source`, if it has one. Problems carry the line they are on.
 pub fn parse(source: &str) -> Result<Option<Brief>, Vec<Problem>> {
     let lines: Vec<&str> = source.lines().collect();
-    let Some(start) = lines.iter().position(|l| first_word(l) == Some("brief")) else { return Ok(None) };
+    let Some(start) = lines.iter().position(|l| keyword(l) == Some("brief")) else { return Ok(None) };
     let mut problems = Vec::new();
     let mut brief = Brief { line: start + 1, ..Brief::default() };
     let (head, _) = split_comment(lines[start]);
@@ -97,7 +97,7 @@ pub fn parse(source: &str) -> Result<Option<Brief>, Vec<Problem>> {
             None => problems.push((start + 1, "Put the description in quotes: brief \"what the song should be\"".to_string(), None)),
         }
     }
-    let Some(end) = lines.iter().skip(start + 1).position(|l| first_word(l) == Some("end_brief")).map(|i| i + start + 1) else {
+    let Some(end) = lines.iter().skip(start + 1).position(|l| keyword(l) == Some("end_brief")).map(|i| i + start + 1) else {
         problems.push((start + 1, "This brief has no end_brief".to_string(), Some("Close it with end_brief on its own line".to_string())));
         return Err(problems);
     };
@@ -109,7 +109,8 @@ pub fn parse(source: &str) -> Result<Option<Brief>, Vec<Problem>> {
         if text.is_empty() {
             continue;
         }
-        let (word, value) = text.split_once(char::is_whitespace).map_or((text, ""), |(w, v)| (w, v.trim()));
+        let word = keyword(text).unwrap_or(text);
+        let value = text[word.len()..].trim();
         let words =
             || value.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
         match word {
@@ -125,13 +126,11 @@ pub fn parse(source: &str) -> Result<Option<Brief>, Vec<Problem>> {
                 None => problems.push((line, format!("Expected a tempo from 20 to 400 or a range like 72-84, not `{}`", value), None)),
             },
             "key" => {
-                let mode = value.split_whitespace().last().unwrap_or("").to_lowercase();
-                let parts: Vec<&str> = value.split_whitespace().collect();
-                let root_ok = parts.len() == 1 || (parts.len() == 2 && pitch_class(parts[0]).is_some());
-                if MODES.contains(&mode.as_str()) && root_ok {
+                if brief_key(value).is_some() {
                     brief.key = field(line, chosen, value.to_string());
                 } else {
-                    problems.push((line, format!("Expected a mode ({}) or a key like `A minor`, not `{}`", MODES.join(", "), value), None));
+                    let modes = crate::music::Scale::mode_names().join(", ");
+                    problems.push((line, format!("Expected a mode ({}) or a key like `A minor`, not `{}`", modes, value), None));
                 }
             }
             "time" => match value.split_once('/').and_then(|(a, b)| Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?))) {
@@ -188,6 +187,40 @@ fn first_word(line: &str) -> Option<&str> {
     line.split_whitespace().next()
 }
 
+/// The word a line starts with, as salt's scanner reads it: letters, digits and `_`
+/// (so `brief"words"` starts with `brief`).
+fn keyword(line: &str) -> Option<&str> {
+    let text = line.trim_start();
+    let end = text.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(text.len());
+    (end > 0).then(|| &text[..end])
+}
+
+/// A key as salt reads it: `minor` (any root), or a root and a mode (`A minor`, `F# dorian`,
+/// `Fs harmonic minor`, `Bb major`, or a root alone for major). The root's pitch class, if
+/// given, and the mode's steps.
+fn brief_key(text: &str) -> Option<(Option<i32>, Vec<i32>)> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let first = *words.first()?;
+    // A root is a note letter, with `#`, `b` or `s` after it (so `dorian` is a mode, `D` a root).
+    let mut chars = first.chars();
+    let is_root = chars.next().is_some_and(|c| "ABCDEFGabcdefg".contains(c)) && matches!(chars.as_str(), "" | "#" | "b" | "s");
+    if is_root {
+        song_key(&words).map(|s| (Some(s.root), s.intervals))
+    } else {
+        crate::music::Scale::parse(&format!("C_{}", words.join("_"))).map(|s| (None, s.intervals))
+    }
+}
+
+/// The scale a `key` line's words name, as the parser reads them (a root alone is major).
+fn song_key(words: &[&str]) -> Option<crate::music::Scale> {
+    let name = match words {
+        [root, mode @ ..] if !mode.is_empty() => format!("{}_{}", root.replace('#', "s"), mode.join("_")),
+        [root] => format!("{}_major", root.replace('#', "s")),
+        _ => return None,
+    };
+    crate::music::Scale::parse(&name)
+}
+
 /// A line's text and its `//` comment, if any (not inside quotes).
 fn split_comment(line: &str) -> (&str, Option<&str>) {
     let mut quoted = false;
@@ -228,27 +261,6 @@ fn seconds(text: &str) -> Option<f64> {
     (v > 0.0).then_some(v)
 }
 
-fn pitch_class(name: &str) -> Option<i32> {
-    let mut chars = name.chars();
-    let base: i32 = match chars.next()?.to_ascii_uppercase() {
-        'C' => 0,
-        'D' => 2,
-        'E' => 4,
-        'F' => 5,
-        'G' => 7,
-        'A' => 9,
-        'B' => 11,
-        _ => return None,
-    };
-    let shift = match chars.as_str() {
-        "" => 0,
-        "#" => 1,
-        "b" => -1,
-        _ => return None,
-    };
-    Some((base + shift).rem_euclid(12))
-}
-
 /// How a brief line came out: met, missed, or something salt cannot measure.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -258,8 +270,9 @@ pub enum Verdict {
     Listen(String),
 }
 
-/// The song's own key line, like `A minor`.
-fn key_line(source: &str) -> Option<String> {
+/// The song's own key, as written (`A minor`, `A_minor`) and as a scale: the first `key` or
+/// `scale` line outside the brief, preferring one before the first section.
+fn song_scale(source: &str) -> Option<(String, crate::music::Scale)> {
     let mut in_brief = false;
     let outside = source.lines().filter(|l| match first_word(l) {
         Some("brief") => {
@@ -272,11 +285,39 @@ fn key_line(source: &str) -> Option<String> {
         }
         _ => !in_brief,
     });
-    outside.take_while(|l| first_word(l) != Some("section")).find_map(|l| {
-        let (text, _) = split_comment(l);
-        let mut words = text.split_whitespace();
-        (words.next() == Some("key")).then(|| words.collect::<Vec<_>>().join(" "))
-    })
+    let mut first_section = None;
+    let keys: Vec<(bool, String, crate::music::Scale)> = outside
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let (text, _) = split_comment(l);
+            let words: Vec<&str> = text.split_whitespace().collect();
+            if words.first() == Some(&"section") && first_section.is_none() {
+                first_section = Some(i);
+            }
+            let before = first_section.is_none();
+            match words.as_slice() {
+                ["key", rest @ ..] => song_key(rest).map(|s| (before, rest.join(" "), s)),
+                ["scale", name] => crate::music::Scale::parse(name).map(|s| (before, name.to_string(), s)),
+                _ => None,
+            }
+        })
+        .collect();
+    let pick = keys.iter().find(|k| k.0).or(keys.first())?;
+    Some((pick.1.clone(), pick.2.clone()))
+}
+
+/// The files the song's `sample` and `drumkit` lines load (outside the brief).
+fn sound_files(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .filter(|l| matches!(first_word(l), Some("sample" | "drumkit")))
+        .filter_map(|l| {
+            let (text, _) = split_comment(l);
+            let start = text.find('"')? + 1;
+            let end = text[start..].find('"')? + start;
+            Some(text[start..end].to_string())
+        })
+        .collect()
 }
 
 /// Every part that plays: instrument and patch names, built-in sounds, drums.
@@ -284,9 +325,14 @@ fn parts_playing(song: &MusicEngine) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for section in song.sections.values() {
         for note in &section.notes {
-            names.insert(note.wave.name().to_string());
-            if let Some(patch) = &note.synth {
-                names.insert(patch.name.clone());
+            match &note.synth {
+                Some(patch) => {
+                    names.insert(patch.name.clone());
+                }
+                None if note.sampler.is_none() => {
+                    names.insert(note.wave.name().to_string());
+                }
+                None => {}
             }
         }
         if !section.notes.is_empty() {
@@ -300,7 +346,8 @@ fn parts_playing(song: &MusicEngine) -> BTreeSet<String> {
 }
 
 fn fmt_time(s: f64) -> String {
-    format!("{}:{:02}", (s / 60.0) as usize, (s % 60.0).round() as usize)
+    let whole = s.max(0.0).round() as u64;
+    format!("{}:{:02}", whole / 60, whole % 60)
 }
 
 fn fmt_range(a: f64, b: f64, show: impl Fn(f64) -> String) -> String {
@@ -343,6 +390,11 @@ pub fn check(brief: &Brief, song: &MusicEngine, source: &str, rendered: Option<&
                         }
                     }
                 }
+                for file in sound_files(source) {
+                    if !crate::setup::ships(&crate::soundfont::split(Path::new(&file)).0) {
+                        not_shipping.insert(file);
+                    }
+                }
                 if not_shipping.is_empty() {
                     push(f.line, f.chosen, Verdict::Met("for game: every sound may ship inside a game".into()));
                 } else {
@@ -357,25 +409,40 @@ pub fn check(brief: &Brief, song: &MusicEngine, source: &str, rendered: Option<&
             Use::Track => push(f.line, f.chosen, Verdict::Listen("for track: give it a real ending (render_song with loop: false)".into())),
         }
     }
+    // The tempo and meter of the sections that play (a section can set its own).
+    let played: Vec<&crate::music::Section> = order.iter().filter_map(|n| song.sections.get(n)).collect();
     if let Some(f) = &brief.tempo {
         let (a, b) = f.value;
-        let bpm = song.bpm;
+        let mut tempos: Vec<f64> = played.iter().map(|s| s.bpm).collect();
+        if tempos.is_empty() {
+            tempos.push(song.bpm);
+        }
+        let (lo, hi) = tempos.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &t| (lo.min(t), hi.max(t)));
+        let have = fmt_range((lo * 10.0).round() / 10.0, (hi * 10.0).round() / 10.0, |v| format!("{:.0}", v));
         let asked = fmt_range(a, b, |v| format!("{}", v));
-        if bpm >= a - 0.5 && bpm <= b + 0.5 {
-            push(f.line, f.chosen, Verdict::Met(format!("tempo {:.0} bpm (brief: {})", bpm, asked)));
+        let mut off: Vec<&String> = Vec::new();
+        for (section, name) in played.iter().zip(&order) {
+            if (section.bpm < a - 0.5 || section.bpm > b + 0.5) && !off.contains(&name) {
+                off.push(name);
+            }
+        }
+        let some_fit = played.iter().any(|s| s.bpm >= a - 0.5 && s.bpm <= b + 0.5);
+        if lo >= a - 0.5 && hi <= b + 0.5 {
+            push(f.line, f.chosen, Verdict::Met(format!("tempo {} bpm (brief: {})", have, asked)));
+        } else if some_fit {
+            let sections = off.iter().map(|n| format!("'{}'", n)).collect::<Vec<_>>().join(", ");
+            push(f.line, f.chosen, Verdict::Missed(format!("tempo is {} bpm ({} off); the brief says {}", have, sections, asked)));
         } else {
-            push(f.line, f.chosen, Verdict::Missed(format!("tempo is {:.0} bpm; the brief says {}", bpm, asked)));
+            push(f.line, f.chosen, Verdict::Missed(format!("tempo is {} bpm; the brief says {}", have, asked)));
         }
     }
     if let Some(f) = &brief.key {
-        let wanted: Vec<String> = f.value.split_whitespace().map(str::to_lowercase).collect();
-        match key_line(source) {
+        let wanted = brief_key(&f.value);
+        match song_scale(source) {
             None => push(f.line, f.chosen, Verdict::Missed(format!("the song has no `key` line; the brief says {}", f.value))),
-            Some(key) => {
-                let have: Vec<String> = key.split_whitespace().map(str::to_lowercase).collect();
-                let mode_ok = have.last() == wanted.last();
-                let root_ok = wanted.len() < 2 || (have.len() >= 2 && pitch_class(&have[0]) == pitch_class(&wanted[0]));
-                if mode_ok && root_ok {
+            Some((key, scale)) => {
+                let met = wanted.is_some_and(|(root, steps)| steps == scale.intervals && root.is_none_or(|r| r == scale.root));
+                if met {
                     push(f.line, f.chosen, Verdict::Met(format!("key {} (brief: {})", key, f.value)));
                 } else {
                     push(f.line, f.chosen, Verdict::Missed(format!("the song is in {}; the brief says {}", key, f.value)));
@@ -384,11 +451,17 @@ pub fn check(brief: &Brief, song: &MusicEngine, source: &str, rendered: Option<&
         }
     }
     if let Some(f) = &brief.time {
-        let (a, b) = (song.time_signature.0 as u32, song.time_signature.1 as u32);
-        if (a, b) == f.value {
-            push(f.line, f.chosen, Verdict::Met(format!("time {}/{}", a, b)));
+        let mut meters: Vec<(u32, u32)> = played.iter().map(|s| (s.time_signature.0 as u32, s.time_signature.1 as u32)).collect();
+        if meters.is_empty() {
+            meters.push((song.time_signature.0 as u32, song.time_signature.1 as u32));
+        }
+        meters.sort();
+        meters.dedup();
+        let have = meters.iter().map(|(a, b)| format!("{}/{}", a, b)).collect::<Vec<_>>().join(" and ");
+        if meters == [f.value] {
+            push(f.line, f.chosen, Verdict::Met(format!("time {}", have)));
         } else {
-            push(f.line, f.chosen, Verdict::Missed(format!("the song is in {}/{}; the brief says {}/{}", a, b, f.value.0, f.value.1)));
+            push(f.line, f.chosen, Verdict::Missed(format!("the song is in {}; the brief says {}/{}", have, f.value.0, f.value.1)));
         }
     }
     if let Some(f) = &brief.length {
@@ -456,8 +529,18 @@ pub fn check(brief: &Brief, song: &MusicEngine, source: &str, rendered: Option<&
             let tunes = crate::analysis::tune_parts(song);
             let led = tunes.iter().filter(|(_, part)| part.as_deref() == Some(f.value.as_str())).count();
             let with_tune: Vec<&(String, Option<String>)> = tunes.iter().filter(|(_, p)| p.is_some()).collect();
-            if with_tune.is_empty() || led * 2 >= with_tune.len() {
-                push(f.line, f.chosen, Verdict::Met(format!("lead {} carries the tune in {} of {} sections", f.value, led, tunes.len())));
+            if with_tune.is_empty() {
+                push(
+                    f.line,
+                    f.chosen,
+                    Verdict::Listen(format!("lead {}: salt hears no tune in any section; check {} carries one", f.value, f.value)),
+                );
+            } else if led * 2 >= with_tune.len() {
+                push(
+                    f.line,
+                    f.chosen,
+                    Verdict::Met(format!("lead {} carries the tune in {} of {} sections", f.value, led, with_tune.len())),
+                );
             } else {
                 let others: BTreeSet<&str> =
                     with_tune.iter().filter_map(|(_, p)| p.as_deref()).filter(|p| *p != f.value.as_str()).collect();
@@ -504,9 +587,10 @@ pub fn check(brief: &Brief, song: &MusicEngine, source: &str, rendered: Option<&
         match &loudness {
             None => push(f.line, f.chosen, Verdict::Listen(format!("quiet {}: analyze_song measures it", f.value.join(" ")))),
             Some(rows) => {
-                let mut levels: Vec<f64> = rows.iter().map(|(_, d)| *d).collect();
+                // Quieter than the middle of the rest of the song (the quiet sections left out).
+                let mut levels: Vec<f64> = rows.iter().filter(|(n, _)| !f.value.contains(n)).map(|(_, d)| *d).collect();
                 levels.sort_by(|a, b| a.total_cmp(b));
-                let median = levels.get(levels.len() / 2).copied().unwrap_or(0.0);
+                let median = levels.get(levels.len() / 2).copied().unwrap_or(f64::MAX);
                 let loud: Vec<String> = f
                     .value
                     .iter()
@@ -515,7 +599,7 @@ pub fn check(brief: &Brief, song: &MusicEngine, source: &str, rendered: Option<&
                         if level == f64::MIN {
                             Some(format!("'{}' does not play", name))
                         } else if level > median - 1.0 {
-                            Some(format!("'{}' ({:.1} dB, the song's middle is {:.1})", name, level, median))
+                            Some(format!("'{}' ({:.1} dB, the rest of the song's middle is {:.1})", name, level, median))
                         } else {
                             None
                         }
@@ -597,28 +681,40 @@ const GENRES: [(&str, &str); 22] = [
 pub fn found_in(words: &str) -> Vec<String> {
     let lower = words.to_lowercase();
     let tokens: Vec<String> = lower
-        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == ':' || c == '.'))
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == ':' || c == '.' || c == '/'))
+        .map(|w| w.trim_end_matches('.'))
         .filter(|w| !w.is_empty())
         .map(str::to_string)
         .collect();
+    // Plain numbers only (no `inf`, `1e300` or negatives), in a range a song can have.
+    let number = |t: &str, most: f64| {
+        let plain = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.');
+        t.parse::<f64>().ok().filter(|n| plain && *n > 0.0 && *n <= most)
+    };
+    let tempo = |n: f64| (20.0..=400.0).contains(&n).then(|| format!("tempo {}", n));
     let mut found = Vec::new();
-    for (i, t) in tokens.iter().enumerate() {
-        let next = tokens.get(i + 1).map(String::as_str).unwrap_or("");
-        if let Ok(n) = t.parse::<f64>() {
-            if next.starts_with("bpm") {
-                found.push(format!("tempo {}", n));
-            } else if next.starts_with("min") {
-                found.push(format!("length {}", fmt_time(n * 60.0)));
-            } else if next.starts_with("sec") {
-                found.push(format!("length {}", fmt_time(n)));
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        let at = |k: usize| tokens.get(i + k).map(String::as_str).unwrap_or("");
+        if at(1).starts_with("bpm") {
+            found.extend(number(t, 1000.0).and_then(tempo));
+        } else if let Some(minutes) = number(t, 60.0).filter(|_| at(1).starts_with("min")) {
+            // "2 minutes 30 seconds" (or "2 minutes and 30 seconds") is one length.
+            let skip = if at(2) == "and" { 1 } else { 0 };
+            let extra = number(at(2 + skip), 59.0).filter(|_| at(3 + skip).starts_with("sec"));
+            found.push(format!("length {}", fmt_time(minutes * 60.0 + extra.unwrap_or(0.0))));
+            if extra.is_some() {
+                i += 3 + skip;
             }
-        } else if let Some(rest) = t.strip_suffix("bpm") {
-            if let Ok(n) = rest.parse::<f64>() {
-                found.push(format!("tempo {}", n));
-            }
-        } else if t.contains(':') && seconds(t).is_some() {
+        } else if let Some(n) = number(t, 3600.0).filter(|_| at(1).starts_with("sec")) {
+            found.push(format!("length {}", fmt_time(n)));
+        } else if let Some(n) = t.strip_suffix("bpm").and_then(|n| number(n, 1000.0)) {
+            found.extend(tempo(n));
+        } else if t.contains(':') && t.chars().all(|c| c.is_ascii_digit() || c == ':') && seconds(t).is_some_and(|s| s <= 3600.0) {
             found.push(format!("length {}", t));
         }
+        i += 1;
     }
     let has = |w: &str| tokens.iter().any(|t| t == w);
     if ["game", "level", "menu", "loop", "looping", "background"].iter().any(|w| has(w)) {
@@ -642,7 +738,7 @@ pub fn found_in(words: &str) -> Vec<String> {
         }
         found.push(format!("parts {} (named in the words)", list.join(" ")));
     }
-    let mut genres: Vec<&str> = GENRES.iter().filter(|(w, _)| has(w) || lower.contains(&format!("{} ", w))).map(|(_, g)| *g).collect();
+    let mut genres: Vec<&str> = GENRES.iter().filter(|(w, _)| has(w)).map(|(_, g)| *g).collect();
     genres.sort();
     genres.dedup();
     for g in genres {
@@ -688,7 +784,7 @@ pub fn plan(words: &str) -> String {
     } else {
         found.iter().map(|f| format!("  {}", f)).collect::<Vec<_>>().join("\n")
     };
-    let says = words.replace('"', "'");
+    let says = words.replace('"', "'").split_whitespace().collect::<Vec<_>>().join(" ");
     format!(
         r#"PLAN THE SONG FROM THE USER'S WORDS
 
@@ -805,6 +901,96 @@ play a, b
         let compiled = crate::driver::compile(SONG, None, false);
         assert!(compiled.ok(), "{:?}", compiled.errors);
         assert!(compiled.brief.is_some());
+    }
+
+    /// The verdict text of the brief line starting with `field`, for `song` under `brief`.
+    fn verdict(brief: &str, song: &str, field: &str, render: bool) -> String {
+        let source = format!("brief \"x\"\n{}\nend_brief\n{}", brief, song);
+        let compiled = crate::driver::compile(&source, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        let rendered = render.then(|| compiled.song.render(22_050, false));
+        let report = report(&compiled.brief.clone().unwrap(), &compiled.song, &source, rendered.as_ref());
+        report.lines().find(|l| l.contains(field)).unwrap_or_else(|| panic!("no {} line in\n{}", field, report)).to_string()
+    }
+
+    #[test]
+    fn keys_are_read_the_way_salt_reads_them() {
+        let song = |key: &str| format!("{}\nsection a\n  flute q1 q2 q3 q4 |\nend_section\n", key);
+        for (brief, key) in [
+            ("key F# minor", "key Fs minor"),
+            ("key Fs minor", "key F# minor"),
+            ("key harmonic_minor", "key A harmonic_minor"),
+            ("key minor", "scale A_minor"),
+            ("key aeolian", "key A minor"),
+            ("key major", "key D"),
+            ("key D major", "key D"),
+            ("key dorian", "key D dorian"),
+        ] {
+            let line = verdict(brief, &song(key), "key", false);
+            assert!(line.trim_start().starts_with("ok"), "{} over {}: {}", brief, key, line);
+        }
+        let line = verdict("key G minor", &song("key A minor"), "the song is in", false);
+        assert!(line.contains("the brief says G minor"), "{}", line);
+        assert!(parse("brief \"x\"\n  key blue\nend_brief\n").is_err());
+    }
+
+    #[test]
+    fn a_game_brief_checks_sample_and_drumkit_files_too() {
+        // The check reads the files from the source (the song itself has only their audio).
+        let source = "brief \"x\"\n  for game\nend_brief\nsection a\n  kick \"x...\"\nend_section\n";
+        let compiled = crate::driver::compile(source, None, false);
+        let brief = compiled.brief.clone().unwrap();
+        let with_file = format!("drumkit \"~/Music/salt-samples/Sonatina/kit.sf2\"\n{}", source);
+        assert!(report(&brief, &compiled.song, source, None).contains("ok for game"));
+        let line = report(&brief, &compiled.song, &with_file, None);
+        assert!(line.contains("Sonatina/kit.sf2 may not ship"), "{}", line);
+    }
+
+    #[test]
+    fn tempo_and_time_follow_the_sections_that_play() {
+        let song = "section a\n  bpm 80\n  time_signature 3/4\n  flute q1 q2 q3 |\nend_section\n";
+        assert!(verdict("tempo 80", song, "tempo", false).trim_start().starts_with("ok"));
+        assert!(verdict("time 3/4", song, "time", false).trim_start().starts_with("ok"));
+    }
+
+    #[test]
+    fn quiet_sections_are_measured_against_the_rest() {
+        let song =
+            "section intro\n  flute pp w1 |\nend_section\nsection a\n  flute ff w1 & 3 & 5 |\n  bass octave 2 ff w1 |\nend_section\n\
+                    section outro\n  flute pp w1 |\nend_section\nplay intro, a, outro\n";
+        let line = verdict("quiet intro outro", song, "quiet", true);
+        assert!(line.trim_start().starts_with("ok"), "{}", line);
+    }
+
+    #[test]
+    fn a_lead_with_no_tune_to_carry_is_for_the_listener() {
+        let song =
+            "section a\n  flute w1 & 3 & 5 |\n  kick \"x...\"\nend_section\nsection b\n  flute w1 & 3 & 5 |\nend_section\nplay a, b\n";
+        let line = verdict("lead flute", song, "lead", false);
+        assert!(line.trim_start().starts_with('?'), "{}", line);
+    }
+
+    #[test]
+    fn a_brief_right_after_its_word_is_still_a_brief() {
+        let source = "brief\"x\"\n  tempo 60\n  colour blue\nend_brief\nsection a\n  flute q1 q2 q3 q4 |\nend_section\n";
+        let problems = parse(source).unwrap_err();
+        assert!(problems.iter().any(|(line, text, _)| *line == 3 && text.contains("colour")), "{:?}", problems);
+    }
+
+    #[test]
+    fn planning_reads_numbers_and_words_carefully() {
+        let found = |w: &str| found_in(w).join("\n");
+        assert!(!found("calm tunes for a spa").contains("chiptune"), "{}", found("calm tunes for a spa"));
+        assert!(!found("a shamrock themed song").contains("rock"));
+        assert!(found("a song in 3/4").contains("time 3/4"));
+        assert!(found("something in 6/8 please").contains("time 6/8"));
+        assert!(found("a 1.999 minute piece").contains("length 2:00"), "{}", found("a 1.999 minute piece"));
+        assert!(found("2 minutes 30 seconds").contains("length 2:30") && !found("2 minutes 30 seconds").contains("length 0:30"));
+        for odd in ["infinity minutes", "-5 min", "1e300 bpm", "0 bpm"] {
+            assert!(!found(odd).contains("length") && !found(odd).contains("tempo"), "{}: {}", odd, found(odd));
+        }
+        assert!(plan("calm\nloop").contains("brief \"calm loop\""));
+        assert_eq!(fmt_time(119.6), "2:00");
     }
 
     #[test]

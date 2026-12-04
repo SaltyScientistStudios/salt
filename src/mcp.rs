@@ -301,6 +301,7 @@ impl Server {
                 if p.extension().and_then(|e| e.to_str()) != Some("wav") {
                     return Err(format!("`save_audio` must be a .wav file, not {}", p.display()));
                 }
+                web::not_a_link(&p)?;
                 if p.exists() && !overwrite {
                     return Err(format!("{} exists: pass overwrite: true to replace it, or choose another name", p.display()));
                 }
@@ -415,10 +416,11 @@ impl Server {
                 if out.extension().and_then(|e| e.to_str()) != Some("slt") {
                     return Err(format!("`output` must be a .slt file, not {}", out.display()));
                 }
-                if out.exists() && args.get("overwrite").and_then(|v| v.as_bool()) != Some(true) {
+                web::not_a_link(&out)?;
+                if out.exists() && !overwrite {
                     return Err(format!("{} exists: pass overwrite: true to replace it, or choose another name", out.display()));
                 }
-                std::fs::write(&out, &sketch).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
+                web::write_file(&out, sketch.as_bytes(), overwrite)?;
                 text.push_str(&format!("\nWrote the melody to {} (play_song with that path plays it).", out.display()));
             }
             None => text.push_str(&format!("\nSKETCH (pass `output` to save it as a .slt file)\n{}", sketch)),
@@ -497,6 +499,7 @@ impl Server {
             .or_else(|| path.as_ref().map(|p| p.with_extension("wav")))
             .ok_or("Pass `output`: where to write the .wav file")?;
         driver::wav_output(&output)?;
+        web::not_a_link(&output)?;
         let looping = args.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
         let rate = driver::sample_rate(args.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(music::DEFAULT_SAMPLE_RATE as u64))?;
 
@@ -799,6 +802,7 @@ fn export_midi(args: &Value) -> Result<String, String> {
     }
     // Write over a MIDI file salt wrote earlier, and over others only when asked to.
     let ours = |b: &[u8]| b.starts_with(b"MThd") && b.windows(crate::midi::WRITTEN_BY.len()).any(|w| w == crate::midi::WRITTEN_BY);
+    web::not_a_link(&out)?;
     if out.exists() && args.get("overwrite").and_then(|v| v.as_bool()) != Some(true) && !std::fs::read(&out).is_ok_and(|b| ours(&b)) {
         return Err(format!(
             "{} exists and salt did not write it: pass overwrite: true to replace it, or choose another `output`",
@@ -814,7 +818,8 @@ fn export_midi(args: &Value) -> Result<String, String> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
-    std::fs::write(&out, &bytes).map_err(|e| format!("Cannot write {}: {}", out.display(), e))?;
+    // Checked above: a new file, one salt wrote, or overwrite asked for.
+    web::write_file(&out, &bytes, true)?;
     let mut text = format!(
         "Wrote {} ({} bytes). Open it in a DAW: each instrument line is a track, the drums are on channel 10.",
         out.display(),
@@ -854,13 +859,15 @@ fn write_new_song(args: &Value, source: &str) -> Result<String, String> {
     if p.extension().and_then(|e| e.to_str()) != Some("slt") {
         return Err(format!("`path` must be a .slt file, not {}", p.display()));
     }
+    web::not_a_link(&p)?;
     if p.exists() {
         return Err(format!("{} exists already; name a new .slt file as `path`", p.display()));
     }
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
-    std::fs::write(&p, source).map_err(|e| format!("Cannot write {}: {}", p.display(), e))?;
+    // A new file only: never over one that appeared meanwhile, never through a link.
+    web::write_file(&p, source.as_bytes(), false)?;
     Ok(format!("Wrote {}. ", p.display()))
 }
 
@@ -910,10 +917,12 @@ fn song_input(args: &Value, allow_write: bool) -> Result<(String, Option<PathBuf
                 if p.extension().and_then(|e| e.to_str()) != Some("slt") {
                     return Err(format!("`path` must be a .slt file to write the song to, not {}", p.display()));
                 }
+                // Nor, through a link named like a song, any other file.
+                web::not_a_link(&p)?;
                 if let Some(dir) = p.parent() {
                     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
                 }
-                std::fs::write(&p, &src).map_err(|e| format!("Cannot write {}: {}", p.display(), e))?;
+                web::write_file(&p, src.as_bytes(), true)?;
             }
             Ok((src, Some(p)))
         }
@@ -1056,10 +1065,12 @@ fn listen_audio(args: &Value) -> Result<String, String> {
             if out.extension().and_then(|e| e.to_str()) != Some("slt") {
                 return Err(format!("`output` must be a .slt file, not {}", out.display()));
             }
-            if out.exists() && args.get("overwrite").and_then(|v| v.as_bool()) != Some(true) {
+            let overwrite = args.get("overwrite").and_then(|v| v.as_bool()) == Some(true);
+            web::not_a_link(&out)?;
+            if out.exists() && !overwrite {
                 return Err(format!("{} exists: pass overwrite: true to replace it, or choose another name", out.display()));
             }
-            std::fs::write(&out, &sketch).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
+            web::write_file(&out, sketch.as_bytes(), overwrite)?;
             Ok(format!("{}\nWrote the sketch to {} (play_song with that path plays it).", report, out.display()))
         }
         None => Ok(format!("{}\nSKETCH (pass `output` to save it as a .slt file)\n{}", report, sketch)),
@@ -1891,6 +1902,55 @@ mod tests {
         assert!(std::fs::read_to_string(&song).unwrap().starts_with("bpm 120"), "the song is untouched");
         assert!(!dir.join("song.mp3").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_songs_are_never_written_through_a_symbolic_link() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("salt_mcp_links_{}", std::process::id()));
+        let outside = dir.join("outside");
+        let songs = dir.join("songs");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&songs).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let mut server = Server { player: None, url: None, game: None };
+        let mut call = |name: &str, args: Value| {
+            server.handle(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap()
+                ["result"]
+                .clone()
+        };
+        let song = "section a\n  sine q1 q3 h5 |\nend_section\nplay a";
+
+        // A song path that links to another file: refused, and that file is untouched.
+        let linked = songs.join("song.slt");
+        symlink("../outside/victim.txt", &linked).unwrap();
+        let mid = songs.join("song.mid");
+        let reply = call("export_midi", json!({"source": song, "path": linked, "output": mid, "samples": false}));
+        assert_eq!(reply["isError"], true, "{}", reply);
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("symbolic link"), "{}", reply);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+
+        // A link to a file that is not there yet: a new song is not created through it.
+        let missing = outside.join("planted.txt");
+        let dangling = songs.join("new.slt");
+        symlink(&missing, &dangling).unwrap();
+        let reply = call("compose_song", json!({"words": "jazz", "seed": 1, "path": dangling}));
+        assert_eq!(reply["isError"], true, "{}", reply);
+        assert!(!missing.exists());
+
+        // Nor a MIDI file over a link, even with overwrite.
+        let mid_link = songs.join("linked.mid");
+        symlink(&victim, &mid_link).unwrap();
+        let reply = call("export_midi", json!({"source": song, "output": mid_link, "overwrite": true, "samples": false}));
+        assert_eq!(reply["isError"], true, "{}", reply);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+
+        // A plain path still works.
+        let reply = call("compose_song", json!({"words": "jazz", "seed": 1, "path": songs.join("plain.slt")}));
+        assert_eq!(reply["isError"], false, "{}", reply);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

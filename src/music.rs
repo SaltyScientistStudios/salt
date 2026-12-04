@@ -1450,6 +1450,10 @@ impl MusicEngine {
                     drum_time += drum_clock.elapsed();
                 }
                 Played::Note { at, held, offset, note, glide, swell, line, left, right, .. } => {
+                    if note.volume == 0.0 {
+                        // Silent (a part muted to measure the others): nothing to render.
+                        continue;
+                    }
                     let note_clock = Clock::now();
                     let dry = render_played_note_dry(note, *held, *offset, glide, *swell, sample_rate);
                     let chipped;
@@ -1544,11 +1548,17 @@ impl MusicEngine {
             let (mut out_l, mut out_r) = if reverb > 0.0 {
                 // Run the hall over two copies and keep the second, so the
                 // tail of the end is already present at the start.
-                let twice = |w: &[f32]| [w, w].concat();
+                // Only the end of the first copy can ring into the second: skip whole
+                // convolution blocks before it (the blocks stay where they were).
+                let ir = (crate::reverb::tail_for(reverb, self.room.as_deref()) * sr) as usize + 1;
+                let block = ir.next_power_of_two().max(1024);
+                let skip = (arrangement_len.saturating_sub(ir) / block) * block;
+                let twice = |w: &[f32]| [&w[skip..], w].concat();
                 let (mut twice_l, mut twice_r) = (twice(&wl), twice(&wr));
                 let send = hall_send.as_deref().map(|s| twice(&wrap(s)));
                 self.add_space(send.as_deref(), &mut twice_l, &mut twice_r, reverb, sample_rate);
-                (twice_l[arrangement_len..].to_vec(), twice_r[arrangement_len..].to_vec())
+                let keep = arrangement_len - skip;
+                (twice_l[keep..].to_vec(), twice_r[keep..].to_vec())
             } else {
                 (wl, wr)
             };

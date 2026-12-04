@@ -92,6 +92,8 @@ A note is a length, an optional `.` (dotted, ×1.5), then a note name or `_` (re
 - Each instrument line starts at the top of the section, so lines play together.
 - `then ...` continues the previous instrument line on a new line. A long line can also wrap:
   a line of notes indented further than the instrument's name carries on the line above it.
+  The wrapped line may start with anything a note line can (a note, `|`, a phrase, a dynamic
+  mark); a tab counts as reaching the next multiple of four columns.
   ```salt
   acid octave 2 eA2 A2 A3 A2 C3 A2 G3 A2 | eA2 A2 E3 A2 C4 A2 G3 E3 |
                 eA2 A2 A3 A2 C3 A2 G3 A2 | eF2 F2 F3 F2 G2 G2 G3 G2 |
