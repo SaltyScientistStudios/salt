@@ -101,6 +101,7 @@
 
 // The engine: what games and tools build on.
 pub mod analysis;
+pub mod brief;
 pub mod daw;
 pub mod driver;
 pub mod effects;

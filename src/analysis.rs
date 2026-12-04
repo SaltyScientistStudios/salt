@@ -747,6 +747,33 @@ fn top_sections(engine: &MusicEngine) -> Vec<String> {
     seen
 }
 
+/// Each section's loudness as it plays (a section played twice appears twice), in dB.
+pub fn section_loudness(song: &RenderedSong) -> Vec<(String, f64)> {
+    let sr = song.sample_rate as f64;
+    let mono = song.mono();
+    song.timeline
+        .iter()
+        .map(|entry| {
+            let a = ((entry.start * sr) as usize).min(mono.len());
+            let b = ((entry.end * sr) as usize).min(mono.len());
+            (entry.section.clone(), measures(&mono[a..b], song.sample_rate).0)
+        })
+        .collect()
+}
+
+/// For each section, the part that carries its tune (None when no part does).
+pub fn tune_parts(engine: &MusicEngine) -> Vec<(String, Option<String>)> {
+    top_sections(engine)
+        .into_iter()
+        .map(|name| {
+            let members = engine.section_members(&name);
+            let parts = parts_of(&members);
+            let tune = melody_index(&parts).map(|i| parts[i].label.clone());
+            (name, tune)
+        })
+        .collect()
+}
+
 /// Built-in sounds listening tests found grating, with what to use instead.
 fn timbre_warning(wave: Wave, short_notes: bool) -> Option<&'static str> {
     match wave {

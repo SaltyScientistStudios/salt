@@ -364,6 +364,37 @@ With a sampled `drumkit`, `X` and `o` play the kit's own loud and soft recording
 the intensity to N; a bare `layer N` line tags the lines after it. Sections are game states and
 short sections can be stingers. See [GAMES.md](GAMES.md).
 
+## Briefs: what the song is meant to be
+
+A `brief` block at the top of a song keeps what the song is for: the words someone used to ask for
+it, and what they asked for in lines salt can check. The music ignores it; `check` and `analyze`
+(and the MCP's `check_song` and `analyze_song`) check the song against it and print `BRIEF`, a line
+each: `ok` met, `!` missed, `?` not measurable (mood, character), for the writer to judge.
+
+```
+brief "a calm loop for a rainy village, a bit like an old RPG"
+  mood calm, wistful
+  for game                 // game: sections loop and every sound must ship; or: for track
+  tempo 72-84              // a range, or one number
+  key dorian               // a mode, or a root and mode (D dorian); the song's key line must match
+  time 3/4
+  length 1:30-2:30         // a range, or one target (met within a tenth)
+  form intro a b a         // the sections in the order they play
+  climax b                 // the loudest section (measured; analyze only)
+  quiet intro              // quieter than most of the song (measured; analyze only)
+  lead flute               // carries the tune in at least half the sections that have one
+  parts flute harp bass    // instruments, patches, built-in sounds or drums that must play
+  avoid bell               // ones that must not
+  layers 2                 // the highest intensity layer
+  character "a bar of plucks like rain before each return of the tune"   // chosen
+end_brief
+```
+
+Every line is optional, and each appears once except `character`. A line ending in `// chosen` was
+decided by the writer rather than asked for; the report marks it `[chosen]`, so the person can see
+which is which. `salt-lang plan "<words>"` (the MCP's `plan_song`) turns a description into a
+draft brief, with what salt read from the words.
+
 ## Leave space
 
 `check` and the MCP's `check_song` print `Arrangement:` notes when a section is crowded: six or more

@@ -143,7 +143,8 @@ enemies are near". The agent's tools:
 | `setup_samples` | Which sample libraries are here and in use; choose them, or download the free ones (asks you first) |
 | `instrument_catalog` | Recommended sampled instruments that are installed, with roles, measured tuning, a declaration to copy, and which may ship in a game |
 | `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets, Decent Sampler and Ableton presets) |
-| `check_song` | Compile without playing: errors with suggestions, or the arrangement |
+| `plan_song` | Turn your description of a song into a brief the song is then checked against |
+| `check_song` | Compile without playing: errors with suggestions, or the arrangement, and the brief's lines it meets |
 | `analyze_song` | The "ears": the loudness arc, the chords that sound in each bar, clashes, sour melody notes, the melody's shape, tuning, grating sounds and the balance of the mix |
 | `show_notes` | One section bar by bar: every part's notes by name, with the chord |
 | `mix_levels` | How loud each part is in each section, and what buries the tune |

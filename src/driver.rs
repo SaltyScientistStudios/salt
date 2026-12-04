@@ -21,6 +21,8 @@ pub struct Compiled {
     pub output: Vec<String>,
     /// Which (pitch, phrase shift) each written note produced, by source token (for `upgrade`).
     pub pitches: std::collections::HashMap<usize, std::collections::BTreeSet<(i32, i32)>>,
+    /// What the song was asked to be (its `brief ... end_brief` block), to check it against.
+    pub brief: Option<crate::brief::Brief>,
 }
 
 impl Compiled {
@@ -55,9 +57,28 @@ pub fn compile_with(source: &str, base_dir: Option<PathBuf>, echo: bool, file: O
     let mut parser = Parser::new(&tokens.token_list, source);
     parser.set_file(file.clone());
     let chunk = parser.parse();
-    let errors = parser.errors();
+    let mut errors = parser.errors();
+    let brief = match crate::brief::parse(source) {
+        Ok(brief) => brief,
+        Err(problems) => {
+            let mut reporter = ErrorReporter::new(source);
+            reporter.set_file(file.clone());
+            let found: Vec<Error> = problems
+                .into_iter()
+                .map(|(line, message, suggestion)| {
+                    let error = Error::new(line, message);
+                    match suggestion {
+                        Some(s) => error.with_suggestion(s),
+                        None => error,
+                    }
+                })
+                .collect();
+            errors.extend(reporter.render(&found));
+            None
+        }
+    };
     if !errors.is_empty() {
-        return Compiled { song: MusicEngine::new(), errors, warnings: Vec::new(), output: Vec::new(), pitches: Default::default() };
+        return Compiled { song: MusicEngine::new(), errors, warnings: Vec::new(), output: Vec::new(), pitches: Default::default(), brief };
     }
 
     let mut vm = VM::new().with_base_dir(base_dir).with_echo(echo).with_samples(use_samples);
@@ -94,7 +115,7 @@ pub fn compile_with(source: &str, base_dir: Option<PathBuf>, echo: bool, file: O
         }
     }
 
-    Compiled { song, errors, warnings, output: std::mem::take(&mut vm.output), pitches: std::mem::take(&mut vm.pitch_origins) }
+    Compiled { song, errors, warnings, output: std::mem::take(&mut vm.output), pitches: std::mem::take(&mut vm.pitch_origins), brief }
 }
 
 /// Notes on the arrangement, to keep room in the mix: too many parts at

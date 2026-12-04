@@ -19,6 +19,7 @@ does the same as the command beside it.
 | Samples | `setup_samples` | `salt-lang setup`, `salt-lang setup use <sources>`, `salt-lang setup download <libraries>` |
 | Language | `salt_reference` | `salt-lang reference` |
 | Examples | `song_examples` | `salt-lang examples`, then `salt-lang examples <name> > song.slt` |
+| Plan | `plan_song` | `salt-lang plan "<the user's words>"` |
 | Instruments | `instrument_catalog`, `find_instruments` | `salt-lang catalog`, `salt-lang instruments <query>` |
 | Check | `check_song` | `salt-lang check song.slt` |
 | Listen | `analyze_song`, `mix_levels`, `show_notes` | `salt-lang analyze song.slt`, `salt-lang levels song.slt`, `salt-lang notes song.slt <section>` |
@@ -43,9 +44,12 @@ does the same as the command beside it.
    template.
 3. **Choose instruments** from the catalog (measured tuning, a declaration line to copy). Give every
    sampled instrument a built-in fallback: `instrument flute = "..." or flute`.
-4. **Plan, then write.** Form (intro, A, B, A', bridge, climax, ending), chords per section, one short
-   motif the song develops. Write the song to a `.slt` file in the user's project.
-5. **Check** until there are no errors and no "Arrangement:" notes.
+4. **Plan, then write.** When the user describes the song in words, plan it into a brief first (the
+   plan step above): their words kept in `brief "..."`, what they asked for in lines, and what you
+   chose marked `// chosen`. Show them the brief before writing notes. Then form, chords per section,
+   one short motif the song develops. Write the song to a `.slt` file in the user's project, the
+   brief at the top.
+5. **Check** until there are no errors, no "Arrangement:" notes and no `!` in BRIEF.
 6. **Listen through the tools.** Analyze after every significant change: compare its chords with what
    you meant, fix clashes and sour melody notes, keep the loudest section late, give the melody rests.
    Balance with the levels report and `volume` on lines until the tune leads. Show the notes of bars

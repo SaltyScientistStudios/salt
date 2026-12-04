@@ -82,7 +82,8 @@ for testing the server or for agents that cannot load MCP servers.
 | `setup_samples` | Which sample libraries are on this machine and in use; choose them, or download the free ones (it asks the user first). |
 | `instrument_catalog` | Recommended sampled instruments that are installed, grouped by role, with measured tuning, a declaration to copy, and `[ships]` on those whose license lets them go inside a game. |
 | `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets), filtered by a query. |
-| `check_song` | Compile without playing: errors with line numbers and suggestions, or the arrangement and length. |
+| `plan_song` | Turn the user's description of a song into a brief: their words, what they asked for (tempo, key, form, climax, lead, parts, length, game or track) and what the agent chose, for the top of the song. Also what salt read from the words and a matching example. |
+| `check_song` | Compile without playing: errors with line numbers and suggestions, or the arrangement and length, and which lines of the song's brief it meets. |
 | `analyze_song` | How the song sounds, for writers who cannot hear it: loudness of each section (the arc), the key and the chords that sound in each bar, semitone clashes, sour melody notes, the melody's range, steps, rests and recurring figures, registers, measured tuning, built-in sounds that listening tests rated grating, and the balance of the mix. |
 | `show_notes` | One section bar by bar: every part's notes by name with beat and length, and the chord. |
 | `mix_levels` | How loud each part is in each section (each rendered alone), and what buries the tune or cannot be heard. |
@@ -111,16 +112,19 @@ The same checks are on the command line: `salt-lang check`, `analyze`, `levels`,
    sources to use and whether to download the free libraries (sizes included), and only then
    chooses or downloads.
 2. **Learn.** `salt_reference`, then `song_examples` for the genre.
-3. **Write and check.** Write the `.slt` file and call `check_song` until there are no errors and
-   no `Arrangement:` notes.
-4. **Listen through the analysis.** `analyze_song` after every significant change; fix the clashes,
+3. **Plan.** When you describe the song in words, the agent calls `plan_song` and shows you a brief
+   (see [LANGUAGE.md](LANGUAGE.md#briefs-what-the-song-is-meant-to-be)) before writing notes: what
+   you asked for, and what it chose, marked `// chosen`. Change any line you like.
+4. **Write and check.** Write the `.slt` file, brief at the top, and call `check_song` until there
+   are no errors, no `Arrangement:` notes and no `!` in `BRIEF`.
+5. **Listen through the analysis.** `analyze_song` after every significant change; fix the clashes,
    sour notes, tuning and balance it flags. `show_notes` and `mix_levels` look closer.
-5. **Play.** `play_song` opens the live player at `http://127.0.0.1:7878/` (set `SALT_PORT` for
+6. **Play.** `play_song` opens the live player at `http://127.0.0.1:7878/` (set `SALT_PORT` for
    another port): play/stop, a section timeline, the source with an Apply button, and errors. Each
    edit swaps in at the next bar line; an edit with errors is not applied and the previous version
    keeps playing.
-6. **Render.** When you are happy, `render_song` with no source exports exactly what is playing.
-7. **For a game,** `game_music` plays the song as the game will: start it at intensity 0, raise the
+7. **Render.** When you are happy, `render_song` with no source exports exactly what is playing.
+8. **For a game,** `game_music` plays the song as the game will: start it at intensity 0, raise the
    intensity, switch sections and fire stingers, and listen to each change. `export_song` then writes
    the stems and `song.json` the game loads.
 

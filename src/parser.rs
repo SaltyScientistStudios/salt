@@ -249,6 +249,7 @@ impl<'a> Parser<'a> {
             TokenType::Identifier if self.peek().lexeme == "patch" => self.parse_patch(chunk),
             TokenType::Identifier if self.peek().lexeme == "phrase" => self.parse_phrase_definition(),
             TokenType::Identifier if self.peek().lexeme == "drumkit" => self.parse_drumkit(chunk),
+            TokenType::Identifier if self.peek().lexeme == "brief" => self.skip_brief(),
             TokenType::Identifier if self.instrument_names.contains(self.peek().lexeme) => self.parse_synth_notes(chunk),
             TokenType::Identifier if self.sample_names.contains(self.peek().lexeme) => {
                 let name = self.peek().lexeme.to_string();
@@ -923,6 +924,21 @@ impl<'a> Parser<'a> {
         }
         chunk.add_end_section(line as u64);
         self.wrap_from = Some((self.current, indent));
+    }
+
+    /// `brief ... end_brief`: what the song was asked to be. The music does not read it
+    /// (`crate::brief` does), so it is skipped here.
+    fn skip_brief(&mut self) {
+        let line = self.advance().line; // 'brief'
+        if self.current_section.is_some() {
+            self.error_at(line as u64, "A brief goes at the top of the song, outside sections".to_string());
+        }
+        while !self.is_at_end() {
+            let token = self.advance();
+            if token.token_type == TokenType::Identifier && token.lexeme == "end_brief" {
+                return;
+            }
+        }
     }
 
     /// `then notes...`: continue the previous instrument line where it stopped.
@@ -2429,7 +2445,10 @@ pub(crate) fn free_name(name: &str) -> bool {
     let tokens = crate::scanner::scan_tokens(name);
     let words: Vec<&Token> = tokens.token_list.iter().filter(|t| t.token_type != TokenType::EOF).collect();
     matches!(words.as_slice(), [t] if t.token_type == TokenType::Identifier && is_name(t))
-        && !matches!(name, "tempo" | "end" | "key" | "instrument" | "patch" | "phrase" | "drumkit" | "then" | "tune" | "808")
+        && !matches!(
+            name,
+            "tempo" | "end" | "key" | "instrument" | "patch" | "phrase" | "drumkit" | "then" | "tune" | "808" | "brief" | "end_brief"
+        )
         && drum_name(name).is_none()
         && !CONTEXTUAL_KEYWORDS.contains(&name)
 }

@@ -84,6 +84,7 @@ Usage:
   salt-lang catalog                          recommended sampled instruments that are installed
   salt-lang reference                        the language reference, with advice on writing songs that sound good
   salt-lang examples [name]                  example songs by genre; with a name, the song itself (> song.slt)
+  salt-lang plan <words>                     turn a description of a song into a brief to start from
   salt-lang export <song.slt> [-o dir] [--rate 48000]
                                              render each section and layer for a game to ship (no samples needed)
   salt-lang instruments [query] [--check]    list sampled instruments (Logic .exs, .sfz); --check loads each
@@ -147,6 +148,10 @@ fn main() {
             0
         }
         Some("examples") => cmd_examples(args.get(1).map(String::as_str)),
+        Some("plan") if args.len() > 1 => {
+            println!("{}", salt::brief::plan(&args[1..].join(" ")));
+            0
+        }
         Some(file) if !file.starts_with('-') && args.len() == 1 => cmd_play(Path::new(file), false),
         _ => {
             eprintln!("{}", USAGE);
@@ -200,6 +205,10 @@ fn cmd_setup(args: &[String]) -> i32 {
 fn cmd_analyze(path: &Path) -> i32 {
     let Some(compiled) = load(path, false) else { return 65 };
     let rendered = compiled.song.render(music::DEFAULT_SAMPLE_RATE, false);
+    if let Some(brief) = &compiled.brief {
+        let source = std::fs::read_to_string(path).unwrap_or_default();
+        println!("{}", salt::brief::report(brief, &compiled.song, &source, Some(&rendered)));
+    }
     println!("{}", salt::analysis::analyze(&compiled.song, Some(&rendered)));
     let levels = salt::analysis::part_levels(&compiled.song);
     println!("{}", salt::analysis::balance_report(&compiled.song, &levels));
@@ -851,6 +860,10 @@ fn cmd_check(path: &Path) -> i32 {
     match load(path, false) {
         Some(compiled) => {
             println!("{}", driver::summary(&compiled.song));
+            if let Some(brief) = &compiled.brief {
+                let source = std::fs::read_to_string(path).unwrap_or_default();
+                println!("{}", salt::brief::report(brief, &compiled.song, &source, None));
+            }
             0
         }
         None => 65,
