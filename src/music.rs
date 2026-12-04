@@ -574,6 +574,10 @@ pub struct MusicEngine {
     /// How far notes and hits drift from the grid and from their marked loudness,
     /// as a player would: 0 is exact, 1 is a loose live feel.
     pub humanize: f64,
+    /// The key each top-level section is written in, when the song declares one
+    /// (`key` or `scale`): the one in force where the section starts, or the first
+    /// one written inside it. Scores and MIDI files take their key signatures from it.
+    pub declared_keys: HashMap<String, Scale>,
 }
 
 /// A drum hit's sound: a recorded hit (16-bit, at its own rate) or one already at the
@@ -802,15 +806,15 @@ impl SectionTiming {
     }
 }
 
-struct GroupLayout<'a> {
-    members: Vec<&'a Section>,
-    bpm: f64,
-    beats_per_bar: f64,
+pub(crate) struct GroupLayout<'a> {
+    pub(crate) members: Vec<&'a Section>,
+    pub(crate) bpm: f64,
+    pub(crate) beats_per_bar: f64,
     swing: f64,
     humanize: f64,
-    bar_seconds: f64,
-    bars: usize,
-    loops: usize,
+    pub(crate) bar_seconds: f64,
+    pub(crate) bars: usize,
+    pub(crate) loops: usize,
 }
 
 impl MusicEngine {
@@ -834,6 +838,7 @@ impl MusicEngine {
             sidechain: 0.0,
             swing: 0.5,
             humanize: 0.0,
+            declared_keys: HashMap::new(),
         }
     }
 
@@ -1023,11 +1028,7 @@ impl MusicEngine {
     /// The sections that will be played, in order. Without a `play`
     /// statement every section plays once, in the order it was written.
     pub fn arrangement(&self) -> Vec<String> {
-        let base: Vec<String> = if !self.play_order.is_empty() {
-            self.play_order.clone()
-        } else {
-            self.section_order.iter().filter(|name| self.sections.get(*name).is_some_and(|s| s.parent.is_none())).cloned().collect()
-        };
+        let base = self.arrangement_once();
         let mut out = Vec::new();
         for _ in 0..self.loop_amount.max(1) {
             out.extend(base.iter().cloned());
@@ -1035,16 +1036,49 @@ impl MusicEngine {
         out
     }
 
+    /// One pass of the arrangement (without the song's `loop`).
+    pub(crate) fn arrangement_once(&self) -> Vec<String> {
+        if !self.play_order.is_empty() {
+            self.play_order.clone()
+        } else {
+            self.section_order.iter().filter(|name| self.sections.get(*name).is_some_and(|s| s.parent.is_none())).cloned().collect()
+        }
+    }
+
     fn layout(&self, name: &str) -> Option<GroupLayout<'_>> {
-        let parent = self.sections.get(name)?;
-        let mut members = vec![parent];
+        let children: Vec<&Section> =
+            self.section_order.iter().filter_map(|c| self.sections.get(c)).filter(|c| c.parent.as_deref() == Some(name)).collect();
+        self.layout_with(name, &children)
+    }
+
+    /// The layout of each of `names`, each worked out once, with one pass over the
+    /// song to find every section's lines (for work that visits the whole arrangement).
+    pub(crate) fn layouts<'a, 'b>(&'a self, names: &'b [String]) -> HashMap<&'b str, GroupLayout<'a>> {
+        let mut children: HashMap<&str, Vec<&Section>> = HashMap::new();
         for child_name in &self.section_order {
             if let Some(child) = self.sections.get(child_name) {
-                if child.parent.as_deref() == Some(name) {
-                    members.push(child);
+                if let Some(parent) = child.parent.as_deref() {
+                    children.entry(parent).or_default().push(child);
                 }
             }
         }
+        let mut layouts = HashMap::new();
+        for name in names {
+            if !layouts.contains_key(name.as_str()) {
+                let lines = children.get(name.as_str()).map_or(&[][..], |c| c.as_slice());
+                if let Some(layout) = self.layout_with(name, lines) {
+                    layouts.insert(name.as_str(), layout);
+                }
+            }
+        }
+        layouts
+    }
+
+    /// A section's layout, given its instrument lines in the order they were written.
+    fn layout_with<'a>(&'a self, name: &str, children: &[&'a Section]) -> Option<GroupLayout<'a>> {
+        let parent = self.sections.get(name)?;
+        let mut members = vec![parent];
+        members.extend_from_slice(children);
 
         let bpm = if parent.bpm > 0.0 { parent.bpm } else { 120.0 };
         let beats_per_bar = quarters_per_bar(parent.time_signature);
@@ -1080,7 +1114,11 @@ impl MusicEngine {
 
     /// Length of the arrangement in seconds (without release tails).
     pub fn duration_seconds(&self) -> f64 {
-        self.arrangement().iter().filter_map(|name| self.layout(name)).map(|l| l.bar_seconds * l.bars as f64 * l.loops as f64).sum()
+        // Each section's length once, summed in play order (as the arrangement plays).
+        let once = self.arrangement_once();
+        let layouts = self.layouts(&once);
+        let seconds = |name: &String| layouts.get(name.as_str()).map(|l| l.bar_seconds * l.bars as f64 * l.loops as f64);
+        (0..self.loop_amount.max(1)).flat_map(|_| once.iter()).filter_map(seconds).sum()
     }
 
     // ---- rendering --------------------------------------------------------
@@ -1190,8 +1228,9 @@ impl MusicEngine {
         let mut t = 0.0;
 
         let arrangement = options.sections.clone().unwrap_or_else(|| self.arrangement());
-        for name in arrangement {
-            let layout = match self.layout(&name) {
+        let layouts = self.layouts(&arrangement);
+        for name in &arrangement {
+            let layout = match layouts.get(name.as_str()) {
                 Some(l) => l,
                 None => continue,
             };
@@ -1426,8 +1465,17 @@ impl MusicEngine {
             }
         };
         let mut line_buffers: HashMap<usize, Vec<f32>> = HashMap::new();
-        let mut chip = crate::snes::Cache::default();
-        for item in &played {
+        let chip = std::sync::Mutex::new(crate::snes::Cache::default());
+        // The voices of the next few notes, made side by side: played[ahead_from..]'s.
+        // Everything is still mixed in order, so the sums are the same as one at a time.
+        let (mut ahead, mut ahead_from): (Vec<Option<Arc<Vec<f32>>>>, usize) = (Vec::new(), 0);
+        for (position, item) in played.iter().enumerate() {
+            if position >= ahead_from + ahead.len() {
+                let note_clock = Clock::now();
+                ahead = voices_ahead(&played[position..], sample_rate, &chip);
+                ahead_from = position;
+                note_time += note_clock.elapsed();
+            }
             match item {
                 Played::Hit { at, sound, gain, left, right, .. } => {
                     let drum_clock = Clock::now();
@@ -1449,16 +1497,11 @@ impl MusicEngine {
                     }
                     drum_time += drum_clock.elapsed();
                 }
-                Played::Note { at, held, offset, note, glide, swell, line, left, right, .. } => {
+                Played::Note { at, line, left, right, .. } => {
+                    // None: silent (a part muted to measure the others), nothing to mix.
+                    let Some(voice) = ahead[position - ahead_from].take() else { continue };
+                    let voice: &[f32] = &voice;
                     let note_clock = Clock::now();
-                    let dry = render_played_note_dry(note, *held, *offset, glide, *swell, sample_rate);
-                    let chipped;
-                    let voice: &[f32] = if note.snes > 0.0 {
-                        chipped = chip.process(&dry, sample_rate, note.snes);
-                        &chipped
-                    } else {
-                        &dry
-                    };
                     match line {
                         Some((id, line_start)) => {
                             let line_start = (line_start * sr).round() as usize;
@@ -1544,11 +1587,17 @@ impl MusicEngine {
             let (mut out_l, mut out_r) = if reverb > 0.0 {
                 // Run the hall over two copies and keep the second, so the
                 // tail of the end is already present at the start.
-                let twice = |w: &[f32]| [w, w].concat();
+                // Only the end of the first copy can ring into the second: skip whole
+                // convolution blocks before it (the blocks stay where they were).
+                let ir = (crate::reverb::tail_for(reverb, self.room.as_deref()) * sr) as usize + 1;
+                let block = ir.next_power_of_two().max(1024);
+                let skip = (arrangement_len.saturating_sub(ir) / block) * block;
+                let twice = |w: &[f32]| [&w[skip..], w].concat();
                 let (mut twice_l, mut twice_r) = (twice(&wl), twice(&wr));
                 let send = hall_send.as_deref().map(|s| twice(&wrap(s)));
                 self.add_space(send.as_deref(), &mut twice_l, &mut twice_r, reverb, sample_rate);
-                (twice_l[arrangement_len..].to_vec(), twice_r[arrangement_len..].to_vec())
+                let keep = arrangement_len - skip;
+                (twice_l[keep..].to_vec(), twice_r[keep..].to_vec())
             } else {
                 (wl, wr)
             };
@@ -1730,7 +1779,7 @@ pub(crate) fn drum_pattern_bars(section: &Section) -> usize {
         .instrument_events
         .values()
         .flatten()
-        .map(|&(beat, division)| (((beat - 1.0) / division.max(1.0)).floor() as usize) + 1)
+        .map(|&(beat, division)| (((beat - 1.0) / division.max(1.0)).floor() as usize).saturating_add(1))
         .chain(written)
         .max()
         .unwrap_or(1)
@@ -1744,7 +1793,7 @@ pub(crate) fn drum_hit_bars(section: &Section, instrument: &str) -> Vec<usize> {
     let line_of = |k: usize| lines.and_then(|l| l.get(k)).copied().unwrap_or(0);
     let mut per_line: HashMap<u64, usize> = HashMap::new();
     for (k, &(beat, division)) in events.iter().enumerate() {
-        let bar = ((beat - 1.0) / division.max(1.0)).floor() as usize + 1;
+        let bar = (((beat - 1.0) / division.max(1.0)).floor() as usize).saturating_add(1);
         let entry = per_line.entry(line_of(k)).or_insert(1);
         *entry = (*entry).max(bar);
     }
@@ -1761,7 +1810,8 @@ pub(crate) fn drum_hit_bars(section: &Section, instrument: &str) -> Vec<usize> {
 // ---- WAV output -------------------------------------------------------------
 
 /// Write a rendered song as a 16-bit WAV file: stereo when it has a stereo mix,
-/// otherwise mono. Creates the folder if needed.
+/// otherwise mono. Creates the folder if needed, and never writes through a
+/// symbolic link (see [`save_file`]).
 pub fn write_wav(song: &RenderedSong, path: &std::path::Path) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
@@ -1775,19 +1825,85 @@ pub fn write_wav(song: &RenderedSong, path: &std::path::Path) -> Result<(), Stri
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut writer = hound::WavWriter::create(path, spec).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
-    let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-    if stereo {
-        for (l, r) in song.left.iter().zip(song.right.iter()) {
-            writer.write_sample(to_i16(*l)).map_err(|e| e.to_string())?;
-            writer.write_sample(to_i16(*r)).map_err(|e| e.to_string())?;
+    save_file(path, true, |file| {
+        let mut writer = hound::WavWriter::new(file, spec).map_err(std::io::Error::other)?;
+        let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        if stereo {
+            let samples = song.left.iter().zip(song.right.iter()).flat_map(|(l, r)| [to_i16(*l), to_i16(*r)]);
+            write_i16(&mut writer, samples, song.left.len().min(song.right.len()) * 2)?;
+        } else {
+            let mono = song.mono();
+            write_i16(&mut writer, mono.iter().map(|s| to_i16(*s)), mono.len())?;
         }
-    } else {
-        for s in &song.mono() {
-            writer.write_sample(to_i16(*s)).map_err(|e| e.to_string())?;
+        writer.finalize().map_err(std::io::Error::other)
+    })
+}
+
+/// Write `count` 16-bit samples a stretch at a time (a call per sample costs more than the
+/// rest of writing the file); the bytes are the same.
+pub(crate) fn write_i16<W: std::io::Write + std::io::Seek>(
+    writer: &mut hound::WavWriter<W>,
+    mut samples: impl Iterator<Item = i16>,
+    count: usize,
+) -> std::io::Result<()> {
+    const STRETCH: usize = 1 << 16;
+    let mut left = count;
+    while left > 0 {
+        let n = left.min(STRETCH);
+        let mut stretch = writer.get_i16_writer(n as u32);
+        for s in samples.by_ref().take(n) {
+            stretch.write_sample(s);
         }
+        stretch.flush().map_err(std::io::Error::other)?;
+        left -= n;
     }
-    writer.finalize().map_err(|e| e.to_string())
+    Ok(())
+}
+
+/// Write a file salt was asked to write, never through a symbolic link: a link named
+/// like the output (in a folder someone else made, say) could point at any file.
+/// Without `overwrite` only a new file is made, and nothing there is replaced (a
+/// dangling link included). With it, the file is written beside the target under a
+/// fresh name and renamed over it, which replaces a link itself, never what it points to.
+#[doc(hidden)]
+pub fn save_file(
+    path: &std::path::Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let shown = || path.display().to_string();
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a symbolic link; salt writes only to plain files", shown()));
+    }
+    let fill = |file: std::fs::File| -> std::io::Result<()> {
+        let mut out = std::io::BufWriter::new(file);
+        write(&mut out)?;
+        out.flush()?;
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()
+    };
+    if !overwrite {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("{} exists already; salt does not write over it", shown()),
+            _ => format!("Cannot write {}: {}", shown(), e),
+        })?;
+        return fill(file).map_err(|e| format!("Cannot write {}: {}", shown(), e));
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(not(target_arch = "wasm32"))]
+    let process = std::process::id();
+    #[cfg(target_arch = "wasm32")]
+    let process = 0;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let partial = path.with_file_name(format!(".{}.{}-{}.part", name, process, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let file =
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|e| format!("Cannot write {}: {}", shown(), e))?;
+    let done = fill(file).and_then(|_| std::fs::rename(&partial, path));
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("Cannot write {}: {}", shown(), e));
+    }
+    Ok(())
 }
 
 // ---- DSP helpers ------------------------------------------------------------
@@ -1992,6 +2108,91 @@ pub fn render_played_note(
     voice
 }
 
+/// The voices (through the SNES chip where a line asks for it) of the next few notes in
+/// `items`, rendered side by side: one for each item up to the last of those notes (`None`
+/// for drum hits, line ends and silent notes; never empty). Sampled notes' recordings are read first, one
+/// after the other in the order they play: they load as they are first needed, and the order
+/// they are asked for decides how much is read. One note at a time in a browser, which has no
+/// threads here. Each voice comes out the same as made on its own.
+fn voices_ahead<'a>(items: &'a [Played], sample_rate: u32, chip: &std::sync::Mutex<crate::snes::Cache>) -> Vec<Option<Arc<Vec<f32>>>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    #[cfg(target_arch = "wasm32")]
+    let threads = 1;
+    // A few notes per thread, so few voices are held at once.
+    let (mut covered, mut jobs) = (0, Vec::new());
+    for (i, item) in items.iter().enumerate() {
+        if jobs.len() == threads * 4 {
+            break;
+        }
+        covered = i + 1;
+        if matches!(item, Played::Note { note, .. } if note.volume != 0.0) {
+            jobs.push(i);
+        }
+    }
+    let render = |i: usize, reading: Option<crate::sampler::Reading<'a>>| match &items[i] {
+        Played::Note { held, offset, note, glide, swell, .. } => {
+            render_played_note_read(note, *held, *offset, glide, *swell, sample_rate, reading)
+        }
+        _ => Vec::new(),
+    };
+    // (item, what was read for it)
+    let jobs: Vec<(usize, std::sync::Mutex<Option<crate::sampler::Reading<'a>>>)> = jobs
+        .into_iter()
+        .map(|i| {
+            let reading = match &items[i] {
+                Played::Note { held, offset, note, glide, .. } => read_played_note(note, *held, *offset, glide),
+                _ => None,
+            };
+            (i, std::sync::Mutex::new(reading))
+        })
+        .collect();
+    let finish = |(i, reading): &(usize, std::sync::Mutex<Option<crate::sampler::Reading<'a>>>)| {
+        let reading = reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let dry = render(*i, reading);
+        let voice = match &items[*i] {
+            Played::Note { note, .. } if note.snes > 0.0 => crate::snes::Cache::process_shared(chip, &dry, sample_rate, note.snes),
+            _ => Arc::new(dry),
+        };
+        (*i, voice)
+    };
+    let mut voices: Vec<Option<Arc<Vec<f32>>>> = vec![None; covered];
+    let done: Vec<(usize, Arc<Vec<f32>>)> =
+        if threads < 2 || jobs.len() < 2 { jobs.iter().map(finish).collect() } else { side_by_side_pull(&jobs, threads, &finish) };
+    for (i, voice) in done {
+        voices[i] = Some(voice);
+    }
+    voices
+}
+
+/// `work` on every item, on up to `threads` threads that each take the next item left (the
+/// results in no particular order).
+#[cfg(not(target_arch = "wasm32"))]
+fn side_by_side_pull<T: Sync, R: Send>(items: &[T], threads: usize, work: &(impl Fn(&T) -> R + Sync)) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let pull = || {
+        let mut done = Vec::new();
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            done.push(work(item));
+        }
+        done
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..threads.min(items.len())).map(|_| scope.spawn(pull)).collect();
+        let mut done = pull();
+        for helper in helpers {
+            done.extend(helper.join().expect("a render thread failed"));
+        }
+        done
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn side_by_side_pull<T: Sync, R: Send>(items: &[T], _threads: usize, work: &(impl Fn(&T) -> R + Sync)) -> Vec<R> {
+    items.iter().map(work).collect()
+}
+
 /// [`render_played_note`] before the SNES chip (`snes N`), for callers that run the chip
 /// themselves (through a [`crate::snes::Cache`]).
 fn render_played_note_dry(
@@ -2001,6 +2202,29 @@ fn render_played_note_dry(
     glide: &[(f64, f64)],
     swell: Option<(f32, f32)>,
     sample_rate: u32,
+) -> Vec<f32> {
+    render_played_note_read(note, held, offset, glide, swell, sample_rate, None)
+}
+
+/// What [`render_played_note_dry`] reads from a sampled note's recording (None for a synth
+/// voice). Reading loads the recording as far as the note needs, so notes are read in the
+/// order they play; the rest of the note can then be made on any thread.
+fn read_played_note<'a>(note: &'a NoteEvent, held: f64, offset: f64, glide: &[(f64, f64)]) -> Option<crate::sampler::Reading<'a>> {
+    let sampler = note.sampler.as_ref()?;
+    let held = if glide.is_empty() { held } else { glide_source_held(note, held, glide) };
+    let envelope = crate::sampler::Envelope { attack: note.attack.map(f64::from), release: note.release.map(f64::from), offset };
+    Some(sampler.read(note.frequency, held, note.velocity.round().clamp(1.0, 127.0) as u8, envelope))
+}
+
+/// [`render_played_note_dry`], from what [`read_played_note`] read (or reading it now).
+fn render_played_note_read(
+    note: &NoteEvent,
+    held: f64,
+    offset: f64,
+    glide: &[(f64, f64)],
+    swell: Option<(f32, f32)>,
+    sample_rate: u32,
+    reading: Option<crate::sampler::Reading>,
 ) -> Vec<f32> {
     let sr = sample_rate as f64;
     let mut voice = match (&note.synth, &note.sampler) {
@@ -2018,8 +2242,8 @@ fn render_played_note_dry(
             };
             crate::synth::render(patch, &played, sample_rate)
         }
-        _ if glide.is_empty() => render_any_from(note, note.frequency, held, offset, sample_rate),
-        _ => render_gliding_from(note, held, glide, offset, sample_rate),
+        _ if glide.is_empty() => render_any_from(note, note.frequency, held, offset, sample_rate, reading),
+        _ => render_gliding_from(note, held, glide, offset, sample_rate, reading),
     };
     if let Some((from, to)) = swell {
         let samples = (held * sr).max(1.0);
@@ -2033,12 +2257,21 @@ fn render_played_note_dry(
 
 /// Render one note at `frequency`, from a sampler or a synth voice, skipping
 /// `offset` seconds of a sampled note's start.
-fn render_any_from(note: &NoteEvent, frequency: f64, held: f64, offset: f64, sample_rate: u32) -> Vec<f32> {
+/// A sampled note plays from `reading` when given (what [`read_played_note`] read for it).
+fn render_any_from(
+    note: &NoteEvent,
+    frequency: f64,
+    held: f64,
+    offset: f64,
+    sample_rate: u32,
+    reading: Option<crate::sampler::Reading>,
+) -> Vec<f32> {
     match &note.sampler {
         Some(sampler) => {
             let gain = velocity_gain(note.velocity, sampler.0.has_layers());
             let envelope = crate::sampler::Envelope { attack: note.attack.map(f64::from), release: note.release.map(f64::from), offset };
-            sampler.render(frequency, held, note.volume * gain, note.velocity.round().clamp(1.0, 127.0) as u8, envelope, sample_rate)
+            let reading = reading.unwrap_or_else(|| sampler.read(frequency, held, note.velocity.round().clamp(1.0, 127.0) as u8, envelope));
+            reading.play(note.volume * gain, sample_rate)
         }
         None => match &note.synth {
             Some(patch) => {
@@ -2090,19 +2323,18 @@ pub(crate) fn glide_ratio(t: f64, start_frequency: f64, points: &[(f64, f64)]) -
 /// Render a note that slides through `points` (seconds, frequency): render it
 /// steady at its first pitch, then read that back at a smoothly changing speed.
 /// Works the same for every voice: synths, plucked strings and samples.
-fn render_gliding_from(note: &NoteEvent, held: f64, points: &[(f64, f64)], offset: f64, sample_rate: u32) -> Vec<f32> {
+fn render_gliding_from(
+    note: &NoteEvent,
+    held: f64,
+    points: &[(f64, f64)],
+    offset: f64,
+    sample_rate: u32,
+    reading: Option<crate::sampler::Reading>,
+) -> Vec<f32> {
     let sr = sample_rate as f64;
     let ratio = |t: f64| glide_ratio(t.min(held), note.frequency, points);
-    // How much of the steady note the slide uses up while the key is held, so
-    // the release still comes when the last note ends.
-    let step: f64 = 0.001;
-    let mut source_held = 0.0;
-    let mut t = 0.0;
-    while t < held {
-        source_held += ratio(t) * step.min(held - t);
-        t += step;
-    }
-    let source = render_any_from(note, note.frequency, source_held, offset, sample_rate);
+    let source_held = glide_source_held(note, held, points);
+    let source = render_any_from(note, note.frequency, source_held, offset, sample_rate, reading);
     let mut out = Vec::with_capacity(source.len());
     let mut position = 0.0f64;
     let mut i = 0usize;
@@ -2114,6 +2346,20 @@ fn render_gliding_from(note: &NoteEvent, held: f64, points: &[(f64, f64)], offse
         position += ratio(i as f64 / sr);
     }
     out
+}
+
+/// How much of the steady note a slide uses up while the key is held, so the release
+/// still comes when the last note ends (see [`render_gliding_from`]).
+fn glide_source_held(note: &NoteEvent, held: f64, points: &[(f64, f64)]) -> f64 {
+    let ratio = |t: f64| glide_ratio(t.min(held), note.frequency, points);
+    let step: f64 = 0.001;
+    let mut source_held = 0.0;
+    let mut t = 0.0;
+    while t < held {
+        source_held += ratio(t) * step.min(held - t);
+        t += step;
+    }
+    source_held
 }
 
 /// Render one note: `seconds` is how long the key is held.
@@ -2262,7 +2508,9 @@ pub fn render_note(note: &NoteEvent, seconds: f64, sample_rate: u32) -> Vec<f32>
             Wave::Lead => 0.0018 * ((t - 0.3) / 0.4).clamp(0.0, 1.0),
             _ => 0.0,
         };
-        let instantaneous = f * (1.0 + vibrato_depth * (2.0 * PI * 5.0 * t).sin());
+        // No vibrato (most voices, and every voice's first moments): the wobble term
+        // is 0 * sin(..) = 0, so leave the sine out (same frequency, bit for bit).
+        let instantaneous = if vibrato_depth == 0.0 { f } else { f * (1.0 + vibrato_depth * (2.0 * PI * 5.0 * t).sin()) };
         if i > 0 {
             phase += 2.0 * PI * instantaneous / sr;
         }
@@ -2532,6 +2780,40 @@ fn duck(buffer: &mut [f32], kicks: &[f64], amount: f32, sample_rate: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_file_never_writes_through_a_link() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("salt_save_file_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = base.join("song.wav");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        for overwrite in [true, false] {
+            assert!(save_file(&link, overwrite, |f| f.write_all(b"new")).unwrap_err().contains("symbolic link"));
+        }
+        // A dangling link is not a free name either.
+        let dangling = base.join("new.slt");
+        std::os::unix::fs::symlink(base.join("nowhere.txt"), &dangling).unwrap();
+        assert!(save_file(&dangling, false, |f| f.write_all(b"new")).is_err());
+        assert!(!base.join("nowhere.txt").exists());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        // A plain file is replaced whole, and no partial file is left behind.
+        let plain = base.join("plain.txt");
+        std::fs::write(&plain, "old text that is longer").unwrap();
+        save_file(&plain, true, |f| f.write_all(b"new")).unwrap();
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "new");
+        assert!(save_file(&plain, false, |f| f.write_all(b"x")).unwrap_err().contains("exists already"));
+        assert!(save_file(&plain, true, |_| Err(std::io::Error::other("full disk"))).is_err());
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "new");
+        let left: Vec<_> =
+            std::fs::read_dir(&base).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).collect();
+        assert!(left.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn test_section_new() {

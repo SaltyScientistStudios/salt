@@ -42,6 +42,43 @@ pub fn section_key(engine: &MusicEngine, name: &str) -> Option<(i32, bool)> {
     detect_key(&parts_of(&engine.section_members(name)))
 }
 
+/// The key a section is declared in (`key` or `scale`), as the major or minor key
+/// with the same key signature (D dorian is written as A minor, G mixolydian as C
+/// major). None when the song declares no key for it.
+pub fn declared_key(engine: &MusicEngine, name: &str) -> Option<(i32, bool)> {
+    let scale = engine.declared_keys.get(name)?;
+    let (shift, minor) = match scale.intervals.as_slice() {
+        [0, 2, 4, 5, 7, 9, 11] | [0, 2, 4, 7, 9] => (0, false),
+        [0, 2, 3, 5, 7, 8, 10] | [0, 2, 3, 5, 7, 8, 11] | [0, 3, 5, 7, 10] | [0, 3, 5, 6, 7, 10] => (0, true),
+        [0, 2, 3, 5, 7, 9, 10] => (7, true),  // dorian
+        [0, 1, 3, 5, 7, 8, 10] => (5, true),  // phrygian
+        [0, 1, 3, 5, 6, 8, 10] => (10, true), // locrian
+        [0, 2, 4, 6, 7, 9, 11] => (7, false), // lydian
+        [0, 2, 4, 5, 7, 9, 10] => (5, false), // mixolydian
+        _ => return None,
+    };
+    Some(((scale.root + shift).rem_euclid(12), minor))
+}
+
+/// The key signature of each section as the song plays (one per entry of
+/// [`MusicEngine::arrangement`]): the key the song declares for it; else, for a
+/// section long enough to be in a key of its own (8 bars or more), the key its notes
+/// sound in; else the key before it. The song starts in the key of its first section
+/// that is declared or long, or the key of all its notes.
+pub fn written_keys(engine: &MusicEngine) -> Vec<Option<(i32, bool)>> {
+    let arrangement = engine.arrangement();
+    let long = |name: &str| engine.section_timing(name).is_some_and(|t| t.bars * t.loops.max(1) >= 8);
+    let own = |name: &str| declared_key(engine, name).or_else(|| if long(name) { section_key(engine, name) } else { None });
+    let mut key = arrangement.iter().find_map(|name| own(name)).or_else(|| song_key(engine));
+    arrangement
+        .iter()
+        .map(|name| {
+            key = own(name).or(key);
+            key
+        })
+        .collect()
+}
+
 /// The key the whole song sounds in, each section counted as often as it plays.
 pub fn song_key(engine: &MusicEngine) -> Option<(i32, bool)> {
     let mut hist = [0.0f64; 12];
@@ -231,6 +268,17 @@ pub fn part_levels(engine: &MusicEngine) -> PartLevels {
         }
         let rendered = song.render_with(rate, &options);
         let mono = rendered.mono();
+        // A part that does not play in a section is silent there, even while the
+        // previous section's last notes ring on into it.
+        let plays = |section: &str| {
+            engine.section_members(section).iter().any(|m| {
+                if part == "drums" {
+                    !m.instrument_events.is_empty()
+                } else {
+                    m.label.as_deref() == Some(part) && m.notes.iter().any(|n| n.volume > 0.0)
+                }
+            })
+        };
         rendered
             .timeline
             .iter()
@@ -238,7 +286,7 @@ pub fn part_levels(engine: &MusicEngine) -> PartLevels {
                 let a = ((t.start * rate as f64) as usize).min(mono.len());
                 let b = ((t.end * rate as f64) as usize).min(mono.len());
                 let rms = (mono[a..b].iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / (b - a).max(1) as f64).sqrt();
-                (t.section.clone(), (rms > 1e-6).then(|| 20.0 * rms.log10()))
+                (t.section.clone(), (rms > 1e-6 && plays(&t.section)).then(|| 20.0 * rms.log10()))
             })
             .unzip()
     };
@@ -265,11 +313,11 @@ pub fn levels_table(levels: &PartLevels) -> String {
     let mut out = String::from("MIX LEVELS (dB, 0 = the loudest part anywhere; - = silent)\n");
     let _ = write!(out, "{:<12}", "");
     for s in &levels.sections {
-        let _ = write!(out, "{:>11}", &s[..s.len().min(10)]);
+        let _ = write!(out, "{:>11}", s.chars().take(10).collect::<String>());
     }
     out.push('\n');
     for (name, row) in &levels.parts {
-        let _ = write!(out, "{:<12}", &name[..name.len().min(11)]);
+        let _ = write!(out, "{:<12}", name.chars().take(11).collect::<String>());
         for l in row {
             match l {
                 Some(db) => {
@@ -315,11 +363,14 @@ pub fn balance_notes(engine: &MusicEngine, levels: &PartLevels) -> Vec<String> {
             .into_iter()
             .collect();
         let power: f64 = tune_parts.iter().filter_map(|l| level(l, index)).map(|db| 10f64.powf(db / 10.0)).sum();
+        let tune_name = tune_parts.join(" + ");
         if power <= 0.0 {
+            if levels.parts.iter().any(|p| p.1[index].is_some()) {
+                notes.push(format!("{}: the melody ({}) makes no sound here: check its `volume` and its instrument", name, tune_name));
+            }
             continue;
         }
         let tune = 10.0 * power.log10();
-        let tune_name = tune_parts.join(" + ");
         // The bass: the lowest part that plays a line (not a few timpani strokes).
         let median = |p: &Part| {
             let mut m: Vec<i32> = p.notes.iter().map(|n| n.midi).collect();
@@ -605,7 +656,12 @@ fn melody_stats(notes: &[Note]) -> MelodyStats {
         let entry = shapes.entry(w.to_vec()).or_insert((0, notes[i].start));
         entry.0 += 1;
     }
-    let motif = shapes.into_iter().filter(|(_, (n, _))| *n >= 2).max_by_key(|(_, (n, _))| *n).map(|(k, (n, at))| (k, n, at));
+    // Ties go to the shape heard first (then the smaller shape), so every run says the same.
+    let motif = shapes
+        .into_iter()
+        .filter(|(_, (n, _))| *n >= 2)
+        .max_by(|(ka, (na, ta)), (kb, (nb, tb))| na.cmp(nb).then(tb.total_cmp(ta)).then(kb.cmp(ka)))
+        .map(|(k, (n, at))| (k, n, at));
     MelodyStats { lo, hi, steps, largest_leap, longest_rest, motif }
 }
 
@@ -720,6 +776,32 @@ fn instrument_cents(sampler: &SamplerRef) -> Option<f64> {
 pub fn check_tuning(path: &Path) -> Result<String, String> {
     let sampler = Sampler::load(path)?;
     let plain = SamplerRef(sampler.clone(), 0.0);
+    // A single sound file covers every key from its root: C4, unless its name says
+    // its note. Hear the note it really holds, so a misnamed file is told to rename.
+    if let [zone] = sampler.zones.as_slice() {
+        if zone.lo == 0 && zone.hi == 127 {
+            let rate = 48_000;
+            let at_root = 440.0 * 2f64.powf((zone.root as f64 - 69.0) / 12.0);
+            let audio = plain.render(at_root, 1.3, 1.0, 80, Envelope::default(), rate);
+            if let Some(heard) = crate::listen::steady_pitch(&audio, rate) {
+                if (heard - zone.root as f64).abs() >= 0.5 {
+                    let note = heard.round() as i32;
+                    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                    return Ok(format!(
+                        "{}\n  salt plays this file as {} (a single sound file is taken as C4 unless its name says its note), but it sounds as {} ({:+.0} cents).\nRename it by the note it holds, e.g. {}_{}{}, and every key plays in tune; then check it again for any `tune`.",
+                        path.display(),
+                        note_name(zone.root),
+                        note_name(note),
+                        (heard - note as f64) * 100.0,
+                        stem,
+                        note_name(note),
+                        ext
+                    ));
+                }
+            }
+        }
+    }
     let mut lines = Vec::new();
     for midi in test_notes(&sampler) {
         match measure_cents(&plain, midi) {
@@ -874,7 +956,8 @@ pub fn analyze(engine: &MusicEngine, rendered: Option<&RenderedSong>) -> String 
     let mut tuning_notes: Vec<String> = Vec::new();
     let mut timbre_notes: Vec<String> = Vec::new();
     let avoided = avoided_sounds();
-    let mut song_motifs: HashMap<Vec<i32>, Vec<String>> = HashMap::new();
+    // Ordered, so the recurring figures come out the same way every run.
+    let mut song_motifs: std::collections::BTreeMap<Vec<i32>, Vec<String>> = std::collections::BTreeMap::new();
     for name in &sections {
         let Some(timing) = engine.section_timing(name) else { continue };
         let members = engine.section_members(name);
@@ -1172,6 +1255,12 @@ pub fn show_notes(engine: &MusicEngine, section: &str, from_bar: usize, to_bar: 
     let parts = parts_of(&members);
     let melody = melody_index(&parts);
     let bpb = timing.beats_per_bar;
+    if from_bar > timing.bars {
+        return Err(format!("'{}' has {} bars, so there is no bar {} to start from", section, timing.bars, from_bar));
+    }
+    if let Some(to) = to_bar.filter(|&to| to < from_bar.max(1)) {
+        return Err(format!("to_bar {} comes before from_bar {}: bars count from 1", to, from_bar.max(1)));
+    }
     let last = to_bar.unwrap_or(timing.bars).min(timing.bars).max(from_bar);
     let mut out = String::new();
     if let Some((tonic, minor)) = detect_key(&parts) {
@@ -1363,6 +1452,15 @@ fn catalog_path(library: &str, rel: &str, samples: &Path, logic: &Path) -> Optio
 /// next to salt's config:
 /// `[{"name": "eb_strings", "path": "~/x.sf2#Strings Ensemble", "role": "...", "tune": 0, "fallback": "strings", "note": "..."}]`.
 /// Entries whose file is missing are left out.
+/// A catalog path with a leading `~/` taken as the home folder (a `~` elsewhere in
+/// the path is part of a name).
+fn home_path(path: &str, home: &str) -> String {
+    match path.strip_prefix("~/") {
+        Some(rest) => format!("{}/{}", home.trim_end_matches('/'), rest),
+        None => path.to_string(),
+    }
+}
+
 fn personal_catalog() -> String {
     let path = crate::setup::catalog_path();
     let Ok(text) = std::fs::read_to_string(&path) else { return String::new() };
@@ -1378,7 +1476,7 @@ fn personal_catalog() -> String {
         if file.is_empty() {
             continue;
         }
-        let full = PathBuf::from(file.replacen("~", &home, 1));
+        let full = PathBuf::from(home_path(&file, &home));
         if !crate::soundfont::split(&full).0.exists() {
             continue;
         }
@@ -1436,7 +1534,7 @@ fn avoided_sounds() -> Vec<(PathBuf, String, bool)> {
         .iter()
         .filter_map(|e| {
             let why = e.get("avoid")?.as_str()?.to_string();
-            let path = e.get("path")?.as_str()?.replacen("~", &home, 1);
+            let path = home_path(e.get("path")?.as_str()?, &home);
             Some((PathBuf::from(path), why, e.get("avoid_as").and_then(|v| v.as_str()) == Some("lead")))
         })
         .collect()
@@ -1463,7 +1561,7 @@ pub fn catalog_lookup(name: &str) -> Option<(String, String, i32)> {
         if get("name") != name || get("role").starts_with("DRUM") {
             return None;
         }
-        let path = get("path").replacen("~", &home, 1);
+        let path = home_path(&get("path"), &home);
         crate::soundfont::split(std::path::Path::new(&path)).0.exists().then(|| {
             let fallback = Some(get("fallback")).filter(|f| !f.is_empty()).unwrap_or_else(|| "piano".to_string());
             (path, fallback, e.get("tune").and_then(|v| v.as_i64()).unwrap_or(0) as i32)
@@ -1664,6 +1762,66 @@ mod tests {
         let compiled = crate::driver::compile_with(source, None, false, None, false);
         assert!(compiled.ok(), "{:?}", compiled.errors);
         compiled.song
+    }
+
+    #[test]
+    fn test_levels_take_names_in_any_alphabet_and_skip_tails() {
+        // A long section name and instrument name with accents: the table cut them by
+        // bytes and panicked mid-character.
+        let song = engine(
+            "instrument flûteéééééé = \"/nonexistent/x.sfz\" or flute\nsection héhéhéhéhé\n  flûteéééééé octave 4 w1 |\n  strings octave 3 w1 & 3 & 5 |\nend_section\nsection b\n  strings octave 3 w1 & 3 & 5 |\nend_section\nplay héhéhéhéhé b",
+        );
+        let levels = part_levels(&song);
+        let table = levels_table(&levels);
+        assert!(table.contains("flûteééééé") && table.contains("héhéhéhéhé"), "{}", table);
+        // The flute rings on into b, but it does not play there.
+        let flute = levels.parts.iter().find(|p| p.0.starts_with("flût")).unwrap();
+        assert!(flute.1[0].is_some() && flute.1[1].is_none(), "{:?}", flute.1);
+    }
+
+    #[test]
+    fn test_a_single_file_is_measured_at_the_note_it_holds() {
+        let dir = std::env::temp_dir().join(format!("salt-tuning-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str| {
+            let path = dir.join(name);
+            let spec = hound::WavSpec { channels: 1, sample_rate: 44_100, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut w = hound::WavWriter::create(&path, spec).unwrap();
+            for i in 0..44_100 * 2 {
+                let s = (i as f64 * 440.0 * std::f64::consts::TAU / 44_100.0).sin() * 0.5;
+                w.write_sample((s * 32767.0) as i16).unwrap();
+            }
+            w.finalize().unwrap();
+            path
+        };
+        // An A4 tone with no note in its name plays as C4: it used to read "no clear pitch".
+        let text = check_tuning(&write("tone.wav")).unwrap();
+        assert!(text.contains("sounds as A4") && text.contains("tone_A4.wav"), "{}", text);
+        let text = check_tuning(&write("tone_A4.wav")).unwrap();
+        assert!(text.contains("In tune"), "{}", text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_show_notes_refuses_bars_outside_the_section() {
+        let song = engine("scale C_major\nsection a\n  flute octave 4 w1 | w2 |\nend_section\nplay a");
+        assert!(show_notes(&song, "a", 3, None).unwrap_err().contains("has 2 bars"));
+        assert!(show_notes(&song, "a", 1, Some(0)).unwrap_err().contains("comes before"));
+        assert!(show_notes(&song, "a", 2, Some(2)).is_ok());
+    }
+
+    #[test]
+    fn test_catalog_paths_expand_only_a_leading_tilde() {
+        assert_eq!(home_path("~/Music/a.sfz", "/Users/x"), "/Users/x/Music/a.sfz");
+        assert_eq!(home_path("/Volumes/Lib~2/a.sfz", "/Users/x"), "/Volumes/Lib~2/a.sfz");
+    }
+
+    #[test]
+    fn test_a_silent_melody_is_named() {
+        let song = engine("scale C_major\nsection a\n  flute octave 5 volume 0 q1 q2 q3 q4 | q5 q4 q3 q2 |\n  strings octave 3 w1 & 3 & 5 | w5 & 7 & 9 |\nend_section\nplay a");
+        let levels = part_levels(&song);
+        let notes = balance_notes(&song, &levels);
+        assert!(notes.iter().any(|n| n.contains("melody (flute) makes no sound")), "{:?}", notes);
     }
 
     #[test]

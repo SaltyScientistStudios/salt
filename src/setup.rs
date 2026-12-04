@@ -54,7 +54,8 @@ pub const FREE_LIBRARIES: [FreeLibrary; 4] = [
         id: "vsco",
         name: "VSCO 2 Community Edition",
         folder: "VSCO-2-CE",
-        fetch: Fetch::Git { repo: "sgossner/VSCO-2-CE", git_ref: "1.1.0" },
+        // Tag 1.1.0, pinned to its commit so the tag cannot be moved under salt.
+        fetch: Fetch::Git { repo: "sgossner/VSCO-2-CE", git_ref: "28092772094b2d9f1148d84cea97f4545b8c687d" },
         bytes: 3_200_000_000,
         license: "CC0 (no conditions)",
         covers: "orchestra: string sections, woodwinds, brass, harp, timpani, mallets, percussion",
@@ -74,7 +75,8 @@ pub const FREE_LIBRARIES: [FreeLibrary; 4] = [
         id: "sonatina",
         name: "Sonatina Symphonic Orchestra",
         folder: "Sonatina",
-        fetch: Fetch::Git { repo: "peastman/sso", git_ref: "v4.0" },
+        // Tag v4.0, pinned to its commit.
+        fetch: Fetch::Git { repo: "peastman/sso", git_ref: "64a66eda18c5cc1039a56c902d0555df56742300" },
         bytes: 1_500_000_000,
         license: "CC Sampling Plus 1.0 (use in music freely; do not redistribute the samples commercially)",
         covers: "solo violin, viola and cello, choir, celesta, alto flute, more orchestra",
@@ -143,15 +145,63 @@ pub fn logic_sample_folders() -> Vec<PathBuf> {
     folders
 }
 
+/// Most entries one walk through folders of instruments or samples looks at: a link to `/`
+/// inside a sample folder must not walk the whole disk. Logic's full library is well under this.
+pub(crate) const WALK_BUDGET: usize = 1_000_000;
+
+/// A walk through folders of instruments and samples, which are often downloaded, cloned or
+/// unpacked from someone else's archive. Links are followed, to folders as well as files (a
+/// library moved to another drive is often linked back), but a folder reached through a link
+/// is not entered again once seen: a link to `.` or to a parent folder would otherwise loop,
+/// each level multiplying the work. And a walk looks at no more than [`WALK_BUDGET`] entries.
+pub(crate) struct Walk {
+    seen: std::collections::HashSet<String>,
+    left: usize,
+}
+
+impl Walk {
+    pub(crate) fn new() -> Walk {
+        Walk { seen: std::collections::HashSet::new(), left: WALK_BUDGET }
+    }
+
+    /// The entries of `dir`, each with whether it is a folder to walk into (following a link)
+    /// and whether it is a link. `linked`: `dir` itself was reached through a link, so it is
+    /// skipped if it was seen before. A folder is entered once more only by its own path (a
+    /// real folder tree cannot loop), so a depth limit never hides what a link reached first.
+    pub(crate) fn entries(&mut self, dir: &Path, linked: bool) -> Vec<(std::fs::DirEntry, bool, bool)> {
+        let new = self.seen.insert(crate::sampler::folder_identity(dir));
+        if self.left == 0 || (linked && !new) {
+            return Vec::new();
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            if self.left == 0 {
+                break;
+            }
+            self.left -= 1;
+            let (folder, link) = match entry.file_type() {
+                // Only Unix tells folders apart by device and inode, which is how a loop is seen.
+                Ok(t) if t.is_symlink() => (cfg!(unix) && entry.path().is_dir(), true),
+                Ok(t) => (t.is_dir(), false),
+                Err(_) => (false, false),
+            };
+            out.push((entry, folder, link));
+        }
+        out
+    }
+}
+
 /// Logic's recorded rooms and halls (Space Designer impulse responses), for `room`.
 pub fn logic_rooms() -> Vec<PathBuf> {
     let mut rooms = Vec::new();
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for e in entries.flatten() {
+    fn walk(dir: &Path, linked: bool, out: &mut Vec<PathBuf>, depth: usize, w: &mut Walk) {
+        for (e, folder, link) in w.entries(dir, linked) {
             let p = e.path();
-            if p.is_dir() && depth > 0 {
-                walk(&p, out, depth - 1);
+            if folder {
+                if depth > 0 {
+                    walk(&p, link, out, depth - 1, w);
+                }
             } else if p
                 .extension()
                 .and_then(|x| x.to_str())
@@ -161,8 +211,9 @@ pub fn logic_rooms() -> Vec<PathBuf> {
             }
         }
     }
+    let mut w = Walk::new();
     for bundle in logic_bundles() {
-        walk(&bundle.join("Impulse Responses"), &mut rooms, 4);
+        walk(&bundle.join("Impulse Responses"), false, &mut rooms, 4, &mut w);
     }
     rooms.sort();
     rooms
@@ -316,13 +367,12 @@ struct Found {
 
 fn scan(folders: &[PathBuf], extensions: &[&str]) -> Found {
     let mut found = Found { instruments: 0, bytes: 0 };
-    fn walk(dir: &Path, extensions: &[&str], found: &mut Found, depth: usize) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
+    fn walk(dir: &Path, linked: bool, extensions: &[&str], found: &mut Found, depth: usize, w: &mut Walk) {
+        for (entry, folder, link) in w.entries(dir, linked) {
             let path = entry.path();
-            if path.is_dir() {
+            if folder {
                 if depth > 0 {
-                    walk(&path, extensions, found, depth - 1);
+                    walk(&path, link, extensions, found, depth - 1, w);
                 }
             } else {
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -333,8 +383,9 @@ fn scan(folders: &[PathBuf], extensions: &[&str]) -> Found {
             }
         }
     }
+    let mut w = Walk::new();
     for folder in folders {
-        walk(folder, extensions, &mut found, 8);
+        walk(folder, false, extensions, &mut found, 8, &mut w);
     }
     found
 }
@@ -592,22 +643,260 @@ fn fetch(repo: &str, git_ref: &str, folder: &Path) -> Result<(), String> {
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
         }
     }
+    // A library pinned to a commit must be exactly that commit (git checks every file
+    // against it); a tag is taken as the server gives it.
+    if git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let output =
+            std::process::Command::new("git").arg("-C").arg(&partial).args(["rev-parse", "HEAD"]).output().map_err(|e| e.to_string())?;
+        let got = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if got != git_ref {
+            let _ = std::fs::remove_dir_all(&partial);
+            return Err(format!("{} came back as commit {} instead of {}; salt did not keep it", repo, got, git_ref));
+        }
+    }
     // Keep only the samples: the git history would double the disk space.
     let _ = std::fs::remove_dir_all(partial.join(".git"));
     std::fs::write(partial.join(".salt-fetched"), format!("{} {}\n", repo, git_ref)).map_err(|e| e.to_string())?;
     std::fs::rename(&partial, folder).map_err(|e| format!("Cannot move {} into place: {}", partial.display(), e))
 }
 
-/// Download files into subfolders of `folder` (with curl), unpacking archives (with
-/// tar, which reads .7z, .tar.xz and .zip on macOS).
+/// The SHA-256 of every file salt downloads, taken when it was added: a file that
+/// changed on its server (or on the way) is not unpacked or used.
+const DOWNLOAD_SHA256: &[(&str, &str)] = &[
+    (
+        "https://freepats.zenvoid.org/Piano/UprightPianoKW/UprightPianoKW-SF2-20220221.7z",
+        "17c084c6e4205233dc49b34e4bc44a9b2d7c7a2c02b04729ecda77079b07c826",
+    ),
+    (
+        "https://freepats.zenvoid.org/OrchestralStrings/ConcertHarp/ConcertHarp-SF2-20200702.tar.xz",
+        "a328faa1996369154f20f960dde2e255b96e823574d5cf80eb9e7f00aed6a150",
+    ),
+    (
+        "https://freepats.zenvoid.org/Reed/Clarinet1/Clarinet-SF2-20190818.tar.xz",
+        "3f06aa4747cf52fb595d5778b147070a2a0213bcea331005e319d8b11d606a5e",
+    ),
+    (
+        "https://freepats.zenvoid.org/Guitar/SpanishClassicalGuitar/SpanishClassicalGuitar-SF2-20190618.7z",
+        "8c192f1fc640a553199a4a43a17ae12354a6a05e3d6aad79bd43b5d29314ff51",
+    ),
+    (
+        "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf3",
+        "5b85b6c2c61d10b2b91cddd41efcce7b25cd31c8271d511c73afafbef20b6fa3",
+    ),
+    (
+        "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General_License.md",
+        "5ad8d737e13c7f01f5b9674872a82a92b4ba253603e8ed14b9db12293550b4b9",
+    ),
+];
+
+/// Checks a downloaded file against its pinned SHA-256, and removes it if it differs.
+/// Only local `file://` downloads (the tests) may go unpinned.
+fn check_download(url: &str, file: &Path) -> Result<(), String> {
+    let expected = DOWNLOAD_SHA256.iter().find(|(u, _)| *u == url).map(|(_, h)| *h);
+    let Some(expected) = expected else {
+        if url.starts_with("file://") {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(file);
+        return Err(format!("{} has no known checksum; salt downloads only files it can check", url));
+    };
+    let got = sha256_file(file).map_err(|e| format!("Cannot read {}: {}", file.display(), e))?;
+    if got != expected {
+        let _ = std::fs::remove_file(file);
+        return Err(format!(
+            "{} is not the file salt expects (SHA-256 {} instead of {}): it may have changed on the server; salt did not keep it",
+            url, got, expected
+        ));
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hasher.finish().iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+/// SHA-256 (FIPS 180-4), small and dependency-free.
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    filled: usize,
+    length: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
+        0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
+        0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
+        0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+        0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+        0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Sha256 {
+        Sha256 {
+            state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            block: [0; 64],
+            filled: 0,
+            length: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.length = self.length.wrapping_add(data.len() as u64);
+        while !data.is_empty() {
+            let take = (64 - self.filled).min(data.len());
+            self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+            self.filled += take;
+            data = &data[take..];
+            if self.filled == 64 {
+                self.compress();
+                self.filled = 0;
+            }
+        }
+    }
+
+    fn compress(&mut self) {
+        let mut w = [0u32; 64];
+        for (w, word) in w.iter_mut().zip(self.block.as_chunks::<4>().0) {
+            *w = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (k, w) in Self::K.iter().zip(w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(*k).wrapping_add(w);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (s, v) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        let bits = self.length.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.filled != 56 {
+            self.update(&[0]);
+        }
+        self.update(&bits.to_be_bytes());
+        let mut out = [0u8; 32];
+        for (chunk, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *chunk = s.to_be_bytes();
+        }
+        out
+    }
+}
+
+/// What a program on the PATH is, for unpacking: libarchive's `bsdtar` (macOS's `tar`), GNU tar,
+/// 7-Zip, or nothing by that name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Unpacker {
+    Bsdtar,
+    OtherTar,
+    SevenZip,
+    Missing,
+}
+
+fn on_path(program: &str) -> Unpacker {
+    let run = |arg: &str| std::process::Command::new(program).arg(arg).output().ok();
+    if program.contains("tar") {
+        match run("--version") {
+            Some(o) if String::from_utf8_lossy(&o.stdout).contains("bsdtar") => Unpacker::Bsdtar,
+            Some(_) => Unpacker::OtherTar,
+            None => Unpacker::Missing,
+        }
+    } else {
+        // `7z i` lists what 7-Zip supports.
+        match run("i") {
+            Some(o) if o.status.success() => Unpacker::SevenZip,
+            _ => Unpacker::Missing,
+        }
+    }
+}
+
+/// The command that unpacks `file` into `dir`. Every `tar` reads .tar.xz and .tar.gz, but only
+/// libarchive's bsdtar (macOS's `tar`) also reads .7z and .zip; GNU tar, the usual `tar` on
+/// Linux, does not, so for those `bsdtar` or 7-Zip is used when the PATH has one. `find` says
+/// what a program on the PATH is.
+fn unpack_command(file: &Path, dir: &Path, find: &dyn Fn(&str) -> Unpacker) -> Result<std::process::Command, String> {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tarball = name.ends_with(".tar.xz") || name.ends_with(".tar.gz");
+    let tar = |program: &str| {
+        let mut c = std::process::Command::new(program);
+        c.arg("-xf").arg(file).arg("-C").arg(dir);
+        c
+    };
+    match find("tar") {
+        Unpacker::Bsdtar => return Ok(tar("tar")),
+        Unpacker::OtherTar if tarball => return Ok(tar("tar")),
+        _ => {}
+    }
+    if find("bsdtar") == Unpacker::Bsdtar {
+        return Ok(tar("bsdtar"));
+    }
+    for seven in ["7zz", "7z", "7za"] {
+        if find(seven) == Unpacker::SevenZip {
+            let mut out = std::ffi::OsString::from("-o");
+            out.push(dir);
+            let mut c = std::process::Command::new(seven);
+            c.arg("x").arg("-y").arg(out).arg(file);
+            return Ok(c);
+        }
+    }
+    if tarball {
+        return Err(format!("Cannot unpack {}: it needs tar, which is not on the PATH", name));
+    }
+    Err(format!(
+        "Cannot unpack {}: .7z and .zip archives need libarchive's bsdtar or 7-Zip, and the tar here (GNU tar, \
+         the usual one on Linux) cannot read them. Install one (Debian and Ubuntu: sudo apt install libarchive-tools \
+         or 7zip; Fedora: sudo dnf install bsdtar or p7zip) and try again.",
+        name
+    ))
+}
+
+/// Download files into subfolders of `folder` (with curl), checking each against its
+/// pinned SHA-256 and unpacking archives (see [`unpack_command`]).
 fn fetch_files(files: &[(&str, &str)], folder: &Path) -> Result<(), String> {
     for (url, subfolder) in files {
         let dir = folder.join(subfolder);
         std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
         let name = url.rsplit('/').next().unwrap_or("download");
         let file = dir.join(name);
+        // Before downloading: whether an archive can be unpacked here.
+        let archive = [".7z", ".tar.xz", ".tar.gz", ".zip"].iter().any(|ext| name.ends_with(ext));
+        let unpack = if archive { Some(unpack_command(&file, &dir, &on_path)?) } else { None };
         let output = std::process::Command::new("curl")
-            .args(["--silent", "--show-error", "--fail", "--location", "--max-time", "900"])
+            // First, so the user's ~/.curlrc cannot add options to these.
+            .arg("-q")
+            // The largest library is a few hundred MB: 2 GB stops a runaway download.
+            .args(["--silent", "--show-error", "--fail", "--location", "--max-time", "900", "--max-filesize", "2147483648"])
             // https only, redirects included (the tests serve local files).
             .args(["--proto", if url.starts_with("file://") { "=file" } else { "=https" }, "--proto-redir", "=https", "--output"])
             .arg(&file)
@@ -617,8 +906,9 @@ fn fetch_files(files: &[(&str, &str)], folder: &Path) -> Result<(), String> {
         if !output.status.success() {
             return Err(format!("{}: {}", url, String::from_utf8_lossy(&output.stderr).trim()));
         }
-        if [".7z", ".tar.xz", ".tar.gz", ".zip"].iter().any(|ext| name.ends_with(ext)) {
-            let output = std::process::Command::new("tar").arg("-xf").arg(&file).arg("-C").arg(&dir).output().map_err(|e| e.to_string())?;
+        check_download(url, &file)?;
+        if let Some(mut unpack) = unpack {
+            let output = unpack.output().map_err(|e| format!("Cannot unpack {}: {}", name, e))?;
             if !output.status.success() {
                 return Err(format!("Cannot unpack {}: {}", name, String::from_utf8_lossy(&output.stderr).trim()));
             }
@@ -705,7 +995,113 @@ mod tests {
     }
 
     #[test]
+    fn test_sha256_matches_the_standard() {
+        let hex = |data: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(data);
+            h.finish().iter().map(|b| format!("{:02x}", b)).collect::<String>()
+        };
+        assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Fed in uneven pieces, a million 'a's.
+        let mut h = Sha256::new();
+        let piece = [b'a'; 997];
+        let mut left = 1_000_000;
+        while left > 0 {
+            let n = left.min(piece.len());
+            h.update(&piece[..n]);
+            left -= n;
+        }
+        let million: String = h.finish().iter().map(|b| format!("{:02x}", b)).collect();
+        assert_eq!(million, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
+
+    #[test]
+    fn test_every_download_is_pinned_and_a_changed_file_is_refused() {
+        for lib in &FREE_LIBRARIES {
+            if let Fetch::Files(files) = lib.fetch {
+                for (url, _) in files {
+                    let pin = DOWNLOAD_SHA256.iter().find(|(u, _)| u == url).map(|(_, h)| *h);
+                    assert!(pin.is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())), "{}", url);
+                }
+            }
+            if let Fetch::Git { git_ref, .. } = lib.fetch {
+                assert!(git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit()), "{} is pinned to a commit", lib.id);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("salt_pin_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("MuseScore_General_License.md");
+        std::fs::write(&file, "not the license").unwrap();
+        let url = "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General_License.md";
+        assert!(check_download(url, &file).unwrap_err().contains("not the file salt expects"));
+        assert!(!file.exists(), "a file that does not match is removed");
+        std::fs::write(&file, "x").unwrap();
+        assert!(check_download("https://example.com/other.sf2", &file).unwrap_err().contains("no known checksum"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_download_rejects_unknown_libraries() {
         assert!(download(&["logic".to_string()]).unwrap_err().contains("not a free library"));
+    }
+
+    #[test]
+    fn test_archives_are_unpacked_by_a_program_that_reads_them() {
+        let (file, dir) = (Path::new("/d/Piano.7z"), Path::new("/d"));
+        let program = |c: &std::process::Command| c.get_program().to_string_lossy().into_owned();
+        // macOS: tar is bsdtar, which reads everything.
+        let mac = |p: &str| if p == "tar" { Unpacker::Bsdtar } else { Unpacker::Missing };
+        assert_eq!(program(&unpack_command(file, dir, &mac).unwrap()), "tar");
+        // Linux: GNU tar reads tarballs; a .7z needs bsdtar or 7-Zip if there is one.
+        let gnu = |p: &str| if p == "tar" { Unpacker::OtherTar } else { Unpacker::Missing };
+        assert_eq!(program(&unpack_command(Path::new("/d/Font.tar.xz"), dir, &gnu).unwrap()), "tar");
+        let error = unpack_command(file, dir, &gnu).unwrap_err();
+        assert!(error.contains("libarchive-tools") && error.contains("7zip"), "{}", error);
+        let with_bsdtar = |p: &str| match p {
+            "tar" => Unpacker::OtherTar,
+            "bsdtar" => Unpacker::Bsdtar,
+            _ => Unpacker::Missing,
+        };
+        assert_eq!(program(&unpack_command(file, dir, &with_bsdtar).unwrap()), "bsdtar");
+        let with_7z = |p: &str| match p {
+            "tar" => Unpacker::OtherTar,
+            "7z" => Unpacker::SevenZip,
+            _ => Unpacker::Missing,
+        };
+        let seven = unpack_command(file, dir, &with_7z).unwrap();
+        assert_eq!(program(&seven), "7z");
+        let args: Vec<String> = seven.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["x", "-y", "-o/d", "/d/Piano.7z"]);
+        let nothing = |_: &str| Unpacker::Missing;
+        assert!(unpack_command(Path::new("/d/Font.tar.xz"), dir, &nothing).unwrap_err().contains("needs tar"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_scans_follow_links_but_not_loops() {
+        let dir = std::env::temp_dir().join(format!("salt_scan_loops_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lib/sub")).unwrap();
+        std::fs::write(dir.join("lib/a.sfz"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        std::fs::write(dir.join("elsewhere/b.sfz"), "x").unwrap();
+        // Links back up would loop, each level multiplying the work; a file link and a
+        // library on another disk are followed.
+        for i in 0..12 {
+            std::os::unix::fs::symlink(".", dir.join(format!("lib/again{}", i))).unwrap();
+            std::os::unix::fs::symlink("..", dir.join(format!("lib/sub/up{}", i))).unwrap();
+        }
+        std::os::unix::fs::symlink("a.sfz", dir.join("lib/c.sfz")).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("lib/linked")).unwrap();
+        let started = std::time::Instant::now();
+        let found = scan(&[dir.join("lib")], &["sfz"]);
+        assert_eq!(found.instruments, 3, "a.sfz, c.sfz and linked/b.sfz");
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

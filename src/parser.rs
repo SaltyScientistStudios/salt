@@ -60,11 +60,30 @@ pub fn dynamic_velocity(mark: &str) -> Option<f64> {
     DYNAMICS.iter().find(|(m, _)| *m == mark).map(|(_, v)| *v)
 }
 
-const MIN_BPM: f64 = 10.0;
-const MAX_BPM: f64 = 1000.0;
+/// The scale a `key` line names, from the words after `key`: `Bb major` is `Bb_major`.
+pub(crate) fn key_scale_name(words: &[String]) -> String {
+    match words {
+        [root, mode @ ..] if !mode.is_empty() => format!("{}_{}", root.replace('#', "s"), mode.join("_")),
+        [root] => format!("{}_major", root.replace('#', "s")),
+        _ => String::new(),
+    }
+}
+
+pub(crate) const MIN_BPM: f64 = 10.0;
+pub(crate) const MAX_BPM: f64 = 1000.0;
 /// Upper bound for `loop N` and `play name*N`.
 const MAX_REPEATS: f64 = 1000.0;
 const MAX_BEATS_PER_LINE: f64 = 4096.0;
+/// How many note items phrases may expand to in a whole song (phrases inside phrases,
+/// repeated, multiply): far more than any real song, small enough to stay quick.
+const MAX_PHRASE_WORK: usize = 500_000;
+/// How many drum steps (pattern characters and `@` beats) a song may write out, repeats
+/// included: far more than any real song (a 30-minute song of sixteenths is 120,000 a drum).
+const MAX_DRUM_STEPS: usize = 1_000_000;
+/// The furthest `@` beat a drum line may name.
+const MAX_HIT_BEAT: f64 = 1_000_000.0;
+/// How many sections a song may play in all (its play list, or its sections, times `loop`).
+pub(crate) const MAX_SECTION_PLAYS: usize = 10_000;
 
 pub struct Parser<'a> {
     tokens: &'a [Token<'a>],
@@ -88,6 +107,19 @@ pub struct Parser<'a> {
     wrap_from: Option<(usize, usize)>,
     /// Named phrases: token ranges of notes, or drum pattern strings.
     phrases: HashMap<String, Phrase>,
+    /// Tokens read so far by phrase expansion, against MAX_PHRASE_WORK (and whether that
+    /// was reported).
+    phrase_work: usize,
+    phrase_work_reported: bool,
+    /// Drum steps written out so far, against MAX_DRUM_STEPS (and whether that was reported).
+    drum_steps: usize,
+    drum_steps_reported: bool,
+    /// The phrase being expanded where it is used: its name, the token naming it and the
+    /// line, so mistakes inside it are reported where it is used.
+    phrase_use: Option<(String, usize, usize)>,
+    /// Sections played by `play` lines, and the song's `loop N` (for MAX_SECTION_PLAYS).
+    play_entries: usize,
+    song_loops: usize,
     /// A `~` was written: the next note is slid into.
     glide_pending: bool,
     /// An open hairpin in this note line: (direction, line, velocity it starts from).
@@ -159,6 +191,13 @@ impl<'a> Parser<'a> {
             last_voice: None,
             wrap_from: None,
             phrases: HashMap::new(),
+            phrase_work: 0,
+            phrase_work_reported: false,
+            drum_steps: 0,
+            drum_steps_reported: false,
+            phrase_use: None,
+            play_entries: 0,
+            song_loops: 1,
             bar_length: 0.0,
             bar_number: 1,
             sample_names: HashSet::new(),
@@ -178,7 +217,8 @@ impl<'a> Parser<'a> {
     pub fn parse(&mut self) -> Chunk {
         let mut chunk = Chunk::new();
 
-        while !self.is_at_end() {
+        // A song too large to run stops here: its error is reported below.
+        while !self.is_at_end() && !chunk.too_large {
             self.parse_statement(&mut chunk);
         }
 
@@ -191,6 +231,25 @@ impl<'a> Parser<'a> {
             }
             self.report(error);
             chunk.add_end_section(line as u64);
+        }
+        if chunk.too_large {
+            self.error_at(1, "This song is too large to compile (more than 16 million values): make it shorter".to_string());
+        } else {
+            // The sections it plays in all: the play list (or every section), times `loop`.
+            let listed = if self.play_entries > 0 { self.play_entries } else { self.defined_sections.len() };
+            let plays = listed.saturating_mul(self.song_loops);
+            if plays > MAX_SECTION_PLAYS {
+                self.report(
+                    Error::new(
+                        1,
+                        format!(
+                            "The song plays {} sections in all (its play list times 'loop'); the limit is {}",
+                            plays, MAX_SECTION_PLAYS
+                        ),
+                    )
+                    .with_suggestion("Repeat inside a section with 'loop N', or use fewer repeats in 'play' and 'loop'".to_string()),
+                );
+            }
         }
 
         chunk
@@ -225,6 +284,13 @@ impl<'a> Parser<'a> {
         match self.peek().token_type {
             TokenType::NewLine | TokenType::Whitespace | TokenType::Tab | TokenType::Semicolon => {
                 self.advance();
+            }
+            // A wrapped line (indented under an instrument line) carries that line on, whatever
+            // note item it starts with.
+            _ if self.current_section.is_some() && self.starts_note_item() && self.wrapped_voice().is_some() => {
+                let voice = self.wrapped_voice().unwrap_or_default();
+                let line = self.peek().line;
+                self.continue_voice(chunk, &voice, line, "Expected notes");
             }
             TokenType::AtSymbol if self.peek_next_lexeme() == Some("salt") => self.parse_version_line(),
             TokenType::Identifier if self.peek().lexeme == "tempo" => self.parse_bpm(chunk),
@@ -386,11 +452,7 @@ impl<'a> Parser<'a> {
         while !self.is_at_end() && !self.check(TokenType::NewLine) {
             words.push(self.advance().lexeme.to_string());
         }
-        let name = match words.as_slice() {
-            [root, mode @ ..] if !mode.is_empty() => format!("{}_{}", root.replace('#', "s"), mode.join("_")),
-            [root] => format!("{}_major", root.replace('#', "s")),
-            _ => String::new(),
-        };
+        let name = key_scale_name(&words);
         if Scale::parse(&name).is_some() {
             chunk.add_scale(&name, line);
         } else {
@@ -509,6 +571,7 @@ impl<'a> Parser<'a> {
                     chunk.add_loop(amount, line);
                 } else {
                     // Outside a section, `loop N` repeats the whole song.
+                    self.song_loops = amount as usize;
                     chunk.add_loop_amount(amount, line);
                 }
                 self.end_statement("loop");
@@ -570,6 +633,9 @@ impl<'a> Parser<'a> {
             return;
         }
         self.section_time_signature = None;
+        // A closed section's lines cannot be carried on (`then` or a wrapped line after it).
+        self.last_voice = None;
+        self.wrap_from = None;
         chunk.add_end_section(line as u64);
         self.end_statement("'end_section'");
     }
@@ -597,9 +663,11 @@ impl<'a> Parser<'a> {
                         }
                     }
                     if self.defined_sections.contains(&name) {
-                        for _ in 0..times {
+                        // Past the limit the song is refused (see `parse`): stop writing them out.
+                        for _ in 0..times.min((MAX_SECTION_PLAYS + 1).saturating_sub(self.play_entries)) {
                             chunk.add_play_section(&name, line as u64);
                         }
+                        self.play_entries = self.play_entries.saturating_add(times);
                     } else {
                         let mut error = Error::new(line, format!("Undefined section: '{}'", name));
                         if let Some(s) = closest_match(&name, self.defined_sections.iter().map(|s| s.as_str())) {
@@ -684,13 +752,22 @@ impl<'a> Parser<'a> {
             loop {
                 if self.check(TokenType::String) {
                     pattern_tokens += 1;
-                    bars.push(self.advance().lexeme.trim_matches('"').to_string());
+                    let bar = self.advance().lexeme.trim_matches('"').to_string();
+                    if !self.drum_budget(line as u64, bar.len()) {
+                        self.skip_to_end_of_line();
+                        return;
+                    }
+                    bars.push(bar);
                 } else if is_name(self.peek()) && !self.check(TokenType::NewLine) {
                     let name = self.peek().lexeme.to_string();
                     match self.phrases.get(&name).cloned() {
                         Some(Phrase::Drums(p)) => {
                             self.advance();
                             let (_, times) = self.phrase_modifiers(line as u64, &name);
+                            if !self.drum_budget(line as u64, p.len().max(1).saturating_mul(times)) {
+                                self.skip_to_end_of_line();
+                                return;
+                            }
                             for _ in 0..times {
                                 bars.push(p.clone());
                             }
@@ -707,6 +784,10 @@ impl<'a> Parser<'a> {
                     self.advance();
                     match (self.parse_whole_number(1.0, 64.0), bars.last().cloned()) {
                         (Some(n), Some(last)) => {
+                            if !self.drum_budget(line as u64, last.len().max(1).saturating_mul(n as usize - 1)) {
+                                self.skip_to_end_of_line();
+                                return;
+                            }
                             for _ in 1..n as usize {
                                 bars.push(last.clone());
                             }
@@ -749,7 +830,20 @@ impl<'a> Parser<'a> {
             let start = self.advance().lexeme.parse::<f64>().unwrap_or(0.0);
             if self.match_token(TokenType::Colon) {
                 match self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>()) {
+                    Some(Ok(end)) if end >= start && end - start <= MAX_BEATS_PER_LINE && end > MAX_HIT_BEAT => {
+                        // Far out, adding 1 no longer moves the beat: refuse before counting.
+                        self.error_at(
+                            line as u64,
+                            format!("Beat {} is too far: beats go up to {}", fmt_number(end), fmt_number(MAX_HIT_BEAT)),
+                        );
+                        self.skip_to_end_of_line();
+                        return;
+                    }
                     Some(Ok(end)) if end >= start && end - start <= MAX_BEATS_PER_LINE => {
+                        if !self.drum_budget(line as u64, (end - start) as usize + 1) {
+                            self.skip_to_end_of_line();
+                            return;
+                        }
                         let mut beat = start;
                         while beat <= end + 1e-9 {
                             beats.push(beat);
@@ -768,6 +862,10 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else {
+                if !self.drum_budget(line as u64, 1) {
+                    self.skip_to_end_of_line();
+                    return;
+                }
                 beats.push(start);
             }
             if !(self.match_token(TokenType::Comma) || self.match_token(TokenType::Ampersand)) {
@@ -791,6 +889,10 @@ impl<'a> Parser<'a> {
         for beat in beats {
             if beat < 1.0 {
                 self.error_at(line as u64, format!("Beat {} is invalid: beats start at 1", beat));
+                continue;
+            }
+            if beat > MAX_HIT_BEAT {
+                self.error_at(line as u64, format!("Beat {} is too far: beats go up to {}", fmt_number(beat), fmt_number(MAX_HIT_BEAT)));
                 continue;
             }
             match instrument {
@@ -868,7 +970,7 @@ impl<'a> Parser<'a> {
     /// `synth [@] notes...`: one melodic voice. Each synth line starts at the
     /// beginning of the section, so several synth lines play together.
     fn parse_synth_notes(&mut self, chunk: &mut Chunk) {
-        let indent = self.span_of(self.peek()).map_or(1, |(column, _)| column);
+        let indent = self.indent_of(self.peek()).unwrap_or(1);
         let first = self.advance(); // 'synth' or an instrument name like 'bass'
         let line = first.line;
         let first_lexeme = first.lexeme;
@@ -899,7 +1001,12 @@ impl<'a> Parser<'a> {
         // Anything else is left for the note reader (notes, phrases, or an error there).
         while self.check(TokenType::Identifier) || (self.check(TokenType::Number) && self.peek().lexeme == "808") {
             let word = self.peek().lexeme;
-            if self.phrases.contains_key(word) {
+            // A phrase named like a setting is the setting when a value follows it
+            // (`piano volume 0.5`), and the phrase otherwise (`piano volume`).
+            let value_follows = self.tokens.get(self.current + 1).is_some_and(|t| {
+                t.token_type == TokenType::Number || (t.lexeme.starts_with('-') && t.lexeme[1..].starts_with(|c: char| c.is_ascii_digit()))
+            });
+            if self.phrases.contains_key(word) && !(LINE_SETTINGS.contains(&word) && value_follows) {
                 break;
             } else if Wave::parse(word).is_some() || self.instrument_names.contains(word) {
                 self.advance();
@@ -944,6 +1051,11 @@ impl<'a> Parser<'a> {
     /// `then notes...`: continue the previous instrument line where it stopped.
     fn parse_then(&mut self, chunk: &mut Chunk) {
         let line = self.advance().line; // consume 'then'
+        if self.current_section.is_none() {
+            self.error_at(line as u64, "'then' must be inside a section, after the instrument line it continues".to_string());
+            self.skip_to_end_of_line();
+            return;
+        }
         let Some(voice) = self.last_voice.clone() else {
             self.error_at(line as u64, "'then' continues an instrument line, but there is none before it in this section".to_string());
             self.skip_to_end_of_line();
@@ -974,8 +1086,70 @@ impl<'a> Parser<'a> {
         if !between.iter().all(|t| matches!(t.token_type, TokenType::NewLine | TokenType::Whitespace | TokenType::Tab)) {
             return None;
         }
-        let (column, _) = self.span_of(self.peek())?;
+        let column = self.indent_of(self.peek())?;
         (column > indent && self.peek().line > self.tokens.get(after.checked_sub(1)?)?.line).then_some(voice)
+    }
+
+    /// Count a phrase expansion (`times` copies of tokens `from..to`) against the song's budget.
+    /// False, with one error, once phrases have expanded too far.
+    fn phrase_budget(&mut self, line: u64, from: usize, to: usize, times: usize) -> bool {
+        self.phrase_work = self.phrase_work.saturating_add(to.saturating_sub(from).max(1).saturating_mul(times));
+        if self.phrase_work <= MAX_PHRASE_WORK {
+            return true;
+        }
+        if !self.phrase_work_reported {
+            self.phrase_work_reported = true;
+            self.error_at(line, "Phrases expand to too many notes (phrases inside phrases multiply): write fewer repeats".to_string());
+        }
+        false
+    }
+
+    /// Count `steps` drum steps written out (pattern characters, `@` beats) against the song's
+    /// budget. False, with one error, once patterns have been repeated too far.
+    fn drum_budget(&mut self, line: u64, steps: usize) -> bool {
+        self.drum_steps = self.drum_steps.saturating_add(steps);
+        if self.drum_steps <= MAX_DRUM_STEPS {
+            return true;
+        }
+        if !self.drum_steps_reported {
+            self.drum_steps_reported = true;
+            self.error_at(line, format!("Drum patterns repeat to more than {} steps: write fewer repeats", MAX_DRUM_STEPS));
+        }
+        false
+    }
+
+    /// Whether the next token can start a line of notes: a note, a bar line, a slide, a
+    /// hairpin, a dynamic mark or a phrase name (not one named like a setting or a statement,
+    /// which an indented line may also start with).
+    fn starts_note_item(&self) -> bool {
+        match self.peek().token_type {
+            TokenType::Note
+            | TokenType::Pipe
+            | TokenType::Tilde
+            | TokenType::Less
+            | TokenType::Greater
+            | TokenType::BraceLeft
+            | TokenType::BracketLeft => true,
+            TokenType::Identifier => {
+                let word = self.peek().lexeme.trim_end_matches(':');
+                let other = CONTEXTUAL_KEYWORDS.contains(&word)
+                    || LINE_SETTINGS.contains(&word)
+                    || matches!(word, "then" | "end" | "section" | "play" | "phrase")
+                    || self.instrument_names.contains(word)
+                    || self.sample_names.contains(word);
+                DYNAMICS.iter().any(|(d, _)| *d == word) || (self.phrases.contains_key(word) && !other)
+            }
+            _ => false,
+        }
+    }
+
+    /// The column a token starts at, counting a tab as reaching the next multiple of four
+    /// (so a line indented with tabs wraps like one indented with spaces).
+    fn indent_of(&self, token: &Token) -> Option<usize> {
+        let (column, _) = self.span_of(token)?;
+        let line_start = *self.line_starts.get(token.line.checked_sub(1)?)?;
+        let before: String = self.source[line_start..].chars().take(column - 1).collect();
+        Some(before.chars().fold(0, |at, c| if c == '\t' { at / 4 * 4 + 4 } else { at + 1 }) + 1)
     }
 
     /// A line of bare notes inside a section: they continue where the previous
@@ -1002,6 +1176,9 @@ impl<'a> Parser<'a> {
         self.bar_number = 1;
         self.bar_start = None;
         self.bar_poisoned = false;
+        // The dynamic a hairpin starts from carries on into `then` and wrapped lines,
+        // as the voice's loudness does.
+        self.line_dynamic = 80.0;
         self.continue_notes_to_end_of_line(chunk)
     }
 
@@ -1010,7 +1187,6 @@ impl<'a> Parser<'a> {
     fn continue_notes_to_end_of_line(&mut self, chunk: &mut Chunk) -> usize {
         self.glide_pending = false;
         self.hairpin = None;
-        self.line_dynamic = 80.0;
         self.last_length = None;
         let count = self.parse_note_items(chunk, None, 0, 0);
         if let Some((direction, line, _)) = self.hairpin.take() {
@@ -1224,17 +1400,29 @@ impl<'a> Parser<'a> {
                         self.bar_start = Some(self.current);
                     }
                     let line = self.peek().line as u64;
+                    let use_token = self.current;
                     let name = self.advance().lexeme.to_string();
                     let (shift, times) = self.phrase_modifiers(line, &name);
                     match self.phrases.get(&name).cloned() {
+                        Some(Phrase::Notes(from, to)) if depth < 8 && !self.phrase_budget(line, from, to, times) => {}
                         Some(Phrase::Notes(from, to)) if depth < 8 => {
                             let outer_length = self.last_length;
+                            // Mistakes the phrase's notes make here are this line's.
+                            let outermost = self.phrase_use.is_none();
+                            let code_start = chunk.get_code_length();
+                            if outermost {
+                                self.phrase_use = Some((name.clone(), use_token, line as usize));
+                            }
                             for _ in 0..times {
                                 let resume = self.current;
                                 self.current = from;
                                 self.last_length = None;
                                 count += self.parse_note_items(chunk, Some(to), transpose + shift, depth + 1);
                                 self.current = resume;
+                            }
+                            if outermost {
+                                self.phrase_use = None;
+                                chunk.mark_phrase_use(code_start, line, &name);
                             }
                             self.last_length = outer_length;
                         }
@@ -1251,6 +1439,10 @@ impl<'a> Parser<'a> {
                     // Let the statement parser report it with a helpful message.
                     self.bar_poisoned = true;
                     self.parse_statement(chunk);
+                    // It skips past the end of the line: the next line is not part of this one.
+                    if self.current > 0 && self.previous().token_type == TokenType::NewLine {
+                        self.current -= 1;
+                    }
                 }
                 _ => {
                     self.bar_poisoned = true;
@@ -1503,6 +1695,11 @@ impl<'a> Parser<'a> {
         }
         if dynamic_velocity(&name).is_some() {
             self.error_at(line, format!("'{}' is a dynamic mark (pp, p, mp, mf, f, ff); pick another name for the phrase", name));
+            self.skip_to_end_of_line();
+            return;
+        }
+        if self.previous().token_type == TokenType::Note {
+            self.error_at(line, format!("'{}' reads as a note; pick another name for the phrase", name));
             self.skip_to_end_of_line();
             return;
         }
@@ -1824,6 +2021,11 @@ impl<'a> Parser<'a> {
             self.skip_to_end_of_line();
             return;
         }
+        if self.previous().token_type == TokenType::Note {
+            self.error_at(line, format!("'{}' reads as a note; pick another name for the instrument", name));
+            self.skip_to_end_of_line();
+            return;
+        }
         if drum_name(&name).is_some() || CONTEXTUAL_KEYWORDS.contains(&name.as_str()) || name == "then" {
             self.error_at(line, format!("'{}' is a drum or keyword; pick another name for the instrument", name));
             self.skip_to_end_of_line();
@@ -1954,8 +2156,6 @@ impl<'a> Parser<'a> {
             self.error_at(line, format!("'{}' is already a drum, built-in sound or keyword; pick another name for the patch", name));
         }
         self.end_statement("the patch's name");
-        let source = self.source.clone();
-        let text: Vec<&str> = source.lines().collect();
         let mut lines: Vec<(u64, String)> = Vec::new();
         let mut closed = false;
         while !self.is_at_end() {
@@ -1964,8 +2164,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let at = self.peek().line;
-            let raw = text.get(at.saturating_sub(1)).copied().unwrap_or("");
-            let words = raw.split("//").next().unwrap_or("").trim().to_string();
+            let words = self.source_line(at).split("//").next().unwrap_or("").trim().to_string();
             // A statement that cannot be in a patch: the patch ended without saying so. Leave
             // the line to be read as what it is.
             let first = words.split_whitespace().next().unwrap_or("");
@@ -1994,14 +2193,23 @@ impl<'a> Parser<'a> {
             }
             Err(errors) => {
                 for (at, message) in errors {
-                    let raw = text.get((at as usize).saturating_sub(1)).copied().unwrap_or("");
-                    let column = raw.len() - raw.trim_start().len() + 1;
+                    let raw = self.source_line(at as usize);
+                    // In characters, as the error's underline counts them.
+                    let column = raw.chars().take_while(|c| c.is_whitespace()).count() + 1;
                     let length = raw.split("//").next().unwrap_or("").trim().chars().count().max(1);
                     self.report(Error::new(at as usize, message).at(column, length));
                 }
             }
         }
         self.instrument_names.insert(name);
+    }
+
+    /// The text of source line `line` (1-based), without its line break.
+    fn source_line(&self, line: usize) -> &str {
+        let Some(&start) = line.checked_sub(1).and_then(|i| self.line_starts.get(i)) else { return "" };
+        let end = self.line_starts.get(line).map_or(self.source.len(), |&next| next - 1);
+        let text = &self.source[start..end];
+        text.strip_suffix('\r').unwrap_or(text)
     }
 
     /// Apply an instrument's declared settings at the start of one of its lines.
@@ -2154,6 +2362,18 @@ impl<'a> Parser<'a> {
     fn report(&mut self, mut error: Error) {
         if !self.defining_phrase && self.faulty_phrase_lines.contains(&error.line) {
             return;
+        }
+        // A mistake inside a phrase's notes, found where it is used: point at the use.
+        if let Some((name, token, use_line)) = &self.phrase_use {
+            if error.line != *use_line {
+                error.message = format!("{} (in phrase '{}')", error.message, name);
+                error.line = *use_line;
+                error.column = None;
+                error.length = 1;
+                if let Some((column, length)) = self.tokens.get(*token).and_then(|t| self.span_of(t)) {
+                    error = error.at(column, length);
+                }
+            }
         }
         if error.column.is_none() {
             let line = error.line;
@@ -2832,6 +3052,87 @@ mod tests {
         let (_, errors) = parse_source(source);
         assert_eq!(errors.len(), 1, "expected exactly one error for {:?}, got {:#?}", source, errors);
         errors[0].clone()
+    }
+
+    #[test]
+    fn test_drum_steps_have_a_budget() {
+        // 300 lines of 4097 hits each: past the million-step budget, reported once.
+        let song = format!("section a\n{}end_section\n", "kick @ 1:4096\n".repeat(300));
+        assert!(single_error(&song).contains("more than 1000000 steps"));
+        let song = format!("section a\n{}end_section\n", "kick \"x...............\"*64\n".repeat(1000));
+        assert!(single_error(&song).contains("more than 1000000 steps"));
+    }
+
+    #[test]
+    fn test_far_beats_are_refused() {
+        // A range this far out never moved on (beat + 1 == beat): it ran out of memory.
+        assert!(single_error("section a\nkick @ 1e17:1e17\nend_section").contains("too far"));
+        assert!(single_error("section a\nkick @ 1e300\nend_section").contains("too far"));
+        assert!(parse_source("section a\nkick @ 1000000\nend_section").1.is_empty());
+    }
+
+    #[test]
+    fn test_the_song_plays_a_limited_number_of_sections() {
+        let error = single_error("section a\nkick @ 1\nend_section\nloop 1000\nplay a*20");
+        assert!(error.contains("20000 sections") && error.contains("10000"), "{}", error);
+        assert!(parse_source("section a\nkick @ 1\nend_section\nloop 10\nplay a*1000").1.is_empty());
+        // Without a play list, every section plays.
+        let sections: String = (0..11).map(|k| format!("section s{}\nkick @ 1\nend_section\n", k)).collect();
+        assert!(single_error(&format!("{}loop 1000\n", sections)).contains("11000 sections"));
+    }
+
+    #[test]
+    fn test_then_after_end_is_refused() {
+        let error = single_error("section a\n  piano qC4 D4 E4 F4 |\nend\nthen qG4 A4 B4 C5 |\nsection b\n  bass wC2 |\nend\n");
+        assert!(error.contains("'then' must be inside a section"), "{}", error);
+    }
+
+    #[test]
+    fn test_phrase_and_instrument_names_that_read_as_notes_or_settings() {
+        assert!(single_error("phrase e5 = qC5 D5 E5 F5 |").contains("reads as a note"));
+        assert!(single_error("phrase A4 = hC4 C4 |").contains("reads as a note"));
+        assert!(single_error("instrument e5 = \"/nonexistent.sfz\" or flute").contains("reads as a note"));
+        // Other names stay usable, even a setting's: followed by a value it is the setting.
+        assert!(parse_source("phrase tune = qC4 D4 E4 F4 |\nsection a\n  piano tune\nend\n").1.is_empty());
+        let song = "phrase volume = qC4 D4 E4 F4 |\nsection a\n  piano volume 0.5 qC5 D5 E5 F5 |\n  flute volume\nend\n";
+        assert!(parse_source(song).1.is_empty(), "{:?}", parse_source(song).1);
+    }
+
+    #[test]
+    fn test_a_bad_character_in_a_note_line_leaves_the_next_line_alone() {
+        for bad in ["#", "\"E4"] {
+            let song = format!("section a\n  piano qC4 D4 {} E4 F4 |\n  bass wC2 |\nend\n", bad);
+            let (_, errors) = parse_source(&song);
+            assert_eq!(errors.len(), 1, "{:#?}", errors);
+        }
+    }
+
+    #[test]
+    fn test_a_hairpin_on_a_then_line_starts_from_the_line_before() {
+        for song in [
+            "section a\n  piano ff qC4 D4 E4 F4 |\n  then > qG4 A4 B4 C5 f |\nend\n",
+            "section a\n  piano ff qC4 D4 E4 F4 |\n        > qG4 A4 B4 C5 f |\nend\n",
+        ] {
+            assert!(parse_source(song).1.is_empty(), "{:?}", parse_source(song).1);
+        }
+        assert!(single_error("section a\n  piano ff qC4 D4 E4 F4 |\n  then < qG4 A4 B4 C5 f |\nend\n").contains("not louder"));
+    }
+
+    #[test]
+    fn test_phrase_mistakes_point_at_each_use() {
+        let song = "phrase riff = qC4 D4 E4 F4 | G4 A4 B4 C5 |\nsection a\n  piano riff\n  flute qC5 riff\n  harp qD5 riff\nend\n";
+        let (_, errors) = parse_source(song);
+        assert_eq!(errors.len(), 2, "{:#?}", errors);
+        assert!(errors[0].contains("(in phrase 'riff')") && errors[0].contains("line 4, column 13"), "{}", errors[0]);
+        assert!(errors[1].contains("(in phrase 'riff')") && errors[1].contains("line 5, column 12"), "{}", errors[1]);
+    }
+
+    #[test]
+    fn test_patch_errors_count_columns_in_characters() {
+        let song = "patch acid\n\u{a0} bogus 1\nend_patch\n";
+        let (_, errors) = parse_source(song);
+        assert!(!errors.is_empty());
+        assert!(errors[0].contains("column 3"), "{}", errors[0]);
     }
 
     #[test]

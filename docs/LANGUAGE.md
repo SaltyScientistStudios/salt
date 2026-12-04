@@ -92,6 +92,8 @@ A note is a length, an optional `.` (dotted, ×1.5), then a note name or `_` (re
 - Each instrument line starts at the top of the section, so lines play together.
 - `then ...` continues the previous instrument line on a new line. A long line can also wrap:
   a line of notes indented further than the instrument's name carries on the line above it.
+  The wrapped line may start with anything a note line can (a note, `|`, a phrase, a dynamic
+  mark); a tab counts as reaching the next multiple of four columns.
   ```salt
   acid octave 2 eA2 A2 A3 A2 C3 A2 G3 A2 | eA2 A2 E3 A2 C4 A2 G3 E3 |
                 eA2 A2 A3 A2 C3 A2 G3 A2 | eF2 F2 F3 F2 G2 G2 G3 G2 |
@@ -432,8 +434,11 @@ terminal the output is coloured (set `NO_COLOR` to turn that off).
 
 ## Limits
 
-Songs are at most 30 minutes; `loop` and `name*N` repeat at most 1000 times; every statement sits
-on its own line.
+Songs are at most 30 minutes. `loop N` and `play name*N` repeat at most 1000 times, and a song
+plays at most 10,000 sections in all (its play list times its `loop`). A phrase (`riff*N`) or drum
+pattern (`"x..."*N`) repeats at most 64 times. A beat range (`kick @ 1:16`) spans at most 4096
+beats, a hit is at most a million beats in, and the drum lines of a song add up to at most a million
+steps and hits. Every statement sits on its own line.
 
 ## Other statements
 

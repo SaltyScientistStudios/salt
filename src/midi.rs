@@ -16,7 +16,7 @@
 //! written once and played again.
 
 use crate::music::MusicEngine;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 /// Ticks per quarter note in the files salt writes.
@@ -377,6 +377,10 @@ enum Kind {
     /// Sharps (+) or flats (-), and minor.
     Key(i8, bool),
     Name(String),
+    /// A pitch bend away from the middle.
+    Bend {
+        channel: u8,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -442,6 +446,9 @@ fn read(bytes: &[u8]) -> Result<File, String> {
         let start = at + 8;
         let end = start.saturating_add(length).min(bytes.len());
         if &bytes[at..at + 4] == b"MTrk" {
+            if tracks.len() == MAX_TRACKS {
+                return Err(format!("The MIDI file has more than {} tracks, more than salt reads", MAX_TRACKS));
+            }
             tracks.push(read_track(&bytes[start..end])?);
         }
         at = start.saturating_add(length);
@@ -495,12 +502,17 @@ fn read_track(data: &[u8]) -> Result<Vec<Event>, String> {
                 let channel = status & 0x0F;
                 let size = if matches!(status & 0xF0, 0xC0 | 0xD0) { 1 } else { 2 };
                 let d = data.get(i..i + size).ok_or_else(damaged)?;
+                if d.iter().any(|b| *b >= 0x80) {
+                    return Err("The MIDI file is damaged (a value is over 127)".into());
+                }
                 i += size;
                 match status & 0xF0 {
                     0x90 if d[1] > 0 => Kind::On { channel, key: d[0], velocity: d[1] },
                     0x80 | 0x90 => Kind::Off { channel, key: d[0] },
                     0xB0 => Kind::Control { channel, control: d[0], value: d[1] },
                     0xC0 => Kind::Program { channel, program: d[0] },
+                    // The middle is 0x2000: a bend in either direction.
+                    0xE0 if (d[0] as u16 | (d[1] as u16) << 7).abs_diff(0x2000) > 64 => Kind::Bend { channel },
                     _ => continue,
                 }
             }
@@ -535,6 +547,10 @@ fn write(tracks: &[Vec<(u64, Vec<u8>)>]) -> Vec<u8> {
 
 /// The longest song salt reads from a MIDI file, in bars.
 const MAX_BARS: usize = 10_000;
+/// The most tracks salt reads from a MIDI file.
+const MAX_TRACKS: usize = 256;
+/// The most parts (a track's notes on one channel) salt makes from a MIDI file.
+const MAX_PARTS: usize = 128;
 /// The most lines one part plays at once in a section; notes past them are left out.
 const MAX_VOICES: usize = 16;
 
@@ -560,6 +576,8 @@ pub fn to_midi(engine: &MusicEngine, title: &str) -> (Vec<u8>, Vec<String>) {
         pan: Option<u8>,
         // (tick, order at the same tick: off, control, on), message
         events: Vec<(u64, u8, Vec<u8>)>,
+        // (from, to, key, velocity)
+        notes: Vec<(u64, u64, u8, u8)>,
     }
     let ppq = PPQ as f64;
     let mut conductor: Vec<(u64, u8, Vec<u8>)> = vec![(0, 0, meta(0x03, title.as_bytes())), (0, 0, meta(0x01, WRITTEN_BY))];
@@ -567,28 +585,19 @@ pub fn to_midi(engine: &MusicEngine, title: &str) -> (Vec<u8>, Vec<String>) {
     let mut drums: Vec<(u64, u8, Vec<u8>)> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut header: (Option<f64>, Option<(u8, u8)>, Option<i32>) = (None, None, None);
-    // The song's key, changed only by a section long enough to be in a key of its own
-    // (a 4-bar intro ending on the dominant is not in the dominant's key).
-    // The song starts in the key of its first such section.
-    let long = |name: &String| engine.section_timing(name).is_some_and(|t| t.bars * t.loops.max(1) >= 8);
-    let song_key = engine
-        .arrangement()
-        .iter()
-        .find(|name| long(name))
-        .and_then(|name| crate::analysis::section_key(engine, name))
-        .or_else(|| crate::analysis::song_key(engine))
-        .map(|(t, m)| (crate::score::fifths_of(t, m), m));
+    // The key the song declares, or else the one heard in sections long enough to be
+    // in a key of their own (a 4-bar intro ending on the dominant is not in the
+    // dominant's key).
+    let keys = crate::analysis::written_keys(engine);
     let mut at = 0.0f64;
-    for name in engine.arrangement() {
+    for (index, name) in engine.arrangement().into_iter().enumerate() {
         let Some(timing) = engine.section_timing(&name) else { continue };
         let members = engine.section_members(&name);
         let Some(parent) = members.first() else { continue };
         let swing = parent.swing.unwrap_or(engine.swing);
         let per_bar = timing.beats_per_bar;
         let section_beats = timing.bars as f64 * per_bar;
-        let fifths =
-            if long(&name) { crate::analysis::section_key(engine, &name).map(|(t, m)| (crate::score::fifths_of(t, m), m)) } else { None }
-                .or(if header.2.is_none() { song_key } else { None });
+        let fifths = keys.get(index).copied().flatten().map(|(t, m)| (crate::score::fifths_of(t, m), m));
         let meter = (parent.time_signature.0.round().clamp(1.0, 255.0) as u8, parent.time_signature.1.round().clamp(1.0, 64.0) as u8);
         for _ in 0..timing.loops.max(1) {
             let tick = |beat: f64| ((at + beat) * ppq).round().max(0.0) as u64;
@@ -618,7 +627,15 @@ pub fn to_midi(engine: &MusicEngine, title: &str) -> (Vec<u8>, Vec<String>) {
                                 notes.push("More than 15 instrument lines: some share a MIDI channel.".into());
                             }
                             let program = program_of(first, &label);
-                            tracks.push(Track { name: label, channel, program, volume: None, pan: None, events: Vec::new() });
+                            tracks.push(Track {
+                                name: label,
+                                channel,
+                                program,
+                                volume: None,
+                                pan: None,
+                                events: Vec::new(),
+                                notes: Vec::new(),
+                            });
                             tracks.len() - 1
                         }
                     };
@@ -650,9 +667,7 @@ pub fn to_midi(engine: &MusicEngine, title: &str) -> (Vec<u8>, Vec<String>) {
                             let e = pieces.get(k + 1).map_or(end, |p| p.0);
                             let (from, to) =
                                 (tick(crate::music::swing_in_bar(s, swing, per_bar)), tick(crate::music::swing_in_bar(e, swing, per_bar)));
-                            let key = midi.clamp(0, 127) as u8;
-                            track.events.push((from, 2, vec![0x90 | channel, key, velocity]));
-                            track.events.push((to.max(from + 1), 0, vec![0x80 | channel, key, 0]));
+                            track.notes.push((from, to.max(from + 1), midi.clamp(0, 127) as u8, velocity));
                         }
                     }
                 }
@@ -695,7 +710,27 @@ pub fn to_midi(engine: &MusicEngine, title: &str) -> (Vec<u8>, Vec<String>) {
         events.into_iter().map(|(t, _, m)| (t, m)).collect()
     };
     let mut out = vec![finish(conductor)];
-    for track in tracks {
+    for mut track in tracks {
+        // One key sounds once on a channel: a note struck again while it still sounds
+        // ends there, and the new one lasts as long as either would.
+        track.notes.sort_by_key(|n| (n.2, n.0, n.1));
+        let mut k = 0;
+        while k < track.notes.len() {
+            let mut note = track.notes[k];
+            k += 1;
+            while let Some(next) = track.notes.get(k).filter(|n| n.2 == note.2 && n.0 < note.1).copied() {
+                if next.0 > note.0 {
+                    track.events.push((note.0, 2, vec![0x90 | track.channel, note.2, note.3]));
+                    track.events.push((next.0, 0, vec![0x80 | track.channel, note.2, 0]));
+                    note = (next.0, next.1.max(note.1), note.2, next.3);
+                } else {
+                    note = (note.0, next.1.max(note.1), note.2, note.3.max(next.3));
+                }
+                k += 1;
+            }
+            track.events.push((note.0, 2, vec![0x90 | track.channel, note.2, note.3]));
+            track.events.push((note.1, 0, vec![0x80 | track.channel, note.2, 0]));
+        }
         let mut events = track.events;
         events.push((0, 0, meta(0x03, track.name.as_bytes())));
         events.push((0, 0, vec![0xC0 | track.channel, track.program]));
@@ -788,9 +823,18 @@ fn trim_number(value: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// Names already given, and the next number to try after each (so a thousand tracks
+/// called "Piano" do not each count up from 2).
+#[derive(Default)]
+struct Names {
+    taken: HashSet<String>,
+    next: HashMap<String, usize>,
+}
+
 /// A name salt accepts for an instrument: lower case, letters, digits and `_`, and not
-/// a drum's or a statement's.
-fn identifier(text: &str, taken: &[String]) -> String {
+/// a note, a drum's or a statement's (`E-Piano` reads as the note E, so it becomes
+/// `part_e_piano`).
+fn identifier(text: &str, names: &mut Names) -> String {
     let mut name: String = text
         .to_lowercase()
         .chars()
@@ -803,17 +847,17 @@ fn identifier(text: &str, taken: &[String]) -> String {
     if name.is_empty() {
         name = "part".into();
     }
-    if name.starts_with(|c: char| c.is_ascii_digit()) {
+    if name.starts_with(|c: char| c.is_ascii_digit()) || !crate::parser::free_name(&name) {
         name = format!("part_{}", name);
     }
     if !crate::parser::free_name(&name) {
-        name.push_str("_part");
+        name = "part".into();
     }
     let base = name.clone();
-    let mut n = 2;
-    while taken.contains(&name) {
+    while !names.taken.insert(name.clone()) {
+        let n = names.next.entry(base.clone()).or_insert(2);
         name = format!("{}_{}", base, n);
-        n += 1;
+        *n += 1;
     }
     name
 }
@@ -968,6 +1012,12 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
     // Program, volume and pan belong to a channel, whichever track sets them: a part takes
     // its channel's when its own track sets none.
     let mut channel_sound: [(Option<u8>, Option<u8>, Option<u8>); 16] = [(None, None, None); 16];
+    // Which part each track's channel plays: (track, channel) -> index in `parts`.
+    let mut part_of: HashMap<(usize, u8), usize> = HashMap::new();
+    // Timing salt cannot keep: notes off the sixteenth grid, notes the sustain pedal
+    // held on, pitch bends.
+    let (mut notes_read, mut off_grid, mut pedalled, mut bends) = (0usize, 0usize, 0usize, 0usize);
+    let off = |tick: u64| (tick as f64 / step - grid(tick) as f64).abs() > 0.1;
 
     for (t, events) in file.tracks.iter().enumerate() {
         let track_name = events.iter().find_map(|e| match &e.kind {
@@ -975,35 +1025,69 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
             _ => None,
         });
         let mut open: HashMap<(u8, u8), VecDeque<(u64, u8)>> = HashMap::new();
-        let part = |parts: &mut Vec<Part>, channel: u8| -> usize {
-            match parts.iter().position(|p| p.track == t && p.channel == channel) {
-                Some(i) => i,
-                None => {
-                    parts.push(Part {
-                        track: t,
-                        channel,
-                        program: None,
-                        track_name: track_name.clone(),
-                        notes: Vec::new(),
-                        volume: None,
-                        pan: None,
-                        name: String::new(),
-                    });
-                    parts.len() - 1
-                }
-            }
+        // Notes let go while the sustain pedal is down: they sound on to its release,
+        // or until their key is struck again.
+        let mut pedal = [false; 16];
+        let mut held: HashMap<(u8, u8), Vec<(u64, u8)>> = HashMap::new();
+        let mut part = |parts: &mut Vec<Part>, channel: u8| -> usize {
+            *part_of.entry((t, channel)).or_insert_with(|| {
+                parts.push(Part {
+                    track: t,
+                    channel,
+                    program: None,
+                    track_name: track_name.clone(),
+                    notes: Vec::new(),
+                    volume: None,
+                    pan: None,
+                    name: String::new(),
+                });
+                parts.len() - 1
+            })
         };
         let end = events.last().map_or(0, |e| e.tick);
         for e in events {
             match e.kind {
-                Kind::On { channel: 9, key, velocity } => drums.push((grid(e.tick), key, velocity)),
-                Kind::On { channel, key, velocity } => open.entry((channel, key)).or_default().push_back((e.tick, velocity)),
+                Kind::On { channel: 9, key, velocity } => {
+                    notes_read += 1;
+                    off_grid += off(e.tick) as usize;
+                    drums.push((grid(e.tick), key, velocity))
+                }
+                Kind::On { channel, key, velocity } => {
+                    notes_read += 1;
+                    off_grid += off(e.tick) as usize;
+                    if let Some(rung) = held.remove(&(channel, key)) {
+                        let i = part(&mut parts, channel);
+                        for (start, velocity) in rung {
+                            parts[i].notes.push(Placed { start: grid(start), end: grid(e.tick), key, velocity });
+                        }
+                    }
+                    open.entry((channel, key)).or_default().push_back((e.tick, velocity))
+                }
                 Kind::Off { channel, key } if channel != 9 => {
                     if let Some((start, velocity)) = open.get_mut(&(channel, key)).and_then(|v| v.pop_front()) {
-                        let i = part(&mut parts, channel);
-                        parts[i].notes.push(Placed { start: grid(start), end: grid(e.tick), key, velocity });
+                        if pedal[channel as usize & 15] {
+                            held.entry((channel, key)).or_default().push((start, velocity));
+                        } else {
+                            let i = part(&mut parts, channel);
+                            parts[i].notes.push(Placed { start: grid(start), end: grid(e.tick), key, velocity });
+                        }
                     }
                 }
+                Kind::Control { channel, control: 64, value } if channel != 9 => {
+                    let down = value >= 64;
+                    if pedal[channel as usize & 15] && !down {
+                        let released: Vec<(u8, u8)> = held.keys().filter(|k| k.0 == channel).copied().collect();
+                        for k in released {
+                            let i = part(&mut parts, channel);
+                            for (start, velocity) in held.remove(&k).unwrap_or_default() {
+                                pedalled += (grid(e.tick) > grid(start)) as usize;
+                                parts[i].notes.push(Placed { start: grid(start), end: grid(e.tick), key: k.1, velocity });
+                            }
+                        }
+                    }
+                    pedal[channel as usize & 15] = down;
+                }
+                Kind::Bend { channel } if channel != 9 => bends += 1,
                 Kind::Program { channel: 9, program } => {
                     drum_program.get_or_insert(program);
                 }
@@ -1031,17 +1115,29 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
                 _ => {}
             }
         }
-        // Notes still sounding when the track ends, end there.
-        for ((channel, k), starts) in open {
-            for (start, velocity) in starts {
-                let i = part(&mut parts, channel);
-                parts[i].notes.push(Placed { start: grid(start), end: grid(end), key: k, velocity });
-            }
+        // Notes still sounding (or held by the pedal) when the track ends, end there.
+        let rung = held.into_iter().flat_map(|((c, k), notes)| notes.into_iter().map(move |n| ((c, k), n)));
+        let open = open.into_iter().flat_map(|((c, k), notes)| notes.into_iter().map(move |n| ((c, k), n)));
+        for ((channel, k), (start, velocity)) in rung.chain(open) {
+            let i = part(&mut parts, channel);
+            parts[i].notes.push(Placed { start: grid(start), end: grid(end), key: k, velocity });
         }
     }
     parts.retain(|p| !p.notes.is_empty());
     if parts.is_empty() && drums.is_empty() {
         return Err("The MIDI file has no notes".into());
+    }
+    if parts.len() > MAX_PARTS {
+        return Err(format!("The MIDI file has {} parts (a track's notes on one channel); salt reads at most {}", parts.len(), MAX_PARTS));
+    }
+    if pedalled > 0 {
+        report.push(format!("The sustain pedal held {} notes on: they are written as long as they sound.", pedalled));
+    }
+    if bends > 0 {
+        report.push(format!("{} pitch bends left out (salt plays the notes unbent).", bends));
+    }
+    if off_grid > 0 {
+        report.push(format!("{} of {} notes moved to the nearest sixteenth (triplets, 32nds or played timing).", off_grid, notes_read));
     }
     for p in &mut parts {
         let (program, volume, pan) = channel_sound[p.channel as usize & 15];
@@ -1057,7 +1153,7 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
         let before = p.notes.len();
         p.notes.retain(|n| (12..=120).contains(&n.key));
         out_of_range += before - p.notes.len();
-        p.notes.sort_by_key(|n| (n.start, n.key));
+        p.notes.sort_by_key(|n| (n.start, n.key, n.end, n.velocity));
     }
     if out_of_range > 0 {
         report.push(format!("{} notes outside C0-C9 left out (salt's range).", out_of_range));
@@ -1066,20 +1162,21 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
     meters.sort_by_key(|m| m.0);
 
     // Names: the track's name, or the sound's.
-    let mut taken: Vec<String> = Vec::new();
-    let per_track = |t: usize| parts.iter().filter(|p| p.track == t).count();
+    let mut taken = Names::default();
+    let mut per_track: HashMap<usize, usize> = HashMap::new();
+    for p in &parts {
+        *per_track.entry(p.track).or_default() += 1;
+    }
     let names: Vec<String> = parts
         .iter()
         .map(|p| {
             let sound = GM[p.program.unwrap_or(0) as usize & 127];
             let wanted = match &p.track_name {
-                Some(n) if per_track(p.track) == 1 => n.clone(),
+                Some(n) if per_track[&p.track] == 1 => n.clone(),
                 Some(n) => format!("{} {}", n, sound),
                 None => sound.to_string(),
             };
-            let name = identifier(&wanted, &taken);
-            taken.push(name.clone());
-            name
+            identifier(&wanted, &mut taken)
         })
         .collect();
     for (p, n) in parts.iter_mut().zip(names) {
@@ -1093,21 +1190,46 @@ pub fn to_salt(bytes: &[u8], title: &str) -> Result<Imported, String> {
     let mut bars: Vec<(i64, i64, (u8, u8), f64)> = Vec::new();
     let mut at = 0i64;
     let mut odd_meter = false;
+    let mut seconds = 0.0;
     while at < last || bars.is_empty() {
         if bars.len() >= MAX_BARS {
             return Err(format!("The MIDI file is longer than {} bars, more than salt reads", MAX_BARS));
         }
         let (mut n, mut d) = meter_at(at);
-        if !(1..=16).contains(&d) || (n as i64 * 16) % d as i64 != 0 {
+        // Salt writes N/M with N up to 32; a bar here is whole sixteenths.
+        if !(1..=16).contains(&d) || n > 32 || (n as i64 * 16) % d as i64 != 0 {
             odd_meter = true;
             (n, d) = (4, 4);
         }
         let length = n as i64 * 16 / d as i64;
-        bars.push((at, length, (n, d), (tempo_at(at) * 100.0).round() / 100.0));
+        let bpm = (tempo_at(at) * 100.0).round() / 100.0;
+        let bar_seconds = length as f64 / 4.0 * 60.0 / bpm;
+        if !bars.is_empty() && seconds + bar_seconds > crate::driver::MAX_SONG_SECONDS {
+            report.push(format!(
+                "The MIDI file plays longer than salt's limit of {:.0} minutes: it stops after bar {}.",
+                crate::driver::MAX_SONG_SECONDS / 60.0,
+                bars.len()
+            ));
+            break;
+        }
+        seconds += bar_seconds;
+        bars.push((at, length, (n, d), bpm));
         at += length;
     }
     if odd_meter {
-        report.push("A time signature salt cannot write on a sixteenth grid was read as 4/4.".into());
+        report.push("A time signature salt cannot write (over 32 beats, or not whole sixteenths) was read as 4/4.".into());
+    }
+    // Salt changes tempo where a section starts, at a bar line.
+    let mut moved = 0;
+    let mut before = 120.0;
+    for &(when, bpm) in &tempos {
+        if (bpm - before).abs() > 0.005 && bars.binary_search_by_key(&when, |b| b.0).is_err() && when < at {
+            moved += 1;
+        }
+        before = bpm;
+    }
+    if moved > 0 {
+        report.push(format!("{} tempo changes in the middle of a bar start at the next bar line instead.", moved));
     }
 
     // Sections: every 8 bars, and where the tempo or meter changes.
@@ -1399,10 +1521,10 @@ mod tests {
     #[test]
     fn test_a_song_goes_to_midi_and_back() {
         let source = "bpm 96\nkey G minor\n\
-            phrase tune = q.G4 eA4 qBb4 qD5 | hC5 & Eb5 h_ |\n\
+            phrase theme = q.G4 eA4 qBb4 qD5 | hC5 & Eb5 h_ |\n\
             phrase low = hG2 qG2 qD2 | wG1 |\n\
             phrase long = q.D5 ~ hD5 eC5 | wBb4 |\n\
-            section a\n  piano tune*4\n  bass low*4\n  kick \"x...x...|x.x.x...\"\n  snare \"....X...|....o...\"\nend_section\n\
+            section a\n  piano theme*4\n  bass low*4\n  kick \"x...x...|x.x.x...\"\n  snare \"....X...|....o...\"\nend_section\n\
             section b\n  strings long*4\nend_section\n\
             play a, b, a\n";
         let song = compile(source);
@@ -1499,7 +1621,12 @@ mod tests {
     fn test_odd_and_hostile_files() {
         // A note held for a quarter of a billion ticks at one tick a beat: refused, not read.
         let long = smf(&[&[(0, &[0x90, 60, 90]), (0x0FFF_FFFF, &[0x80, 60, 0])]], 1);
-        assert!(to_salt(&long, "x").err().is_some_and(|e| e.contains("bars")));
+        assert!(to_salt(&long, "x").is_ok_and(|r| r.report.contains("stops after bar 900")));
+        let fast = smf(
+            &[&[(0, &meta(0x51, &[0, 0, 1])), (0, &meta(0x58, &[1, 4, 24, 8])), (0, &[0x90, 60, 90]), (0x0FFF_FFFF, &[0x80, 60, 0])]],
+            1,
+        );
+        assert!(to_salt(&fast, "x").err().is_some_and(|e| e.contains("bars")));
 
         // The program set in another track than the notes (the channel's), a tempo far
         // too fast, and part names that are salt's own words.
@@ -1515,8 +1642,8 @@ mod tests {
         let read = to_salt(&file, "x").unwrap();
         let s = &read.salt;
         assert!(s.contains("bpm 1000\n"), "{}", s);
-        assert!(s.contains("instrument loop_part = ") && s.contains("#0:73\" or flute"), "{}", s);
-        assert!(s.contains("instrument if_part = ") && s.contains("instrument tempo_part = "), "{}", s);
+        assert!(s.contains("instrument part_loop = ") && s.contains("#0:73\" or flute"), "{}", s);
+        assert!(s.contains("instrument part_if = ") && s.contains("instrument part_tempo = "), "{}", s);
         assert_eq!(notes_of(&compile(s).song), vec![(0, 4, 60), (0, 4, 64), (0, 4, 67)], "{}", s);
 
         // A line that stops early in a section, and a silent section: the rests that fill
@@ -1529,6 +1656,128 @@ mod tests {
         let song = compile(s);
         let notes = notes_of(&song.song);
         assert_eq!(notes, vec![(0, 4, 60), (256, 128, 62)], "{}", s);
+    }
+
+    #[test]
+    fn test_imported_files_compile() {
+        // Track names that read as notes, a volume over 127 (damaged), a meter salt cannot
+        // write, and a song longer than salt's 30 minutes.
+        let tracks: Vec<Vec<(u32, Vec<u8>)>> = ["E-Piano", "S-Bass", "H.Organ", "e1", "E", "Q"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| vec![(0, meta(0x03, name.as_bytes())), (0, vec![0x90, 60 + i as u8, 90]), (96, vec![0x80, 60 + i as u8, 0])])
+            .collect();
+        let tracks: Vec<Vec<(u32, &[u8])>> = tracks.iter().map(|t| t.iter().map(|(d, b)| (*d, b.as_slice())).collect()).collect();
+        let refs: Vec<&[(u32, &[u8])]> = tracks.iter().map(|t| t.as_slice()).collect();
+        let read = to_salt(&smf(&refs, 96), "x").unwrap();
+        assert!(read.salt.contains("instrument part_e_piano = "), "{}", read.salt);
+        compile(&read.salt);
+
+        let loud = smf(&[&[(0, &[0xB0, 7, 0xC8]), (0, &[0x90, 60, 90]), (96, &[0x80, 60, 0])]], 96);
+        assert!(to_salt(&loud, "x").err().is_some_and(|e| e.contains("damaged")));
+
+        let wide = smf(&[&[(0, &meta(0x58, &[51, 2, 24, 8])), (0, &[0x90, 60, 90]), (96, &[0x80, 60, 0])]], 96);
+        let read = to_salt(&wide, "x").unwrap();
+        assert!(read.report.contains("read as 4/4"), "{}", read.report);
+        compile(&read.salt);
+
+        // 10 bpm, a note 400 beats in: 40 minutes.
+        let long = smf(
+            &[&[
+                (0, &meta(0x51, &[0x5B, 0x8D, 0x80])),
+                (0, &[0x90, 60, 90]),
+                (96, &[0x80, 60, 0]),
+                (96 * 400, &[0x90, 62, 90]),
+                (96, &[0x80, 62, 0]),
+            ]],
+            96,
+        );
+        let read = to_salt(&long, "x").unwrap();
+        assert!(read.report.contains("stops after bar"), "{}", read.report);
+        compile(&read.salt);
+    }
+
+    #[test]
+    fn test_many_tracks_read_quickly_and_have_a_limit() {
+        // Each track sets a program on 15 channels (2,000 such tracks took seconds, and
+        // 8,000 a minute): a part for each, kept only where it plays notes.
+        let programs: Vec<(u32, Vec<u8>)> = (0..16u8).filter(|c| *c != 9).map(|c| (0, vec![0xC0 | c, 1])).collect();
+        let track: Vec<(u32, &[u8])> = programs.iter().map(|(d, b)| (*d, b.as_slice())).collect();
+        let notes: Vec<(u32, &[u8])> = vec![(0, &[0x90, 60, 100]), (10, &[0x80, 60, 0])];
+        let mut tracks = vec![track.as_slice(); MAX_TRACKS - 1];
+        tracks.push(notes.as_slice());
+        let started = std::time::Instant::now();
+        let read = to_salt(&smf(&tracks, 96), "x").unwrap();
+        assert!(started.elapsed().as_secs_f64() < 5.0, "{:?}", started.elapsed());
+        assert_eq!(read.salt.matches("\ninstrument ").count(), 1, "parts without notes are left out");
+        let too_many = smf(&vec![track.as_slice(); MAX_TRACKS + 1], 96);
+        assert!(to_salt(&too_many, "x").err().is_some_and(|e| e.contains("more than 256 tracks")));
+        // Every track's notes on its own channel: one part each, and a limit.
+        let parts: Vec<Vec<(u32, Vec<u8>)>> =
+            (0..MAX_PARTS + 1).map(|i| vec![(0, vec![0x90 | (i % 9) as u8, 60, 90]), (96, vec![0x80 | (i % 9) as u8, 60, 0])]).collect();
+        let parts: Vec<Vec<(u32, &[u8])>> = parts.iter().map(|t| t.iter().map(|(d, b)| (*d, b.as_slice())).collect()).collect();
+        let refs: Vec<&[(u32, &[u8])]> = parts.iter().map(|t| t.as_slice()).collect();
+        assert!(to_salt(&smf(&refs, 96), "x").err().is_some_and(|e| e.contains("at most 128")));
+        assert!(to_salt(&smf(&refs[..MAX_PARTS], 96), "x").is_ok());
+    }
+
+    #[test]
+    fn test_pedal_bends_and_timing_are_reported() {
+        // Pedal down, C4 for a beat, pedal up on beat 4: C4 sounds 3 beats. A bend, a
+        // tempo change on beat 3, and a triplet note.
+        let file = smf(
+            &[&[
+                (0, &[0xB0, 64, 127]),
+                (0, &[0x90, 60, 90]),
+                (96, &[0x80, 60, 0]),
+                (0, &[0xE0, 0, 0x50]),
+                (96, &meta(0x51, &[0x0F, 0x42, 0x40])),
+                (96, &[0xB0, 64, 0]),
+                (32, &[0x90, 64, 90]),
+                (32, &[0x80, 64, 0]),
+            ]],
+            96,
+        );
+        let read = to_salt(&file, "x").unwrap();
+        let r = &read.report;
+        assert!(r.contains("sustain pedal held 1 notes"), "{}", r);
+        assert!(r.contains("1 pitch bends"), "{}", r);
+        assert!(r.contains("1 tempo changes in the middle of a bar"), "{}", r);
+        assert!(r.contains("1 of 2 notes moved to the nearest sixteenth"), "{}", r);
+        let notes = notes_of(&compile(&read.salt).song);
+        assert_eq!(notes[0], (0, 12, 60), "{}", read.salt);
+    }
+
+    #[test]
+    fn test_a_note_struck_again_keeps_its_length() {
+        // A whole C4 with another C4 struck on beat 2: on, on, off, off would pair up
+        // first in, first out and change both lengths.
+        let song = compile(
+            "section a
+  piano wC4 |
+  piano q_ qC4 h_ |
+end_section
+play a
+",
+        );
+        let (bytes, _) = to_midi(&song.song, "x");
+        let back = to_salt(&bytes, "x").unwrap();
+        assert_eq!(notes_of(&compile(&back.salt).song), vec![(0, 4, 60), (4, 12, 60)], "{}", back.salt);
+    }
+
+    #[test]
+    fn test_the_declared_key_goes_into_the_file() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/songs/chiptune_megabolt_stage.slt");
+        let song = compile(&std::fs::read_to_string(path).unwrap());
+        let (bytes, _) = to_midi(&song.song, "x");
+        let first = read(&bytes).unwrap().tracks[0].iter().find_map(|e| match e.kind {
+            Kind::Key(f, m) => Some((f, m)),
+            _ => None,
+        });
+        assert_eq!(first, Some((1, true)), "E minor");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/songs/jazz_late_train.slt");
+        let (bytes, _) = to_midi(&compile(&std::fs::read_to_string(path).unwrap()).song, "x");
+        assert!(to_salt(&bytes, "x").unwrap().salt.contains("key F major"));
     }
 
     #[test]
@@ -1553,9 +1802,20 @@ mod tests {
 
     #[test]
     fn test_names_are_identifiers() {
-        assert_eq!(identifier("Sweet Mys", &[]), "sweet_mys");
-        assert_eq!(identifier("Kick", &[]), "kick_part");
-        assert_eq!(identifier("8-bit", &[]), "part_8_bit");
-        assert_eq!(identifier("piano", &["piano".to_string()]), "piano_2");
+        let mut names = Names::default();
+        assert_eq!(identifier("Sweet Mys", &mut names), "sweet_mys");
+        assert_eq!(identifier("Kick", &mut names), "part_kick");
+        assert_eq!(identifier("8-bit", &mut names), "part_8_bit");
+        assert_eq!(identifier("piano", &mut names), "piano");
+        assert_eq!(identifier("piano", &mut names), "piano_2");
+        assert_eq!(identifier("Piano", &mut names), "piano_3");
+        // Names that read as notes (`E-Piano` is E then `-Piano`) get a word in front.
+        for (track, want) in
+            [("E-Piano", "part_e_piano"), ("S-Bass", "part_s_bass"), ("H.Organ", "part_h_organ"), ("e1", "part_e1"), ("Q", "part_q")]
+        {
+            let name = identifier(track, &mut names);
+            assert_eq!(name, want);
+            assert!(crate::parser::free_name(&name), "{}", name);
+        }
     }
 }

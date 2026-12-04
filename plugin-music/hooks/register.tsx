@@ -173,6 +173,64 @@ const WORK: Record<Kind, { run: Move; ok?: Move; fail?: Move }> = {
 // A message about the music itself: ask for a brief right away, it may name a style.
 const ABOUT_MUSIC = /\b(music|song|songs|tune|tunes|playlist|genre|lo-?fi|jazz|ambient|chiptune|orchestral|synthwave|rock|metal|pop|hip-?hop|house|techno|classical|folk|country|blues|funk|reggae)\b/i
 
+// What salt's mood player puts in every answer, so the mod knows it reached that and not
+// another program on the port.
+const MARKER = 'salt-mood'
+const FOREIGN = 'Something else answers on 127.0.0.1:7879, not the salt mood player. Stop it and try /music again.'
+// The last answer came from something that is not the salt mood player.
+let foreign = false
+
+/**
+ * The player's answer as a PlayerState, or undefined when it is not one: anything without the
+ * marker is not the salt mood player. Missing or odd fields get plain defaults, so nothing that
+ * draws the state can trip over them.
+ */
+function asState(text: string): PlayerState | undefined {
+  let v: unknown
+  try {
+    v = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined
+  const o = v as Record<string, unknown>
+  const song = o.song as Record<string, unknown> | null | undefined
+  // salt 1.4 and 1.5 answer without the marker: known by their version and moods.
+  const older = o.player === undefined && typeof o.version === 'string' && /^1\.[45]\.\d+$/.test(o.version) && Array.isArray(o.moods)
+  if ((o.player !== MARKER && !older) || !song || typeof song !== 'object' || typeof song.title !== 'string') return undefined
+  const str = (x: unknown, d = '') => (typeof x === 'string' ? x : d)
+  const num = (x: unknown, d: number) => (typeof x === 'number' && Number.isFinite(x) ? x : d)
+  const bool = (x: unknown) => x === true
+  return {
+    playing: bool(o.playing),
+    mood: str(o.mood, 'focus'),
+    intensity: num(o.intensity, 1),
+    volume: num(o.volume, 0.7),
+    reason: str(o.reason),
+    resting: bool(o.resting),
+    keep: bool(o.keep),
+    bar: num(o.bar, 0),
+    moods: Array.isArray(o.moods) ? o.moods.filter((m): m is string => typeof m === 'string') : [],
+    song: { number: num(song.number, 0), title: song.title.slice(0, 200), style: str(song.style).slice(0, 200), summary: str(song.summary).slice(0, 400) },
+    saved: typeof o.saved === 'string' ? o.saved : null,
+    next: typeof o.next === 'string' ? o.next : null,
+    style: str(o.style),
+    version: str(o.version, '?').slice(0, 40),
+  }
+}
+
+/** A salt-lang to start the player with: a full path to a program called salt-lang. */
+function saltPath(path: string): boolean {
+  const absolute = path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)
+  const name = path.split(/[\\/]/).pop() ?? ''
+  return absolute && (name === 'salt-lang' || name === 'salt-lang.exe') && !/[\0\n\r]/.test(path)
+}
+
+/** A saved song the pane may show in Finder: a full path to a .slt file. */
+function revealable(path: string): boolean {
+  return path.startsWith('/') && path.endsWith('.slt') && !/[\0\n\r]/.test(path)
+}
+
 async function call(
   $: Api,
   path: string,
@@ -184,8 +242,9 @@ async function call(
     .join('&')
   const url = `${BASE}${path}${q ? `?${q}` : ''}`
   try {
+    // X-Salt on every request, the polls too: only those keep the player alive.
     const res = path === '/api/state'
-      ? await $.http.fetch(url, { timeoutMs: 1500 })
+      ? await $.http.fetch(url, { headers: { 'X-Salt': '1' }, timeoutMs: 1500 })
       : await $.http.fetch(url, {
           method: 'POST',
           headers: body === undefined ? { 'X-Salt': '1' } : { 'X-Salt': '1', 'Content-Type': 'application/json' },
@@ -193,10 +252,15 @@ async function call(
           timeoutMs: 1500,
         })
     if (!res.ok) {
-      await update($, link, l => ({ ...l, message: res.text.slice(0, 200) }))
+      await update($, link, l => ({ ...l, message: String(res.text ?? '').slice(0, 200) }))
       return undefined
     }
-    const state = JSON.parse(res.text) as PlayerState
+    const state = asState(res.text)
+    foreign = !state
+    if (!state) {
+      await update($, link, l => ({ ...l, message: FOREIGN }))
+      return undefined
+    }
     const before = await read($, player)
     if (state.song && before?.song?.title !== state.song.title) {
       heard.push(`${state.song.title} (${state.song.style}, ${state.song.summary})`)
@@ -214,11 +278,19 @@ const enabled = ($: Api): Promise<boolean> => $.store.get('enabled').then(v => v
 
 /** Reaches the player, starting it when it is not running. */
 async function connect($: Api): Promise<boolean> {
+  foreign = false
   if (await call($, '/api/state')) return true
+  // Another program has the port: starting the player would only fail to listen.
+  if (foreign) {
+    await update($, link, () => ({ status: 'error', message: FOREIGN }))
+    return false
+  }
   const current = await read($, link)
   if (current.status === 'starting') return false
   await update($, link, () => ({ status: 'starting', message: 'Starting the salt mood player...' }))
-  const own = (await $.store.get('salt')) as string | undefined
+  // Only a full path to a salt-lang (an older version of this mod stored any path).
+  const stored = await $.store.get('salt')
+  const own = typeof stored === 'string' && saltPath(stored) ? stored : undefined
   const style = ((await $.store.get('style')) as string | undefined) ?? ''
   const volume = Number((await $.store.get('volume')) ?? 0.7)
   // Find a salt-lang that has the mood player and start it on its own, so it outlives a reload
@@ -257,6 +329,11 @@ async function connect($: Api): Promise<boolean> {
   for (let i = 0; i < 60; i++) {
     await $.clock.sleep(1000)
     if (await call($, '/api/state')) return true
+    if (foreign) break
+  }
+  if (foreign) {
+    await update($, link, () => ({ status: 'error', message: FOREIGN }))
+    return false
   }
   await update($, link, () => ({ status: 'error', message: 'The mood player started but does not answer on port 7879.' }))
   return false
@@ -373,7 +450,7 @@ async function pause($: Api) {
 /** Skips to a different kind of song; in the same style when the listener chose one. */
 async function nextSong($: Api) {
   const s = await read($, player)
-  if (s) {
+  if (s?.song) {
     skipped.push(`${s.song.title} (${s.song.style}, ${s.song.summary})`)
     if (skipped.length > 4) skipped.shift()
   }
@@ -385,16 +462,21 @@ async function nextSong($: Api) {
 async function save($: Api): Promise<string> {
   const s = await call($, '/api/save')
   const text = s?.saved
-    ? `Saved "${s.song.title}" as a salt song (a text file you can read, edit and play) at ${s.saved}. ` +
+    ? `Saved "${s.song?.title ?? 'the song'}" as a salt song (a text file you can read, edit and play) at ${s.saved}. ` +
       `Play it again with: salt-lang mood "${s.saved}"`
     : (await read($, link)).message || 'Could not save the song.'
   $.ui.toast(text, { timeoutMs: 10_000 })
   return text
 }
 
-/** Shows a saved song in Finder (or opens its folder elsewhere). */
+/** Shows a saved song in Finder (or opens its folder elsewhere): only a full path to a .slt file. */
 async function reveal($: Api, path: string) {
-  const argv = ['/bin/sh', '-c', 'if command -v open >/dev/null; then open -R "$1"; else xdg-open "$(dirname "$1")"; fi', 'sh', path]
+  if (!revealable(path)) {
+    $.ui.toast(`salt music shows only a saved song (a full path to a .slt file), not ${JSON.stringify(path.slice(0, 200))}.`, { timeoutMs: 10_000 })
+    return
+  }
+  // xdg-open takes no `--`; the path starts with / so it cannot pass for an option.
+  const argv = ['/bin/sh', '-c', 'if command -v open >/dev/null; then open -R -- "$1"; else xdg-open "$(dirname -- "$1")"; fi', 'sh', path]
   await $.process.run(argv, { timeoutMs: 5000 }).catch(() => undefined)
 }
 
@@ -456,7 +538,7 @@ function activity(what: string): string {
 function summary(s: PlayerState | null, l: Link): string {
   if (l.status === 'error') return `salt music: ${l.message}`
   if (!s) return 'salt music: off.'
-  return `salt music: ${s.playing ? `playing "${s.song.title}" (${s.song.style}, ${s.song.summary})` : 'paused'}` +
+  return `salt music: ${s.playing ? `playing "${s.song?.title ?? ''}" (${s.song?.style ?? ''}, ${s.song?.summary ?? ''})` : 'paused'}` +
     `${s.keep ? ', keeping this song' : ''}${s.saved ? `, saved at ${s.saved}` : ''}.`
 }
 
@@ -549,10 +631,22 @@ export const register: Register = on => {
         await volume($, (s?.volume ?? 0.7) + (word === 'louder' ? 0.1 : -0.1))
         break
       }
-      case 'volume':
-        await volume($, Number(arg) / (Number(arg) > 2 ? 100 : 1))
+      case 'volume': {
+        // A number: 0 to 1.5, or a percent (70). Nothing, or a word, changes nothing.
+        const value = Number(arg)
+        if (!arg.trim() || !Number.isFinite(value) || value < 0) {
+          return { text: 'salt music: /music volume takes a number from 0 to 1.5, or a percent like 70.' }
+        }
+        await volume($, value / (value > 2 ? 100 : 1))
         break
+      }
       case 'salt':
+        if (arg && !saltPath(arg)) {
+          return {
+            text: 'salt music: give the full path to a salt-lang program, like /Users/you/.cargo/bin/salt-lang ' +
+              '(or /music salt with nothing after it for the salt-lang on the PATH).',
+          }
+        }
         await $.store.set('salt', arg)
         return { text: `salt music will start the player with ${arg || 'salt-lang from the PATH'}.` }
       default:
@@ -745,9 +839,10 @@ export const register: Register = on => {
       )
     }
     const what = await read($, doing)
+    const title = s.song?.title ?? ''
     const line = s.playing
-      ? `♪ ${s.song.title} · ${s.resting ? (what === 'error' || what === 'stopped' ? activity(what) : 'winding down') : what ? activity(what) : s.song.style}`
-      : `♪ ${s.song.title} · paused`
+      ? `♪ ${title} · ${s.resting ? (what === 'error' || what === 'stopped' ? activity(what) : 'winding down') : what ? activity(what) : s.song?.style ?? ''}`
+      : `♪ ${title} · paused`
 
     return (
       <Box flexDirection="row" gap={1} alignItems="center">
@@ -795,8 +890,8 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" gap={1} padding={1}>
         <Box flexDirection="column">
-          <Text bold>{`♪ ${s.song.title}`}</Text>
-          <Text dimColor>{`${s.song.style} · ${s.song.summary}`}</Text>
+          <Text bold>{`♪ ${s.song?.title ?? ''}`}</Text>
+          <Text dimColor>{`${s.song?.style ?? ''} · ${s.song?.summary ?? ''}`}</Text>
           <Text dimColor>{status}</Text>
           {s.next ? <Text dimColor>{`Writing the next song: ${s.next}`}</Text> : null}
         </Box>
@@ -820,11 +915,13 @@ export const register: Register = on => {
           <Box flexDirection="column">
             <Text dimColor>{`Saved at ${s.saved}`}</Text>
             <Text dimColor>{`A salt song: a text file you can read, edit and play again with salt-lang mood "${s.saved}".`}</Text>
-            <Box flexDirection="row" gap={1}>
-              <Button key="reveal" dimColor onPress={() => reveal($, s.saved!)}>
-                Show in Finder
-              </Button>
-            </Box>
+            {revealable(s.saved) ? (
+              <Box flexDirection="row" gap={1}>
+                <Button key="reveal" dimColor onPress={() => reveal($, s.saved!)}>
+                  Show in Finder
+                </Button>
+              </Box>
+            ) : null}
           </Box>
         ) : null}
         <Text dimColor>

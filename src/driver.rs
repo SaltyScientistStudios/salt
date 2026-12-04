@@ -94,7 +94,8 @@ pub fn compile_with(source: &str, base_dir: Option<PathBuf>, echo: bool, file: O
                 .with_suggestion("Use fewer repeats (loop N, play name*N)".to_string()),
         );
     }
-    let work = synth_work(&song);
+    // A song over the length limit is refused already: no need to weigh its synths.
+    let work = if length > MAX_SONG_SECONDS { 0.0 } else { synth_work(&song) };
     if work > MAX_SYNTH_VOICE_SECONDS {
         runtime.push(
             Error::new(1, format!("The synth patches would play {:.0} voice-seconds; the limit is {:.0}", work, MAX_SYNTH_VOICE_SECONDS))
@@ -107,9 +108,10 @@ pub fn compile_with(source: &str, base_dir: Option<PathBuf>, echo: bool, file: O
     let mut reporter = ErrorReporter::new(source);
     reporter.set_file(file);
     let errors = reporter.render(&runtime);
+    let parents: std::collections::HashSet<&str> = song.sections.values().filter_map(|s| s.parent.as_deref()).collect();
     for name in &song.section_order {
         let section = &song.sections[name];
-        let has_children = song.sections.values().any(|s| s.parent.as_deref() == Some(name.as_str()));
+        let has_children = parents.contains(name.as_str());
         if section.parent.is_none() && section.instrument_events.is_empty() && section.notes.is_empty() && !has_children {
             warnings.push(format!("Section '{}' is empty, so it plays a bar of silence", name));
         }
@@ -118,6 +120,11 @@ pub fn compile_with(source: &str, base_dir: Option<PathBuf>, echo: bool, file: O
     Compiled { song, errors, warnings, output: std::mem::take(&mut vm.output), pitches: std::mem::take(&mut vm.pitch_origins), brief }
 }
 
+/// The most instrument lines in a section [`arrangement_notes`] compares pair by pair.
+const MAX_COMPARED_LINES: usize = 64;
+/// The most steps [`arrangement_notes`] walks to compare lines' registers.
+const MAX_COMPARE_WORK: usize = 50_000_000;
+
 /// Notes on the arrangement, to keep room in the mix: too many parts at
 /// once, parts crowding the bass or the same register, melodies that never
 /// rest, and sections that all use the same instruments. Advice, not errors.
@@ -125,11 +132,14 @@ pub fn arrangement_notes(song: &MusicEngine) -> Vec<String> {
     let mut notes: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut instrument_sets: Vec<Vec<String>> = Vec::new();
-    for name in song.arrangement() {
+    let once = song.arrangement_once();
+    let layouts = song.layouts(&once);
+    for name in &once {
         if !seen.insert(name.clone()) {
             continue;
         }
-        let Some((members, beats)) = song.group(&name) else { continue };
+        let Some(layout) = layouts.get(name.as_str()) else { continue };
+        let (members, beats) = (&layout.members, layout.bars as f64 * layout.beats_per_bar);
         if beats <= 0.0 {
             continue;
         }
@@ -150,30 +160,84 @@ pub fn arrangement_notes(song: &MusicEngine) -> Vec<String> {
         set.dedup();
         instrument_sets.push(set);
 
-        // Sample the section every eighth note.
+        // Sample the section every eighth note: a note sounds at step k when it
+        // covers the time k * 0.5 + 0.01 (in beats).
         let steps = (beats * 2.0).ceil() as usize;
-        let sounding =
-            |ns: &Vec<(f64, f64, f64)>, t: f64| ns.iter().filter(|(a, b, _)| *a <= t && t < *b).map(|(_, _, m)| *m).collect::<Vec<f64>>();
-        let mut crowded = 0;
-        let mut muddy = 0;
-        let mut busiest = 0;
-        let mut low_parts: Vec<String> = Vec::new();
-        for k in 0..steps {
-            let t = k as f64 * 0.5 + 0.01;
-            let active: Vec<(&String, Vec<f64>)> =
-                lines.iter().map(|(l, ns)| (l, sounding(ns, t))).filter(|(_, m)| !m.is_empty()).collect();
-            busiest = busiest.max(active.len());
-            if active.len() >= 6 {
-                crowded += 1;
+        let step_time = |k: usize| k as f64 * 0.5 + 0.01;
+        // The first step at or after time x.
+        let first_step = |x: f64| -> usize {
+            let guess = ((x - 0.01) / 0.5).ceil();
+            let mut k = if guess >= steps as f64 { steps } else { guess.max(0.0) as usize };
+            while k > 0 && step_time(k - 1) >= x {
+                k -= 1;
             }
-            let low: Vec<&String> = active.iter().filter(|(_, m)| m.iter().any(|x| *x < 48.0)).map(|(l, _)| *l).collect();
-            if low.len() >= 2 {
-                muddy += 1;
-                for l in low {
-                    if !low_parts.contains(l) {
-                        low_parts.push(l.clone());
-                    }
+            while k < steps && step_time(k) < x {
+                k += 1;
+            }
+            k
+        };
+        // The steps each note sounds at, per line, in the notes' order.
+        let ranges: Vec<Vec<(usize, usize, f64)>> = lines
+            .iter()
+            .map(|(_, ns)| {
+                ns.iter()
+                    .filter(|(a, b, _)| !a.is_nan() && !b.is_nan())
+                    .map(|&(a, b, m)| (first_step(a), first_step(b), m))
+                    .filter(|(from, to, _)| from < to)
+                    .collect()
+            })
+            .collect();
+        // The stretches (merged) of steps where a line plays (any note, or a low one).
+        let spans = |rs: &[(usize, usize, f64)], low: bool| -> Vec<(usize, usize)> {
+            let mut parts: Vec<(usize, usize)> = rs.iter().filter(|r| !low || r.2 < 48.0).map(|r| (r.0, r.1)).collect();
+            parts.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (from, to) in parts {
+                match merged.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => merged.push((from, to)),
                 }
+            }
+            merged
+        };
+        // How many lines play (and play low) at each step.
+        let count = |all: &[Vec<(usize, usize)>]| -> Vec<usize> {
+            let mut change = vec![0isize; steps + 1];
+            for (from, to) in all.iter().flatten() {
+                change[*from] += 1;
+                change[*to] -= 1;
+            }
+            let mut running = 0isize;
+            change[..steps]
+                .iter()
+                .map(|c| {
+                    running += c;
+                    running as usize
+                })
+                .collect()
+        };
+        let playing: Vec<Vec<(usize, usize)>> = ranges.iter().map(|rs| spans(rs, false)).collect();
+        let playing_low: Vec<Vec<(usize, usize)>> = ranges.iter().map(|rs| spans(rs, true)).collect();
+        let active = count(&playing);
+        let low = count(&playing_low);
+        let busiest = active.iter().copied().max().unwrap_or(0);
+        let crowded = active.iter().filter(|&&n| n >= 6).count();
+        let muddy = low.iter().filter(|&&n| n >= 2).count();
+        // The low lines, in the order they first play low alongside another.
+        let mut next_muddy = vec![steps; steps + 1];
+        for k in (0..steps).rev() {
+            next_muddy[k] = if low[k] >= 2 { k } else { next_muddy[k + 1] };
+        }
+        let mut first_muddy: Vec<(usize, usize)> = playing_low
+            .iter()
+            .enumerate()
+            .filter_map(|(i, parts)| parts.iter().map(|&(from, to)| (next_muddy[from], to)).find(|&(k, to)| k < to).map(|(k, _)| (k, i)))
+            .collect();
+        first_muddy.sort_unstable();
+        let mut low_parts: Vec<String> = Vec::new();
+        for (_, i) in first_muddy {
+            if !low_parts.contains(&lines[i].0) {
+                low_parts.push(lines[i].0.clone());
             }
         }
         if crowded * 2 > steps {
@@ -189,19 +253,36 @@ pub fn arrangement_notes(song: &MusicEngine) -> Vec<String> {
                 low_parts.join(" and ")
             ));
         }
-        // Two lines in the same register most of the time.
-        for i in 0..lines.len() {
-            for j in i + 1..lines.len() {
-                let (mut both, mut close) = (0, 0);
-                for k in 0..steps {
-                    let t = k as f64 * 0.5 + 0.01;
-                    let (a, b) = (sounding(&lines[i].1, t), sounding(&lines[j].1, t));
-                    if a.is_empty() || b.is_empty() {
-                        continue;
+        // Two lines in the same register most of the time. Pair by pair this is slow
+        // for a great many lines or notes: such a song goes without this advice.
+        let sounding_steps: usize = ranges.iter().flatten().map(|(from, to, _)| to - from).sum();
+        let pairs = lines.len() * lines.len().saturating_sub(1) / 2;
+        let compare = lines.len() <= MAX_COMPARED_LINES && sounding_steps.saturating_add(pairs * steps) <= MAX_COMPARE_WORK;
+        // Each line's mean pitch at each step it plays (None where it is silent).
+        let means: Vec<Vec<Option<f64>>> = if compare {
+            ranges
+                .iter()
+                .map(|rs| {
+                    let (mut sum, mut sounding) = (vec![0.0f64; steps], vec![0usize; steps]);
+                    for &(from, to, m) in rs {
+                        for k in from..to {
+                            sum[k] += m;
+                            sounding[k] += 1;
+                        }
                     }
+                    sum.iter().zip(&sounding).map(|(s, &n)| (n > 0).then(|| s / n as f64)).collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for i in 0..means.len() {
+            for j in i + 1..means.len() {
+                let (mut both, mut close) = (0, 0);
+                for (a, b) in means[i].iter().zip(&means[j]) {
+                    let (Some(a), Some(b)) = (a, b) else { continue };
                     both += 1;
-                    let mean = |v: &Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
-                    if (mean(&a) - mean(&b)).abs() < 3.0 {
+                    if (a - b).abs() < 3.0 {
                         close += 1;
                     }
                 }
@@ -214,11 +295,15 @@ pub fn arrangement_notes(song: &MusicEngine) -> Vec<String> {
             }
         }
         // A tune that never breathes: a high, moving line with no rest of a beat or more over 8+ bars.
-        let bars = beats / song.sections[&name].time_signature.0.max(1.0);
+        let bars = beats / song.sections[name].time_signature.0.max(1.0);
         // Only the tune itself must breathe: the highest line that is not
         // playing chords (accompaniment patterns may keep moving).
         let chordal = |ns: &Vec<(f64, f64, f64)>| {
-            let shared = ns.iter().filter(|(a, _, _)| ns.iter().filter(|(b, _, _)| (a - b).abs() < 1e-9).count() > 1).count();
+            // Notes that start with another: in start order, one starts with a neighbour.
+            let mut starts: Vec<f64> = ns.iter().map(|n| n.0).collect();
+            starts.sort_by(|a, b| a.total_cmp(b));
+            let near = |i: usize, j: Option<usize>| j.and_then(|j| starts.get(j)).is_some_and(|b| (starts[i] - b).abs() < 1e-9);
+            let shared = (0..starts.len()).filter(|&i| near(i, i.checked_sub(1)) || near(i, Some(i + 1))).count();
             shared * 10 > ns.len() * 3
         };
         let average = |ns: &Vec<(f64, f64, f64)>| ns.iter().map(|(_, _, m)| m).sum::<f64>() / ns.len() as f64;
@@ -262,19 +347,27 @@ pub const MAX_SYNTH_VOICE_SECONDS: f64 = 100_000.0;
 
 /// How much synth sound the song asks for, in voice-seconds (see [`MAX_SYNTH_VOICE_SECONDS`]).
 fn synth_work(song: &crate::music::MusicEngine) -> f64 {
-    let mut work = 0.0;
-    for name in song.arrangement() {
-        let Some(timing) = song.section_timing(&name) else { continue };
-        let seconds_per_beat = 60.0 / timing.bpm.max(1.0);
-        for member in song.section_members(&name) {
+    // Each section's work once, then counted every time it plays.
+    let once = song.arrangement_once();
+    let layouts = song.layouts(&once);
+    let mut per_section: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+    for (&name, layout) in &layouts {
+        let seconds_per_beat = 60.0 / layout.bpm.max(1.0);
+        let mut work = 0.0;
+        for member in &layout.members {
             for note in &member.notes {
                 let Some(patch) = &note.synth else { continue };
                 let voices: usize =
                     patch.oscillators.iter().map(|o| if o.shape == crate::synth::Shape::Noise { 1 } else { patch.unison }).sum();
                 let release = note.release.map_or(patch.envelope.release, |r| r as f64).min(10.0);
-                work += voices as f64 * (note.duration * seconds_per_beat + release) * timing.loops.max(1) as f64;
+                work += voices as f64 * (note.duration * seconds_per_beat + release) * layout.loops.max(1) as f64;
             }
         }
+        per_section.insert(name, work);
+    }
+    let mut work = 0.0;
+    for _ in 0..song.loop_amount.max(1) {
+        work += once.iter().filter_map(|name| per_section.get(name.as_str())).sum::<f64>();
     }
     work
 }
@@ -359,6 +452,60 @@ pub fn summary(song: &MusicEngine) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn errors_of(source: &str) -> Vec<String> {
+        compile_with(source, None, false, None, false).errors
+    }
+
+    #[test]
+    fn test_a_tempo_from_a_variable_is_checked_like_a_written_one() {
+        for (value, shown) in [("1e300", "Invalid BPM 1e300"), ("0", "Invalid BPM 0"), ("-5", "Invalid BPM -5")] {
+            for at in ["bpm s\nsection a\n", "section a\n  bpm s\n"] {
+                let errors = errors_of(&format!("var s = {}\n{}  piano wC4 |\nend\n", value, at));
+                assert!(errors.len() == 1 && errors[0].contains(shown), "{:?}", errors);
+            }
+        }
+        let song = compile_with("var s = 90\nbpm s\nsection a\n  piano wC4 |\nend\n", None, false, None, false);
+        assert!(song.ok() && song.song.bpm == 90.0);
+    }
+
+    #[test]
+    fn test_a_phrase_out_of_range_is_reported_where_it_is_used() {
+        let errors = errors_of("key C major\nphrase hook = q5 q8 h3 |\n\nsection a\n  flute octave 5 hook\n  piano octave 8 hook+9\nend\n");
+        assert!(!errors.is_empty());
+        for error in &errors {
+            assert!(error.contains("(in phrase 'hook')") && error.contains("line 6"), "{}", error);
+        }
+    }
+
+    #[test]
+    fn test_arrangement_advice_on_a_small_song() {
+        // Two low lines (muddy), two lines in one register, a tune that never rests.
+        let tune = "e5 e6 e7 e6 e5 e6 e7 e6 |".repeat(8);
+        let song = format!(
+            "scale C_major\nsection a\n  bass octave 2 {w}\n  strings octave 2 {w}\n  flute octave 5 {t}\n  organ octave 5 {t}\nend\n",
+            w = "w1 |".repeat(8),
+            t = tune
+        );
+        let compiled = compile_with(&song, None, false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        let advice = compiled.warnings.join("\n");
+        assert!(advice.contains("bass and strings play below C3"), "{}", advice);
+        assert!(advice.contains("flute and organ play in the same register"), "{}", advice);
+        assert!(advice.contains("never rests"), "{}", advice);
+    }
+
+    #[test]
+    fn test_arrangement_advice_stays_quick_with_many_lines() {
+        // 400 lines holding one long chord each: the pair-by-pair check is skipped.
+        let lines = "  piano octave 4 w1 & 3 & 5 |\n".repeat(400);
+        let song = format!("section a\n{}end\n", lines);
+        let started = std::time::Instant::now();
+        let compiled = compile_with(&song, None, false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        assert!(compiled.warnings.iter().any(|w| w.contains("400 instrument lines")), "{:?}", compiled.warnings);
+        assert!(started.elapsed().as_secs() < 20);
+    }
 
     #[test]
     fn test_renders_are_written_only_to_wav_files() {

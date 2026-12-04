@@ -11,7 +11,8 @@
  *
  * Functions returning int give 0 on success and -1 on failure (salt_music_last_error
  * then says why; mistakes in a song come with line numbers and a suggested fix),
- * except salt_music_is_ready, which answers 1 (ready) or 0 (not yet, or no such song).
+ * except salt_music_is_ready, which answers 1 (ready), 0 (not yet, or no such song)
+ * or -1 (rendering failed).
  *
  * Paths are real files on disk. Songs loaded as scripts (salt_music_load,
  * salt_music_load_file) carry their sample files into the game: use only samples whose
@@ -38,6 +39,7 @@ enum {
     SALT_SECTION_END = 3  /* when the playing section ends */
 };
 
+/* A player producing audio at sample_rate, from 8000 to 192000 Hz: NULL outside that. */
 SaltMusic *salt_music_new(uint32_t sample_rate);
 /* Free the player. No other call on it may be running or follow, salt_music_fill on the
  * audio thread included: stop the audio callback first. */
@@ -56,8 +58,10 @@ int salt_music_load_rendered(SaltMusic *music, const char *name, const char *dir
 int salt_music_load_streamed(SaltMusic *music, const char *name, const char *dir);
 /* Samples that played as silence because the disk fell behind (0 when all is well). */
 uint64_t salt_music_underruns(SaltMusic *music);
-/* 1 once the song has finished rendering and can play without delay, otherwise 0
- * (not an error code: salt_music_last_error is not set). */
+/* 1 once the song has finished rendering and can play without delay; 0 while it renders
+ * (or when there is no such song; salt_music_last_error is not set); -1 when rendering
+ * failed (a damaged sample file, say) and no earlier version is loaded: the song cannot
+ * play, salt_music_last_error says why, and loading it again tries again. */
 int salt_music_is_ready(SaltMusic *music, const char *song);
 /* Free a song's rendered audio (it fades out if playing). */
 void salt_music_unload(SaltMusic *music, const char *song);

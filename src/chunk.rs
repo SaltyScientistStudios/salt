@@ -116,11 +116,25 @@ pub struct Chunk {
     pub constants: Vec<f64>,
     pub strings: Vec<String>,
     lines: Vec<u64>,
+    /// More than 16 million constants were written: the song is too large to run.
+    pub too_large: bool,
+    /// Where each string is in `strings`, so interning stays quick in long songs.
+    string_index: std::collections::HashMap<String, usize>,
+    /// Code ranges written by a phrase's notes, with the phrase's name, in order.
+    phrase_uses: Vec<(usize, usize, String)>,
 }
 
 impl Chunk {
     pub fn new() -> Chunk {
-        Chunk { code: Vec::new(), constants: Vec::new(), strings: Vec::new(), lines: Vec::new() }
+        Chunk {
+            code: Vec::new(),
+            constants: Vec::new(),
+            strings: Vec::new(),
+            lines: Vec::new(),
+            too_large: false,
+            string_index: std::collections::HashMap::new(),
+            phrase_uses: Vec::new(),
+        }
     }
 
     // ---- low level -------------------------------------------------------
@@ -131,8 +145,13 @@ impl Chunk {
     pub fn free(&mut self) {
         self.code.clear();
         self.lines.clear();
+        self.phrase_uses.clear();
     }
     pub fn write(&mut self, byte: u8, line: u64) {
+        // Past the limit the song is refused anyway: stop growing.
+        if self.too_large {
+            return;
+        }
         self.code.push(byte);
         self.lines.push(line);
     }
@@ -140,20 +159,33 @@ impl Chunk {
         self.write(u8::from(op), line);
     }
     fn write_index(&mut self, index: usize, line: u64) {
-        assert!(index <= MAX_INDEX, "program too large: more than 16 million constants");
+        // Past the limit the program is wrong anyway: the parser reports it as an error.
+        let index = if index > MAX_INDEX {
+            self.too_large = true;
+            0
+        } else {
+            index
+        };
         self.write((index >> 16) as u8, line);
         self.write((index >> 8 & 0xff) as u8, line);
         self.write((index & 0xff) as u8, line);
     }
     fn push_constant(&mut self, value: f64) -> usize {
+        if self.too_large {
+            return 0;
+        }
         self.constants.push(value);
         self.constants.len() - 1
     }
     fn intern(&mut self, s: &str) -> usize {
-        if let Some(i) = self.strings.iter().position(|existing| existing == s) {
+        if let Some(&i) = self.string_index.get(s) {
             return i;
         }
+        if self.too_large {
+            return 0;
+        }
         self.strings.push(s.to_string());
+        self.string_index.insert(s.to_string(), self.strings.len() - 1);
         self.strings.len() - 1
     }
     /// Emit `op` followed by a single numeric constant operand.
@@ -174,7 +206,9 @@ impl Chunk {
     fn op_with_numbers(&mut self, op: OpCode, values: &[f64], line: u64) -> usize {
         self.write_opcode(op, line);
         let first = self.constants.len();
-        self.constants.extend_from_slice(values);
+        if !self.too_large {
+            self.constants.extend_from_slice(values);
+        }
         self.write_index(first, line);
         first
     }
@@ -188,6 +222,22 @@ impl Chunk {
     /// Read the operand starting at `offset`.
     pub fn read_index(&self, offset: usize) -> usize {
         ((self.code[offset] as usize) << 16) | ((self.code[offset + 1] as usize) << 8) | self.code[offset + 2] as usize
+    }
+    /// The code written from `offset` on is the notes of phrase `name`, used on source
+    /// line `line`: those bytes belong to that line, so the VM's messages point there.
+    pub fn mark_phrase_use(&mut self, offset: usize, line: u64, name: &str) {
+        if let Some(lines) = self.lines.get_mut(offset..) {
+            lines.fill(line);
+        }
+        if offset < self.code.len() {
+            self.phrase_uses.push((offset, self.code.len(), name.to_string()));
+        }
+    }
+    /// The phrase whose notes the byte at `offset` came from, if any.
+    pub fn phrase_at(&self, offset: usize) -> Option<&str> {
+        let k = self.phrase_uses.partition_point(|(start, _, _)| *start <= offset);
+        let (start, end, name) = self.phrase_uses.get(k.checked_sub(1)?)?;
+        (*start <= offset && offset < *end).then_some(name.as_str())
     }
     pub fn get_line(&self, offset: usize) -> u64 {
         self.lines.get(offset).copied().unwrap_or(0)
@@ -327,7 +377,9 @@ impl Chunk {
         let name = self.intern(instrument);
         self.write_index(name, line);
         let first = self.constants.len();
-        self.constants.extend_from_slice(&[beat, division.unwrap_or(-1.0), gain]);
+        if !self.too_large {
+            self.constants.extend_from_slice(&[beat, division.unwrap_or(-1.0), gain]);
+        }
         self.write_index(first, line);
         first
     }
@@ -618,6 +670,34 @@ impl From<OpCode> for u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_phrase_use_relabels_its_code() {
+        let mut chunk = Chunk::new();
+        chunk.add_constant(1.0, 1);
+        let start = chunk.get_code_length();
+        chunk.add_constant(2.0, 9);
+        chunk.add_constant(3.0, 9);
+        chunk.mark_phrase_use(start, 4, "riff");
+        chunk.add_constant(4.0, 5);
+        assert_eq!(chunk.get_line(0), 1);
+        assert_eq!((chunk.get_line(start), chunk.get_line(start + 4)), (4, 4));
+        assert_eq!(chunk.phrase_at(start + 4), Some("riff"));
+        assert_eq!(chunk.phrase_at(0), None);
+        assert_eq!(chunk.phrase_at(chunk.get_code_length() - 1), None);
+    }
+
+    #[test]
+    fn test_a_chunk_too_large_stops_growing() {
+        let mut chunk = Chunk::new();
+        chunk.add_string("a", 1);
+        chunk.too_large = true;
+        let size = chunk.get_code_length();
+        chunk.add_string("b", 1);
+        chunk.add_constant(1.0, 1);
+        assert_eq!(chunk.get_code_length(), size);
+        assert_eq!(chunk.strings.len(), 1);
+    }
 
     #[test]
     fn test_chunk_assignment() {

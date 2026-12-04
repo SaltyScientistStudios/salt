@@ -7,6 +7,10 @@
 #include <unistd.h>
 
 int main(void) {
+    if (salt_music_new(1000000) != NULL) {
+        fprintf(stderr, "a rate out of range should give NULL\n");
+        return 1;
+    }
     SaltMusic *music = salt_music_new(48000);
     const char *song =
         "bpm 100\n"
@@ -23,7 +27,12 @@ int main(void) {
         fprintf(stderr, "%s\n", salt_music_last_error(music));
         return 1;
     }
-    while (!salt_music_is_ready(music, "school")) usleep(1000);
+    int ready;
+    while ((ready = salt_music_is_ready(music, "school")) == 0) usleep(1000);
+    if (ready < 0) {
+        fprintf(stderr, "%s\n", salt_music_last_error(music));
+        return 1;
+    }
     salt_music_play(music, "school");
     salt_music_set_intensity(music, 1.0f, 1.0f);
 

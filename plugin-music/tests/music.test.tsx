@@ -20,15 +20,18 @@ const PANE = {
 function fakePlayer() {
   const heard: string[] = []
   const bodies: string[] = []
+  // Requests that came without the X-Salt header (they do not keep the player alive).
+  const bare: string[] = []
   const state = {
     playing: true, mood: 'focus', intensity: 1, volume: 0.7, reason: 'started', resting: false, keep: false, bar: 1,
     moods: ['focus', 'work', 'tension'],
     song: { number: 1, title: 'Paper Compiler', style: 'lofi', summary: 'D major, 80 bpm, rhodes and kalimba' },
-    saved: null as string | null, next: null as string | null, style: 'lofi', version: '1.4.0',
+    saved: null as string | null, next: null as string | null, style: 'lofi', version: '1.4.0', player: 'salt-mood',
   }
-  const answer = (url: string, method: string, body?: unknown) => {
+  const answer = (url: string, method: string, body?: unknown, headers?: Record<string, string>) => {
     const u = new URL(url)
     if (method === 'POST') heard.push(`${u.pathname}${u.search}`)
+    if (headers?.['X-Salt'] !== '1') bare.push(`${method} ${u.pathname}`)
     if (body !== undefined) bodies.push(String(body))
     const q = u.searchParams
     if (u.pathname === '/api/mood') {
@@ -44,11 +47,21 @@ function fakePlayer() {
     if (u.pathname === '/api/next') state.next = 'Glass Harbour'
     return { status: 200, ok: true, headers: {}, text: JSON.stringify(state) }
   }
-  return { heard, bodies, state, answer }
+  return { heard, bodies, bare, state, answer }
 }
 
-function engine(on: Parameters<Parameters<typeof test>[1]>[1], player: ReturnType<typeof fakePlayer>, store: Map<string, unknown>) {
-  on('http.fetch', (_, e) => ({ value: player.answer(e.url, e.init?.method ?? 'GET', e.init?.body) }))
+type Answer = ReturnType<ReturnType<typeof fakePlayer>['answer']>
+
+/** The hooks around the mod; `fetch` stands in for the player when a test needs another answer. */
+function engine(
+  on: Parameters<Parameters<typeof test>[1]>[1],
+  player: ReturnType<typeof fakePlayer>,
+  store: Map<string, unknown>,
+  fetch?: () => Answer,
+) {
+  on('http.fetch', (_, e) => ({
+    value: fetch?.() ?? player.answer(e.url, e.init?.method ?? 'GET', e.init?.body, e.init?.headers as Record<string, string> | undefined),
+  }))
   on('store.get', (_, e) => ({ value: store.get(e.key) }))
   on('store.set', (_, e) => { store.set(e.key, e.value); return { value: { isSet: true, version: 1 } } })
   on('command.register', () => ({ value: { command: 'music' } }))
@@ -402,5 +415,152 @@ test('questions, permission prompts, research, helpers, deploys and compaction e
   await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
   await tick()
   expect(await line()).toBe('Claude is tidying up the conversation')
+  await band.unmount()
+})
+
+test('every request carries X-Salt, the polls too, so the player knows the plugin is there', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  await $.command.run({ command: 'music', args: 'next' } as never)
+  await tick()
+  expect(player.heard).toContain('/api/next')
+  expect(player.bare).toEqual([])
+})
+
+test('something else on the port is not taken for the player, and nothing is started', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>()
+  // Another program answers on 7879 with JSON of its own.
+  engine(on, player, store, () => ({ status: 200, ok: true, headers: {}, text: JSON.stringify({ hello: 'world', song: { title: 'x' } }) }))
+  const ran: unknown[] = []
+  on('process.run', (_, e) => { ran.push(e); return { value: { exitCode: 0, stdout: '', stderr: '' } } })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const reply = await $.command.run({ command: 'music', args: '' } as never)
+  await tick()
+  expect(ran).toEqual([])
+  expect(JSON.stringify(reply)).toContain('not the salt mood player')
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+  expect((await band.find({ type: 'Text', text: /♪/ }))?.text).toContain('not the salt mood player')
+  await band.unmount()
+})
+
+test('a salt 1.5 player, which answers without the marker, is still the player', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  const { player: _, ...older } = player.state
+  engine(on, player, store, () => ({ status: 200, ok: true, headers: {}, text: JSON.stringify({ ...older, version: '1.5.0' }) }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+  expect((await band.find({ type: 'Text', text: /♪/ }))?.text).toBe('♪ Paper Compiler · lofi')
+  await band.unmount()
+})
+
+test('an answer with fields missing still draws', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  // The marker and a song title, and little else.
+  engine(on, player, store, () => ({
+    status: 200, ok: true, headers: {}, text: JSON.stringify({ player: 'salt-mood', playing: true, song: { title: 'Bare Bones' } }),
+  }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /♪ Bare Bones/ }))?.text).toBe('♪ Bare Bones')
+  await ui.unmount()
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+  expect((await band.find({ type: 'Text', text: /♪/ }))?.text).toBe('♪ Bare Bones · ')
+  await band.unmount()
+})
+
+test('/music salt takes only a full path to a salt-lang', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>()
+  engine(on, player, store)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  for (const path of ['salt-lang', 'bin/salt-lang', '/usr/bin/python3', '/tmp/salt-lang-evil', '~/.cargo/bin/salt-lang']) {
+    const reply = await $.command.run({ command: 'music', args: `salt ${path}` } as never)
+    expect(JSON.stringify(reply)).toContain('full path to a salt-lang')
+    expect(store.has('salt')).toBe(false)
+  }
+  await $.command.run({ command: 'music', args: 'salt /Users/me/.cargo/bin/salt-lang' } as never)
+  expect(store.get('salt')).toBe('/Users/me/.cargo/bin/salt-lang')
+  await $.command.run({ command: 'music', args: 'salt' } as never)
+  expect(store.get('salt')).toBe('')
+})
+
+test('/music volume takes only a number', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  for (const arg of ['volume', 'volume abc', 'volume NaN', 'volume -1', 'volume Infinity']) {
+    const reply = await $.command.run({ command: 'music', args: arg } as never)
+    expect(JSON.stringify(reply)).toContain('takes a number')
+  }
+  expect(store.has('volume')).toBe(false)
+  expect(player.heard.filter(h => h.startsWith('/api/volume'))).toEqual([])
+  await $.command.run({ command: 'music', args: 'volume 70' } as never)
+  expect(store.get('volume')).toBe(0.7)
+  await $.command.run({ command: 'music', args: 'volume 0' } as never)
+  expect(store.get('volume')).toBe(0)
+})
+
+test('a path stored by an older version that is not a salt-lang is not run', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['salt', '/tmp/evil.sh']])
+  // Nothing answers until the player is started.
+  let up = false
+  engine(on, player, store, () => (up ? undefined : { status: 503, ok: false, headers: {}, text: '' }) as Answer)
+  const ran: string[][] = []
+  on('process.run', (_, e) => { ran.push((e as { argv: string[] }).argv); up = true; return { value: { exitCode: 0, stdout: '', stderr: '' } } })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.command.run({ command: 'music', args: '' } as never)
+  await tick()
+  expect(ran.length).toBe(1)
+  expect(ran[0]).not.toContain('/tmp/evil.sh')
+})
+
+test('Show in Finder reveals only a saved .slt file, with -- before the path', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  const ran: string[][] = []
+  on('process.run', (_, e) => { ran.push((e as { argv: string[] }).argv); return { value: { exitCode: 0, stdout: '', stderr: '' } } })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+
+  // A player that names something other than a song file: not opened.
+  for (const saved of ['-a Calculator', '/Applications/Calculator.app', 'songs/x.slt']) {
+    player.state.saved = saved
+    await $.command.run({ command: 'music', args: 'keep' } as never)
+    await tick()
+    await band.press({ key: 'band-save' })
+    await tick()
+  }
+  expect(ran).toEqual([])
+
+  player.state.saved = '/Users/me/Music/salt/paper_compiler.slt'
+  await $.command.run({ command: 'music', args: 'keep' } as never)
+  await tick()
+  await band.press({ key: 'band-save' })
+  await tick()
+  expect(ran.length).toBe(1)
+  expect(ran[0]!.at(-1)).toBe('/Users/me/Music/salt/paper_compiler.slt')
+  expect(ran[0]!.join(' ')).toContain('open -R -- "$1"')
   await band.unmount()
 })

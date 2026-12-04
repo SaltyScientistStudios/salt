@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 7878;
 
-/// Connections served at once; more wait until one closes.
+/// Connections served at once; more are turned away with 503 until one closes.
 const MAX_CONNECTIONS: usize = 16;
+/// How long a client has to send its whole request (headers and body), however it trickles in.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// Request line and headers together.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// A request body: a song's source. A recorded take may be larger.
@@ -190,15 +192,78 @@ pub fn write_take(take: &Take, path: &std::path::Path, overwrite: bool) -> Resul
     for v in &take.samples {
         bytes.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    if overwrite {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
+    write_file(path, &bytes, overwrite)
+}
+
+/// Refuses a path whose last part is a symbolic link: a link named like a song file can point
+/// at any file, and writing through it would replace (or create) that file instead.
+pub fn not_a_link(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symbolic link; salt writes only to plain files", path.display())),
+        _ => Ok(()),
     }
-    std::io::Write::write_all(&mut options.open(path).map_err(|e| format!("cannot write {}: {}", path.display(), e))?, &bytes)
-        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+/// Writes a file salt was asked to write, never through a symbolic link. Without `overwrite`
+/// only a new file is made: nothing that is there (a dangling link included) is replaced.
+pub fn write_file(path: &std::path::Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    crate::music::save_file(path, overwrite, |file| file.write_all(bytes))
+}
+
+/// Reads a request until one deadline for all of it, not a timeout for each read: a client
+/// that sends a byte every few seconds cannot hold a connection (and its thread) for long.
+pub struct Deadline {
+    stream: TcpStream,
+    until: Instant,
+}
+
+impl Deadline {
+    pub fn new(stream: TcpStream, within: Duration) -> Deadline {
+        Deadline { stream, until: Instant::now() + within }
+    }
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the request took too long"));
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+/// Counts the connections being served, so a server turns away more than it can hold.
+pub struct Connections {
+    open: Arc<AtomicUsize>,
+    most: usize,
+}
+
+/// One connection being served; dropping it (the request done, or its thread never started)
+/// frees the place.
+pub struct Slot(Arc<AtomicUsize>);
+
+impl Connections {
+    pub fn new(most: usize) -> Connections {
+        Connections { open: Arc::new(AtomicUsize::new(0)), most }
+    }
+
+    /// A place for one more connection, or None when the server is full. Called from the one
+    /// thread that accepts connections, so the count cannot change between the check and the add.
+    pub fn take(&self) -> Option<Slot> {
+        if self.open.load(Ordering::SeqCst) >= self.most {
+            return None;
+        }
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Some(Slot(self.open.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Start the web page in a background thread; returns its URL.
@@ -211,17 +276,18 @@ pub fn serve(player: Arc<LivePlayer>, port: Option<u16>) -> Result<String, Strin
                 std::thread::Builder::new()
                     .name("salt-web".into())
                     .spawn(move || {
-                        let open = Arc::new(AtomicUsize::new(0));
-                        for stream in listener.incoming().flatten() {
-                            if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                        let connections = Connections::new(MAX_CONNECTIONS);
+                        for mut stream in listener.incoming().flatten() {
+                            let Some(slot) = connections.take() else {
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                                let _ = respond(&mut stream, "503 Service Unavailable", "text/plain", "busy");
                                 continue;
-                            }
-                            open.fetch_add(1, Ordering::SeqCst);
+                            };
                             let player = player.clone();
-                            let open = open.clone();
-                            std::thread::spawn(move || {
+                            // A thread that cannot start drops the connection and its slot.
+                            let _ = std::thread::Builder::new().name("salt-web-request".into()).spawn(move || {
+                                let _slot = slot;
                                 let _ = handle(stream, &player, candidate);
-                                open.fetch_sub(1, Ordering::SeqCst);
                             });
                         }
                     })
@@ -237,17 +303,23 @@ pub fn serve(player: Arc<LivePlayer>, port: Option<u16>) -> Result<String, Strin
 /// Whether a request may be served. Only the page itself may use the player: the Host must be
 /// exactly this server (a page on another name that resolves here, DNS rebinding, is refused),
 /// and a POST must carry `X-Salt: 1`, a header another site's page cannot send without a CORS
-/// preflight this server never answers, and no foreign `Origin`.
-fn allowed(method: &str, host: Option<&str>, origin: Option<&str>, x_salt: bool, port: u16) -> bool {
+/// preflight this server never answers, and no foreign `Origin`. A GET of `/api/` must not come
+/// from another site either (an `<img>` there could otherwise tell the server the page is open).
+fn allowed(method: &str, path: &str, host: Option<&str>, origin: Option<&str>, site: Option<&str>, x_salt: bool, port: u16) -> bool {
     let ours = |h: &str| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}");
     let host_ok = host.is_some_and(ours);
     let origin_ok = origin.is_none_or(|o| o.strip_prefix("http://").is_some_and(ours));
-    host_ok && (method == "GET" || (x_salt && origin_ok))
+    let site_ok = site.is_none_or(|s| s != "cross-site" && s != "same-site");
+    host_ok
+        && match method {
+            "GET" => !path.starts_with("/api/") || (origin_ok && site_ok),
+            _ => x_salt && origin_ok && site_ok,
+        }
 }
 
 fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let mut reader = BufReader::new(stream.try_clone()?).take(MAX_HEADER_BYTES as u64);
+    stream.set_write_timeout(Some(REQUEST_DEADLINE))?;
+    let mut reader = BufReader::new(Deadline::new(stream.try_clone()?, REQUEST_DEADLINE)).take(MAX_HEADER_BYTES as u64);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
     let mut parts = request_line.split_whitespace();
@@ -255,7 +327,7 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
     let target = parts.next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
-    let (mut host, mut origin, mut x_salt) = (None, None, false);
+    let (mut host, mut origin, mut site, mut x_salt) = (None, None, None, false);
     let mut complete = false;
     loop {
         let mut header = String::new();
@@ -272,6 +344,7 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
             "content-length" => content_length = value.parse().unwrap_or(0),
             "host" => host = Some(value.to_string()),
             "origin" => origin = Some(value.to_string()),
+            "sec-fetch-site" => site = Some(value.to_string()),
             "x-salt" => x_salt = value == "1",
             _ => {}
         }
@@ -280,10 +353,10 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
     if !complete {
         return respond(&mut out, "431 Request Header Fields Too Large", "text/plain", "headers too large");
     }
-    if !allowed(&method, host.as_deref(), origin.as_deref(), x_salt, port) {
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    if !allowed(&method, path, host.as_deref(), origin.as_deref(), site.as_deref(), x_salt, port) {
         return respond(&mut out, "403 Forbidden", "text/plain", "forbidden");
     }
-    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let limit = if path == "/api/take" { MAX_TAKE_BYTES } else { MAX_BODY_BYTES };
     if content_length > limit {
         return respond(&mut out, "413 Payload Too Large", "text/plain", "too large");
@@ -297,7 +370,11 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
     match (method.as_str(), path) {
         ("GET", "/") => respond(&mut out, "200 OK", "text/html; charset=utf-8", PAGE),
         ("GET", "/api/state") => {
-            RECORDER.seen();
+            // Only the page's own polls (with X-Salt, which another site's page cannot send)
+            // say the page is open, so record_melody knows someone can press record.
+            if x_salt {
+                RECORDER.seen();
+            }
             respond(&mut out, "200 OK", "application/json", &state_json(player))
         }
         ("POST", "/api/record/start") => {
@@ -353,7 +430,7 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
             if compiled.ok() {
                 if let Some(p) = &path {
                     // Keep the file the song came from in sync with the page.
-                    let _ = std::fs::write(p, &body);
+                    let _ = write_file(p, body.as_bytes(), true);
                     player.load(&body, Some(p), false);
                 }
             }
@@ -402,13 +479,17 @@ fn control(player: &LivePlayer, query: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Headers on every answer: no other site may show the page in a frame (and trick clicks on it).
+pub const FRAME_HEADERS: &str = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
+
 fn respond(out: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
     write!(
         out,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n{}",
         status,
         content_type,
         body.len(),
+        FRAME_HEADERS,
         body
     )?;
     out.flush()
@@ -582,7 +663,7 @@ const fmt = t => { const m = Math.floor(t / 60), s = t - m * 60; return m + ":" 
 
 async function call(path, body) {
   const get = body === undefined && path === "/api/state";
-  const r = await fetch(path, get ? {} : { method: "POST", body, headers: { "X-Salt": "1" } });
+  const r = await fetch(path, get ? { headers: { "X-Salt": "1" } } : { method: "POST", body, headers: { "X-Salt": "1" } });
   render(await r.json());
 }
 
@@ -755,19 +836,28 @@ mod tests {
     #[test]
     fn test_only_the_page_itself_may_use_the_player() {
         let host = Some("127.0.0.1:7878");
-        assert!(allowed("GET", host, None, false, 7878));
-        assert!(allowed("GET", Some("localhost:7878"), None, false, 7878));
-        assert!(allowed("POST", host, Some("http://127.0.0.1:7878"), true, 7878));
-        assert!(allowed("POST", host, None, true, 7878));
+        assert!(allowed("GET", "/", host, None, None, false, 7878));
+        assert!(allowed("GET", "/", Some("localhost:7878"), None, None, false, 7878));
+        assert!(allowed("POST", "/", host, Some("http://127.0.0.1:7878"), None, true, 7878));
+        assert!(allowed("POST", "/", host, None, None, true, 7878));
         // DNS rebinding: another name, or a name that only starts like ours.
-        assert!(!allowed("GET", Some("localhost.attacker.example:7878"), None, false, 7878));
-        assert!(!allowed("GET", Some("127.0.0.1.nip.io:7878"), None, false, 7878));
-        assert!(!allowed("GET", Some("127.0.0.1:9999"), None, false, 7878));
-        assert!(!allowed("GET", None, None, false, 7878));
+        assert!(!allowed("GET", "/", Some("localhost.attacker.example:7878"), None, None, false, 7878));
+        assert!(!allowed("GET", "/", Some("127.0.0.1.nip.io:7878"), None, None, false, 7878));
+        assert!(!allowed("GET", "/", Some("127.0.0.1:9999"), None, None, false, 7878));
+        assert!(!allowed("GET", "/", None, None, None, false, 7878));
         // Another site's page posting blind: no X-Salt header, or a foreign Origin.
-        assert!(!allowed("POST", host, Some("https://evil.example"), false, 7878));
-        assert!(!allowed("POST", host, Some("https://evil.example"), true, 7878));
-        assert!(!allowed("POST", host, None, false, 7878));
+        assert!(!allowed("POST", "/", host, Some("https://evil.example"), None, false, 7878));
+        assert!(!allowed("POST", "/", host, Some("https://evil.example"), None, true, 7878));
+        assert!(!allowed("POST", "/", host, None, None, false, 7878));
+        // Another site's page may load the page, but not touch /api/ even with a GET.
+        assert!(allowed("GET", "/api/state", host, None, Some("same-origin"), false, 7878));
+        assert!(allowed("GET", "/api/state", host, None, None, false, 7878));
+        assert!(!allowed("GET", "/api/state", host, None, Some("cross-site"), false, 7878));
+        assert!(!allowed("GET", "/api/state", host, Some("https://evil.example"), None, false, 7878));
+        assert!(allowed("GET", "/", host, None, Some("cross-site"), false, 7878));
+        assert!(!allowed("POST", "/api/play", host, None, Some("cross-site"), true, 7878));
+        // The page polls with X-Salt: only those polls count as the page being open.
+        assert!(PAGE.contains(r#"get ? { headers: { "X-Salt": "1" } }"#));
     }
 
     #[test]
@@ -817,6 +907,31 @@ mod tests {
             assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o077, 0, "only its owner can open it");
         }
         let _ = std::fs::remove_dir(folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_take_is_never_written_through_a_symbolic_link() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("salt-take-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let take = Take { id: 1, samples: vec![0.0; 10], rate: 22_050, song_position: None };
+        // Over a link, even with overwrite: refused, and the file it points at is untouched.
+        let linked = dir.join("take.wav");
+        symlink(&victim, &linked).unwrap();
+        let error = write_take(&take, &linked, true).unwrap_err();
+        assert!(error.contains("symbolic link"), "{}", error);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        // A dangling link does not create its target.
+        let missing = dir.join("planted.wav");
+        let dangling = dir.join("new.wav");
+        symlink(&missing, &dangling).unwrap();
+        assert!(write_take(&take, &dangling, false).is_err());
+        assert!(write_take(&take, &dangling, true).is_err());
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

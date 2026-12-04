@@ -98,12 +98,14 @@ In Claude Code, in a terminal or the Code tab of the Claude desktop app:
 Unlike the salt-lang plugin, this one runs code inside Claude Code: a hooks module
 (`hooks/register.tsx`) that watches Claude's tool calls, draws the pane and talks to the player.
 
-`/music salt /path/to/salt-lang` uses a particular salt build.
+`/music salt /path/to/salt-lang` uses a particular salt build: the full path to a program called
+`salt-lang`.
 
 The music runs in a separate program, `salt-lang mood`, which answers on http://127.0.0.1:7879
 (open it in a browser for the same buttons). It keeps playing while Claude Code reloads and stops
 by itself 90 seconds after the last session stops asking for it. If music was on when you left,
-it starts again in your next session.
+it starts again in your next session. The mod talks only to salt's mood player: if another
+program answers on that port, it says so and starts nothing.
 
 Your own song works too: any salt song whose sections are `focus`, `work` and `tension` (8 bars or
 longer) with `layer N` parts and a short `done` stinger. Run `salt-lang mood your_song.slt` before

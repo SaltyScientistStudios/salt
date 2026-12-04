@@ -13,6 +13,7 @@
 
 use crate::driver;
 use crate::music::{MusicEngine, Scale};
+use crate::parser::key_scale_name;
 use crate::scanner::{scan_tokens, source_version, TokenType, LANGUAGE_VERSION};
 use std::path::PathBuf;
 
@@ -65,6 +66,18 @@ pub fn upgrade(source: &str, base_dir: Option<PathBuf>) -> Result<Upgraded, Stri
             if let Some(next) = tokens.get(i + 1) {
                 current = Some(next.lexeme.to_string());
             }
+        } else if token.token_type == TokenType::Identifier && token.lexeme == "key" {
+            // `key Bb major` sets the scale too.
+            let words: Vec<String> = tokens[i + 1..]
+                .iter()
+                .take_while(|t| !matches!(t.token_type, TokenType::NewLine | TokenType::EOF))
+                .filter(|t| !matches!(t.token_type, TokenType::Whitespace | TokenType::Tab))
+                .map(|t| t.lexeme.to_string())
+                .collect();
+            let name = key_scale_name(&words);
+            if Scale::parse(&name).is_some() {
+                current = Some(name);
+            }
         }
         scale_at.push(current.clone());
     }
@@ -92,7 +105,9 @@ pub fn upgrade(source: &str, base_dir: Option<PathBuf>) -> Result<Upgraded, Stri
         };
         // One pitch, never played moved by a phrase's +N (a named note would be moved again).
         let (midi, shift) = *pitches.iter().next().unwrap();
-        if pitches.len() != 1 || shift != 0 {
+        // A pitch no note name reaches (the written note is moved into range by
+        // `transpose`) keeps its degree too.
+        if pitches.len() != 1 || shift != 0 || !(12..=120).contains(&midi) {
             kept += 1;
             continue;
         }
@@ -220,6 +235,26 @@ mod tests {
         let twice = upgrade(&once.text, None).unwrap();
         assert_eq!(once.text, twice.text);
         assert!(once.text.contains("qC4 qE4 hG4"), "{}", once.text);
+    }
+
+    #[test]
+    fn test_upgrade_names_transposed_notes_as_written() {
+        for source in [
+            "scale C_major\ntranspose 3\nsection a\n  piano octave 4 q1 q3 h5 |\nend\n",
+            "scale C_major\nsection a\n  piano transpose 2 octave 4 q1 q3 h5 |\nend\n",
+        ] {
+            let up = upgrade(source, None).unwrap();
+            assert!(up.text.contains("qC4 qE4 hG4"), "{}", up.text);
+        }
+        // A written note below C0 that transpose brings into range keeps its degree.
+        let up = upgrade("scale C_major\ntranspose 12\nsection a\n  piano octave 0 q1b q1 h5 |\nend\n", None).unwrap();
+        assert!(up.text.contains("q1b qC0 hG0"), "{}", up.text);
+    }
+
+    #[test]
+    fn test_upgrade_spells_by_the_key_line() {
+        let up = upgrade("key Bb major\nsection a\n  piano octave 4 q1 q3 h5 |\nend\n", None).unwrap();
+        assert!(up.text.contains("qBb4 qD5 hF5"), "{}", up.text);
     }
 
     #[test]

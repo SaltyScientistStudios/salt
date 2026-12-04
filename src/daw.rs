@@ -44,23 +44,26 @@ pub struct Region {
 /// which multiply, and `globalTuning`/`groupTuning`, which add; release-triggered and
 /// disabled groups are left out.
 pub fn decent_sampler(path: &Path) -> Result<Vec<Region>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let bytes = crate::sampler::read_file(path, crate::sampler::MAX_PRESET_BYTES)?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("'{}' is not a valid Decent Sampler preset: not UTF-8 text", path.display()))?;
     let doc = roxmltree::Document::parse(&text).map_err(|e| format!("'{}' is not a valid Decent Sampler preset: {}", path.display(), e))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let mut regions = Vec::new();
     for groups in doc.descendants().filter(|n| n.has_tag_name("groups")) {
-        let outer = attributes(groups, &HashMap::new());
         let outer_gain = level(groups.attribute("volume").or(groups.attribute("globalVolume")));
         let outer_tuning = semitones(groups.attribute("globalTuning"));
+        let outer = settings(groups);
         for group in groups.children().filter(|n| n.has_tag_name("group")) {
-            let inherited = attributes(group, &outer);
+            let own = settings(group);
+            let inherited = Inherited { node: None, outer: [&own, &outer] };
             let group_gain = outer_gain * level(group.attribute("volume").or(group.attribute("groupVolume")));
             let group_tuning = outer_tuning + semitones(group.attribute("groupTuning"));
             if inherited.get("enabled").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
                 continue;
             }
             for node in group.children().filter(|n| n.has_tag_name("sample")) {
-                let a = attributes(node, &inherited);
+                let a = Inherited { node: Some(node), outer: [&own, &outer] };
                 // Release samples and legato transitions are not part of a plain note.
                 if a.get("trigger").is_some_and(|t| !t.eq_ignore_ascii_case("attack") && !t.eq_ignore_ascii_case("first")) {
                     continue;
@@ -70,7 +73,7 @@ pub fn decent_sampler(path: &Path) -> Result<Vec<Region>, String> {
                 if !sample.exists() {
                     return Err(format!("the sample '{}' was not found", sample.display()));
                 }
-                let note = |k: &str| a.get(k).and_then(|v| parse_note_name(v));
+                let note = |k: &str| a.get(k).and_then(parse_note_name);
                 let number = |k: &str| a.get(k).and_then(|v| v.trim().parse::<f64>().ok());
                 let root = note("rootNote").unwrap_or(60);
                 // `loopEnd` is the loop's last frame; without loop points, the file's own loop.
@@ -80,6 +83,9 @@ pub fn decent_sampler(path: &Path) -> Result<Vec<Region>, String> {
                     _ => None,
                 };
                 let start = number("start").unwrap_or(0.0).max(0.0) as u64;
+                if regions.len() >= MAX_REGIONS {
+                    return Err(too_many(path));
+                }
                 regions.push(Region {
                     sample,
                     root,
@@ -105,13 +111,32 @@ pub fn decent_sampler(path: &Path) -> Result<Vec<Region>, String> {
     Ok(regions)
 }
 
-/// A node's attributes over the ones it inherits.
-fn attributes(node: roxmltree::Node, inherited: &HashMap<String, String>) -> HashMap<String, String> {
-    let mut out = inherited.clone();
-    for a in node.attributes() {
-        out.insert(a.name().to_string(), a.value().to_string());
+/// Most samples one preset may map: real ones have hundreds, a few thousands.
+const MAX_REGIONS: usize = 50_000;
+
+fn too_many(path: &Path) -> String {
+    format!("'{}' maps more than {} samples, more than salt loads", path.display(), MAX_REGIONS)
+}
+
+/// An element's attributes by name.
+type Settings<'a> = HashMap<&'a str, &'a str>;
+
+fn settings<'a>(node: roxmltree::Node<'a, '_>) -> Settings<'a> {
+    node.attributes().map(|a| (a.name(), a.value())).collect()
+}
+
+/// A node's own attributes over the ones it inherits, the settings of `<group>` and then of
+/// `<groups>`, each made once: neither copied into each sample nor searched through for each
+/// (a group with thousands of attributes and thousands of samples would cost their product).
+struct Inherited<'m, 'a, 'input> {
+    node: Option<roxmltree::Node<'a, 'input>>,
+    outer: [&'m Settings<'a>; 2],
+}
+
+impl<'a> Inherited<'_, 'a, '_> {
+    fn get(&self, name: &str) -> Option<&'a str> {
+        self.node.and_then(|n| n.attribute(name)).or_else(|| self.outer.iter().find_map(|m| m.get(name).copied()))
     }
-    out
 }
 
 /// Semitones of a tuning attribute (0 when missing).
@@ -122,7 +147,7 @@ fn semitones(value: Option<&str>) -> f64 {
 /// The first loop stored in a WAV file's `smpl` chunk (start, one past the end), in frames.
 fn wav_loop(path: &Path) -> Option<(u64, u64)> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::sampler::open_file(path, crate::sampler::MAX_MEDIA_BYTES).ok()?;
     let mut header = [0u8; 12];
     file.read_exact(&mut header).ok()?;
     if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
@@ -172,9 +197,13 @@ pub fn ableton(path: &Path) -> Result<Vec<Region>, String> {
         Some((value(r, "Min")?, value(r, "Max")?))
     };
     let mut regions = Vec::new();
-    for part in doc.descendants().filter(|n| n.has_tag_name("MultiSamplePart")) {
+    let mut packs = PackSamples::default();
+    for (n, part) in doc.descendants().filter(|n| n.has_tag_name("MultiSamplePart")).enumerate() {
+        if n >= MAX_REGIONS {
+            return Err(too_many(path));
+        }
         let Some(file) = part.descendants().find(|n| n.has_tag_name("FileRef")) else { continue };
-        let sample = match resolve_ableton_sample(path, file) {
+        let sample = match resolve_ableton_sample(path, file, &mut packs) {
             Some(s) => s,
             None => {
                 let name = ableton_file_name(file).unwrap_or_default();
@@ -232,14 +261,27 @@ pub fn ableton(path: &Path) -> Result<Vec<Region>, String> {
 
 /// The XML of an Ableton Live preset (gzipped on disk).
 fn ableton_xml(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let bytes = crate::sampler::read_file(path, crate::sampler::MAX_PRESET_BYTES)?;
     if !bytes.starts_with(&[0x1f, 0x8b]) {
         return String::from_utf8(bytes).map_err(|_| format!("'{}' is not an Ableton Live preset", path.display()));
     }
+    gunzip_text(&bytes, MAX_UNPACKED_PRESET).map_err(|e| format!("cannot unpack '{}': {}", path.display(), e))
+}
+
+/// Most text an Ableton preset may unpack to. Live's presets unpack to a few
+/// megabytes at most (a big rack of Samplers to tens); a few kilobytes of gzip can
+/// claim gigabytes, and instrument lists open every rack.
+const MAX_UNPACKED_PRESET: u64 = 64 << 20;
+
+/// Gunzip `bytes` as UTF-8 text, failing once it passes `limit` bytes.
+fn gunzip_text(bytes: &[u8], limit: u64) -> Result<String, String> {
     use std::io::Read;
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut text).map_err(|e| format!("cannot unpack '{}': {}", path.display(), e))?;
-    Ok(text)
+    let mut text = Vec::new();
+    flate2::read::GzDecoder::new(bytes).take(limit + 1).read_to_end(&mut text).map_err(|e| e.to_string())?;
+    if text.len() as u64 > limit {
+        return Err(format!("it unpacks to more than {} MB", limit >> 20));
+    }
+    String::from_utf8(text).map_err(|_| "it is not UTF-8 text".to_string())
 }
 
 /// Whether an Ableton preset (a rack, say) has sample parts salt can play.
@@ -257,7 +299,7 @@ fn ableton_file_name(file: roxmltree::Node) -> Option<String> {
 /// Where a sample referred to by an Ableton `FileRef` is: its absolute path if that
 /// exists, its relative path from the preset or the folders above it (a pack moved
 /// to another place keeps its layout), else a file of that name in the pack's `Samples`.
-fn resolve_ableton_sample(preset: &Path, file: roxmltree::Node) -> Option<PathBuf> {
+fn resolve_ableton_sample(preset: &Path, file: roxmltree::Node, packs: &mut PackSamples) -> Option<PathBuf> {
     let attr = |name: &str| file.children().find(|c| c.has_tag_name(name)).and_then(|c| c.attribute("Value")).filter(|v| !v.is_empty());
     if let Some(p) = attr("Path") {
         let p = PathBuf::from(p);
@@ -290,8 +332,7 @@ fn resolve_ableton_sample(preset: &Path, file: roxmltree::Node) -> Option<PathBu
     // files with that name, the one in the folders the preset names (Marimba/C3.wav, not Vibes/C3.wav).
     let name = ableton_file_name(file)?;
     let samples = folders.iter().map(|d| d.join("Samples")).find(|d| d.is_dir())?;
-    let mut found = Vec::new();
-    find_named(&samples, &name, 8, &mut found);
+    let mut found = packs.named(&samples, &name);
     found.sort();
     let wanted: Vec<&str> = relative.as_deref().unwrap_or("").split('/').rev().skip(1).filter(|d| !d.is_empty() && *d != "..").collect();
     let fits = |p: &PathBuf| {
@@ -302,17 +343,39 @@ fn resolve_ableton_sample(preset: &Path, file: roxmltree::Node) -> Option<PathBu
     found.into_iter().find(|p| fits(p) == best)
 }
 
-fn find_named(dir: &Path, name: &str, depth: usize, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            if depth > 0 {
-                find_named(&p, name, depth - 1, found);
+/// The audio files in packs' `Samples` folders by name: each folder walked once (8 folders deep)
+/// however many sample parts a preset has.
+#[derive(Default)]
+struct PackSamples(HashMap<PathBuf, HashMap<std::ffi::OsString, Vec<PathBuf>>>);
+
+/// Most files of one name [`PackSamples`] keeps.
+const MAX_SAME_NAME: usize = 256;
+
+impl PackSamples {
+    /// The files called `name` in `samples` or below (at most [`MAX_SAME_NAME`]).
+    fn named(&mut self, samples: &Path, name: &str) -> Vec<PathBuf> {
+        fn walk(dir: &Path, linked: bool, depth: usize, w: &mut crate::setup::Walk, out: &mut HashMap<std::ffi::OsString, Vec<PathBuf>>) {
+            for (entry, folder, link) in w.entries(dir, linked) {
+                if folder {
+                    if depth > 0 {
+                        walk(&entry.path(), link, depth - 1, w, out);
+                    }
+                } else {
+                    // Packs hold a few files of one name (Marimba/C3.wav, Vibes/C3.wav); each sample
+                    // part compares them all, so keep at most a few hundred.
+                    let same = out.entry(entry.file_name()).or_default();
+                    if same.len() < MAX_SAME_NAME {
+                        same.push(entry.path());
+                    }
+                }
             }
-        } else if p.file_name().is_some_and(|n| n == name) {
-            found.push(p);
         }
+        let files = self.0.entry(samples.to_path_buf()).or_insert_with(|| {
+            let mut files = HashMap::new();
+            walk(samples, false, 8, &mut crate::setup::Walk::new(), &mut files);
+            files
+        });
+        files.get(std::ffi::OsStr::new(name)).cloned().unwrap_or_default()
     }
 }
 
@@ -489,5 +552,97 @@ mod tests {
         let error = ableton(&operator).unwrap_err();
         assert!(error.contains("Operator preset"), "{}", error);
         let _ = std::fs::remove_dir_all(&pack);
+    }
+
+    /// A gzip stream of `size` bytes of XML-ish filler (it compresses to almost nothing).
+    fn gzip_of(size: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let chunk = vec![b'<'; 1 << 20];
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            encoder.write_all(&chunk[..n]).unwrap();
+            left -= n;
+        }
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn test_a_preset_that_unpacks_too_far_is_refused() {
+        assert_eq!(gunzip_text(&gzip_of(1000), 1000).unwrap().len(), 1000);
+        let error = gunzip_text(&gzip_of(1001), 1000).unwrap_err();
+        assert!(error.contains("more than"), "{}", error);
+        // The whole way, as listing instruments opens every rack: a few hundred
+        // kilobytes on disk that would unpack past the limit.
+        let dir = dir("bomb");
+        let bomb = dir.join("Instrument Rack/bomb.adg");
+        std::fs::create_dir_all(bomb.parent().unwrap()).unwrap();
+        let packed = gzip_of(MAX_UNPACKED_PRESET as usize + 1);
+        assert!(packed.len() < 1 << 20, "{} bytes", packed.len());
+        std::fs::write(&bomb, &packed).unwrap();
+        let error = ableton(&bomb).unwrap_err();
+        assert!(error.contains("cannot unpack") && error.contains("more than 64 MB"), "{}", error);
+        assert!(!plays_samples(&bomb));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_presets_must_be_regular_files() {
+        let error = decent_sampler(Path::new("/dev/zero")).unwrap_err();
+        assert!(error.contains("is not a regular file"), "{}", error);
+        let error = ableton(Path::new("/dev/zero")).unwrap_err();
+        assert!(error.contains("is not a regular file"), "{}", error);
+    }
+
+    #[test]
+    fn test_large_presets_load_in_linear_time() {
+        // <groups> with thousands of settings over thousands of samples: each sample looks
+        // its settings up, nothing is copied per sample.
+        let dir = dir("ds_large");
+        touch(&dir.join("a.wav"));
+        let many: String = (0..2000).map(|i| format!(" setting{}=\"{}\"", i, i)).collect();
+        let samples: String = (0..20_000).map(|i| format!("<sample path=\"a.wav\" rootNote=\"{}\"/>", i % 128)).collect();
+        let preset = dir.join("Big.dspreset");
+        std::fs::write(
+            &preset,
+            format!(
+                "<DecentSampler><groups{} release=\"0.5\"><group{} hiVel=\"90\">{}</group></groups></DecentSampler>",
+                many, many, samples
+            ),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let regions = decent_sampler(&preset).unwrap();
+        assert_eq!(regions.len(), 20_000);
+        assert_eq!(regions[19_999].release, Some(0.5), "settings on <groups> still reach the samples");
+        assert_eq!(regions[19_999].hivel, 90, "and on <group>");
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        // And there is a most.
+        let samples = "<sample path=\"a.wav\"/>".repeat(MAX_REGIONS + 1);
+        std::fs::write(&preset, format!("<DecentSampler><groups><group>{}</group></groups></DecentSampler>", samples)).unwrap();
+        assert!(decent_sampler(&preset).unwrap_err().contains("more than 50000 samples"));
+
+        // An Ableton preset naming thousands of samples in its pack's Samples folder: the
+        // folder is walked once, not once per sample.
+        let pack = dir.join("pack");
+        for i in 0..2000 {
+            touch(&pack.join(format!("Samples/d{}/n{}.wav", i % 20, i)));
+        }
+        let preset = pack.join("Presets/Instruments/Sampler/Big.adv");
+        std::fs::create_dir_all(preset.parent().unwrap()).unwrap();
+        let parts: String = (0..2000).map(|i| part(&format!(r#"<Path Value="/nowhere/n{}.wav"/>"#, i), (0, 127), 60, "")).collect();
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Ableton MajorVersion="5"><MultiSampler><Player><MultiSampleMap><SampleParts>{}</SampleParts></MultiSampleMap></Player></MultiSampler></Ableton>"#,
+            parts
+        );
+        std::fs::write(&preset, gzip(&xml)).unwrap();
+        let started = std::time::Instant::now();
+        let regions = ableton(&preset).unwrap();
+        assert_eq!(regions.len(), 2000);
+        assert!(regions[1999].sample.ends_with("Samples/d19/n1999.wav"), "{:?}", regions[1999].sample);
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -119,6 +119,8 @@ fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayer
     // Built as floats, stored as 16-bit at the end (once the kit's level is known).
     let mut raw: HashMap<i32, [Vec<(Arc<Vec<f32>>, u32)>; 3]> = HashMap::new();
     let mut peak = 0.0f32;
+    // The same recording turns up for each nearby velocity and each band: decode it once.
+    let mut decoded: HashMap<String, (Vec<f32>, u32)> = HashMap::new();
     if ext != "exs" && ext != "sfz" && ext != "sf2" && ext != "sf3" && !DAW_EXTENSIONS.contains(&ext.as_str()) {
         return Err(format!("'{}' is not a drum kit (.exs, .sfz, .sf2, .sf3, .dspreset, .adv or .adg)", path.display()));
     }
@@ -145,7 +147,15 @@ fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayer
         let velocity_gain = (*velocity as f32 / 127.0).powf(1.7);
         for zone in zones {
             // A drum hit needs a few seconds at most (a crash's tail fades under the mix).
-            let (audio, rate) = zone.hit(KIT_MAX_SECONDS);
+            let (audio, rate) = match &zone.data.file {
+                Some(source) => {
+                    // `hit` applies the zone's gain, so zones sharing a recording at
+                    // different levels (`volume=`, SF2 attenuation) are decoded apart.
+                    let key = format!("{:?}|{:?}|{:?}|{:?}|{}", source, zone.looping, zone.shape, zone.release, zone.gain.to_bits());
+                    decoded.entry(key).or_insert_with(|| zone.hit(KIT_MAX_SECONDS)).clone()
+                }
+                None => zone.hit(KIT_MAX_SECONDS),
+            };
             let mut audio: Vec<f32> = audio.iter().map(|s| s * velocity_gain).collect();
             // A hit cut short (a cymbal still ringing) dies away over its last second.
             if audio.len() as f64 >= (KIT_MAX_SECONDS - 0.01) * rate as f64 {
@@ -202,6 +212,10 @@ fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayer
 }
 /// Longest slice kept per zone; longer samples fade out at this point.
 const MAX_ZONE_SECONDS: f64 = 10.0;
+/// The furthest a note is shifted from a zone's root, in semitones.
+const MAX_SHIFT: f64 = 128.0;
+/// The loudest a zone's own gain may be (+80 dB): beyond any real library.
+const MAX_ZONE_GAIN: f32 = 10_000.0;
 /// Peak level loaded instruments are normalised to (synth voices peak near 0.28).
 const TARGET_PEAK: f32 = 0.4;
 
@@ -459,6 +473,11 @@ impl SamplerRef {
         // A sample tuned +12 cents with `tune -12` must be asked for a slightly lower pitch.
         self.0.render(frequency * 2f64.powf(self.1 / 1200.0), seconds, volume, velocity, envelope, sample_rate)
     }
+
+    /// [`Sampler::read`], retuned the same way.
+    pub fn read(&self, frequency: f64, seconds: f64, velocity: u8, envelope: Envelope) -> Reading<'_> {
+        self.0.read(frequency * 2f64.powf(self.1 / 1200.0), seconds, velocity, envelope)
+    }
 }
 
 impl PartialEq for SamplerRef {
@@ -486,6 +505,9 @@ impl Sampler {
         let (file, preset) = crate::soundfont::split(path);
         if !file.exists() {
             return Err(format!("'{}' does not exist", file.display()));
+        }
+        if !file.is_dir() {
+            check_regular_file(&file)?;
         }
         let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let mut zones = if path.is_dir() {
@@ -518,6 +540,10 @@ impl Sampler {
         };
         if zones.is_empty() {
             return Err(format!("no playable samples found in '{}'", path.display()));
+        }
+        // A damaged file can ask for an endless (or not-a-number) gain: keep it to one that is real.
+        for z in &mut zones {
+            z.gain = if z.gain.is_finite() { z.gain.clamp(-MAX_ZONE_GAIN, MAX_ZONE_GAIN) } else { 0.0 };
         }
         // One level for the whole instrument, so it sits with the synth voices. It is
         // set at the medium layer, so the soft and loud layers keep their recorded levels.
@@ -598,10 +624,19 @@ impl Sampler {
 
     /// Render a note held for `seconds` at `frequency`, from the layer for `velocity`.
     pub fn render(&self, frequency: f64, seconds: f64, volume: f32, velocity: u8, envelope: Envelope, sample_rate: u32) -> Vec<f32> {
+        self.read(frequency, seconds, velocity, envelope).play(volume, sample_rate)
+    }
+
+    /// The first half of [`Sampler::render`]: choose the zone and read as much of its
+    /// recording as the note needs (loading it if need be). [`Reading::play`] makes the note
+    /// from that, and can run on any thread.
+    pub fn read(&self, frequency: f64, seconds: f64, velocity: u8, envelope: Envelope) -> Reading<'_> {
         let midi = 69.0 + 12.0 * (frequency / 440.0).log2();
         let zone = self.zone_at(midi.round() as i32, velocity);
-        let semitones = if zone.pitched { midi - zone.root as f64 - zone.fine_cents / 100.0 } else { 0.0 };
-        let sr = sample_rate as f64;
+        // Never more than a keyboard and a half away (a damaged instrument file can claim a
+        // root or tuning far beyond any key, which would read the sample impossibly fast).
+        let semitones = if zone.pitched { (midi - zone.root as f64 - zone.fine_cents / 100.0).clamp(-MAX_SHIFT, MAX_SHIFT) } else { 0.0 };
+        let semitones = if semitones.is_nan() { 0.0 } else { semitones };
         // The library's own release (string sections ring on for most of a second);
         // otherwise a short one, longer for sustaining (looped) sounds.
         let release = if !zone.pitched {
@@ -624,6 +659,28 @@ impl Sampler {
                 (audio, rate) = zone.data.get((loop_end + 16) as f64 / rate as f64);
             }
         }
+        Reading { zone, audio, rate, seconds, release, attack_time, total, ratio, skip }
+    }
+}
+
+/// A note's zone and as much of its recording as it plays (see [`Sampler::read`]).
+pub struct Reading<'a> {
+    zone: &'a Zone,
+    audio: Arc<Vec<i16>>,
+    rate: u32,
+    seconds: f64,
+    release: f64,
+    attack_time: f64,
+    total: f64,
+    ratio: f64,
+    skip: f64,
+}
+
+impl Reading<'_> {
+    /// The note at `volume`, at `sample_rate`.
+    pub fn play(&self, volume: f32, sample_rate: u32) -> Vec<f32> {
+        let Reading { zone, ref audio, rate, seconds, release, attack_time, total, ratio, skip } = *self;
+        let sr = sample_rate as f64;
         let step = ratio * rate as f64 / sample_rate as f64;
         // A hit never loops (it would ring for ever).
         // A loop ending at or a few frames past the end of the audio (a compressed sample
@@ -644,14 +701,20 @@ impl Sampler {
                 break;
             }
             if let Some((start, end)) = looping {
+                let length = (end - start) as f64;
+                // A step many loops long (a very high note) wraps in one go.
+                if position - end as f64 >= 64.0 * length {
+                    position = start as f64 + (position - start as f64).rem_euclid(length);
+                }
                 while position >= end as f64 {
-                    position -= (end - start) as f64;
+                    position -= length;
                 }
             }
-            let index = position as usize;
-            if index + 1 >= audio.len() {
+            // (Also ends a position that is not a number.)
+            if position.is_nan() || position >= audio.len() as f64 - 1.0 {
                 break;
             }
+            let index = position as usize;
             let frac = (position - index as f64) as f32;
             let (a, b) = (audio[index] as f32, audio[index + 1] as f32);
             let value = (a + (b - a) * frac) / 32768.0;
@@ -669,7 +732,9 @@ impl Sampler {
         }
         out
     }
+}
 
+impl Sampler {
     /// A one-shot copy of the zone at `key` (for drums), at its own sample rate.
     pub fn one_shot(&self, key: i32) -> Option<(Vec<f32>, u32)> {
         let zone = self.zone_exact(key)?;
@@ -778,6 +843,113 @@ impl PcmLayout {
     }
 }
 
+// ---- opening files -----------------------------------------------------------------
+
+// Instruments and samples are often downloaded, so every file one names is opened
+// through `open_file`: a device (`/dev/zero`, `/dev/stdin`), a FIFO or a socket is
+// refused before anything is read from it, and so is a file too large to be what
+// it claims.
+
+/// Most bytes of a text or preset file: an .sfz and each file it #includes, a Decent
+/// Sampler, EXS or Ableton preset. Real ones are kilobytes (a large orchestral .exs or
+/// a generated .sfz is a megabyte or two), so 16 MB leaves plenty of room while
+/// keeping a file that is read whole, and parsed, small.
+pub(crate) const MAX_PRESET_BYTES: u64 = 16 << 20;
+/// Most bytes of an audio file or SoundFont. The largest SoundFonts in use are about
+/// 1.5 GB and an hour of 96 kHz 24-bit stereo WAV is about 2 GB; these are mostly
+/// read in slices (and decoding stops at [`MAX_DECODED_SAMPLES`]), so the limit only
+/// turns away what cannot be an instrument.
+pub(crate) const MAX_MEDIA_BYTES: u64 = 2 << 30;
+
+/// Open without waiting for a FIFO's writer (the opened file is checked straight
+/// after; on a regular file the flag changes nothing). `O_NONBLOCK`, whose value
+/// depends on the system; elsewhere the check before opening has to do.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )
+))]
+fn without_waiting(options: &mut std::fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flag = if cfg!(any(target_os = "linux", target_os = "android")) { 0o4000 } else { 0x0004 };
+    options.custom_flags(flag);
+}
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )
+)))]
+fn without_waiting(_options: &mut std::fs::OpenOptions) {}
+
+/// `path` if it is a regular file (following links), for decoders that open the file
+/// themselves.
+pub(crate) fn check_regular_file(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    Ok(())
+}
+
+/// Open `path` for reading if it is a regular file of at most `limit` bytes. The
+/// opened file itself is checked (fstat), so a path swapped for a device or FIFO
+/// after the first look is still refused, and opening a FIFO does not wait.
+pub(crate) fn open_file(path: &Path, limit: u64) -> Result<File, String> {
+    check_regular_file(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    without_waiting(&mut options);
+    let file = options.open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let meta = file.metadata().map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    if meta.len() > limit {
+        return Err(format!("'{}' is larger than {} MB", path.display(), limit >> 20));
+    }
+    Ok(file)
+}
+
+/// The whole of a regular file of at most `limit` bytes (see [`open_file`]). Reads at
+/// most `limit` bytes even if the file grows meanwhile.
+pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let file = open_file(path, limit)?;
+    let mut bytes = Vec::with_capacity(file.metadata().map_or(0, |m| m.len()) as usize);
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("'{}' is larger than {} MB", path.display(), limit >> 20));
+    }
+    Ok(bytes)
+}
+
 /// Read frames `start..end` (all of them when `end` is None) as mono f32.
 pub fn read_audio(path: &Path, start: u64, end: Option<u64>) -> Result<(Vec<f32>, u32), String> {
     read_audio_limited(path, start, end, None)
@@ -792,7 +964,7 @@ fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option
         }
         None => end,
     };
-    let mut file = File::open(path).map_err(|e| format!("cannot open '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     let mut magic = [0u8; 12];
     file.read_exact(&mut magic).map_err(|_| format!("'{}' is too short to be audio", path.display()))?;
     if magic.starts_with(b"version https://git-lfs") {
@@ -825,7 +997,7 @@ fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option
                 return Ok(((0..frames).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / count).collect(), rate));
             }
             let converted = convert_with_afconvert(path)?;
-            let mut file = File::open(&converted).map_err(|e| e.to_string())?;
+            let mut file = open_file(&converted, MAX_MEDIA_BYTES)?;
             file.read_exact(&mut magic).map_err(|e| e.to_string())?;
             let layout = wav_layout(&mut file).map_err(|e| format!("cannot read converted '{}': {}", path.display(), e))?;
             let end = limit_end(&layout);
@@ -837,7 +1009,7 @@ fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option
 /// Left and right of an audio file (a mono file gives the same on both), for
 /// stereo impulse responses.
 pub fn read_audio_stereo(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32), String> {
-    let mut file = File::open(path).map_err(|e| format!("cannot open '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     let mut magic = [0u8; 12];
     file.read_exact(&mut magic).map_err(|_| format!("'{}' is too short to be audio", path.display()))?;
     let layout = match &magic[..4] {
@@ -857,7 +1029,7 @@ pub fn read_audio_stereo(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32), Strin
                 return Ok((left, right, rate));
             }
             let converted = convert_with_afconvert(path)?;
-            let mut file = File::open(&converted).map_err(|e| e.to_string())?;
+            let mut file = open_file(&converted, MAX_MEDIA_BYTES)?;
             file.read_exact(&mut magic).map_err(|e| e.to_string())?;
             (wav_layout(&mut file).map_err(|e| format!("cannot read converted '{}': {}", path.display(), e))?, file)
         }
@@ -904,10 +1076,13 @@ fn read_pcm_channels(file: &mut File, layout: &PcmLayout, start: u64, end: Optio
             }
             Encoding::Float32 { big_endian } => {
                 let a = [b[0], b[1], b[2], b[3]];
-                if big_endian {
-                    f32::from_be_bytes(a)
+                let v = if big_endian { f32::from_be_bytes(a) } else { f32::from_le_bytes(a) };
+                // A damaged float file can hold NaN or infinity: one would spread through the
+                // whole mix (the reverb and the echo carry it on), so it plays as silence.
+                if v.is_finite() {
+                    v
                 } else {
-                    f32::from_le_bytes(a)
+                    0.0
                 }
             }
         }
@@ -936,7 +1111,7 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
 /// Where a 16-bit mono PCM WAV keeps its samples, for streaming it:
 /// (byte offset of the first sample, frames, sample rate).
 pub fn wav_pcm16_mono(path: &Path) -> Result<(u64, u64, u32), String> {
-    let mut file = File::open(path).map_err(|e| format!("cannot open '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     let mut magic = [0u8; 12];
     file.read_exact(&mut magic).map_err(|_| format!("'{}' is too short to be audio", path.display()))?;
     if &magic[..4] != b"RIFF" {
@@ -1148,8 +1323,7 @@ fn decode_portable(
     match magic.get(..4)? {
         b"fLaC" => Some(read_flac(path, 0, start, end, seconds).map(|(c, rate)| (slice(c, rate), rate))),
         b"OggS" => Some(
-            std::fs::read(path)
-                .map_err(|e| format!("cannot read '{}': {}", path.display(), e))
+            read_file(path, MAX_MEDIA_BYTES)
                 .and_then(|bytes| decode_ogg_vorbis(&bytes, f64::INFINITY))
                 .map(|(mono, rate, _)| (slice(vec![mono], rate), rate))
                 .map_err(|e| format!("cannot decode '{}': {}", path.display(), e)),
@@ -1167,7 +1341,7 @@ fn flac_after_id3(path: &Path, magic: &[u8]) -> Option<u64> {
     // The tag's size: four 7-bit bytes, plus the 10-byte header (and a footer if flagged).
     let size = magic[6..10].iter().fold(0u64, |n, b| (n << 7) | (*b & 0x7f) as u64);
     let offset = 10 + size + if magic[5] & 0x10 != 0 { 10 } else { 0 };
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut head = [0u8; 4];
     file.read_exact(&mut head).ok()?;
@@ -1184,7 +1358,7 @@ pub(crate) const MAX_DECODED_SAMPLES: usize = 1 << 26;
 fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, seconds: Option<f64>) -> Result<(Vec<Vec<f32>>, u32), String> {
     use std::io::{Seek, SeekFrom};
     let fail = |e: claxon::Error| format!("cannot decode '{}': {}", path.display(), e);
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     file.seek(SeekFrom::Start(offset)).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
     let mut reader = claxon::FlacReader::new(std::io::BufReader::new(file)).map_err(fail)?;
     let info = reader.streaminfo();
@@ -1226,6 +1400,9 @@ fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, seconds: Op
     Ok((channels, rate))
 }
 
+/// Most bytes of decoded WAVs kept in the conversion cache: older ones go first.
+const AFCONVERT_CACHE_BYTES: u64 = 2 << 30;
+
 /// Decode any format macOS understands to a cached 16-bit WAV.
 fn convert_with_afconvert(path: &Path) -> Result<PathBuf, String> {
     if !cfg!(target_os = "macos") {
@@ -1234,6 +1411,8 @@ fn convert_with_afconvert(path: &Path) -> Result<PathBuf, String> {
             path.display()
         ));
     }
+    // afconvert opens the file itself: hand it only a regular file.
+    check_regular_file(path)?;
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
@@ -1246,14 +1425,79 @@ fn convert_with_afconvert(path: &Path) -> Result<PathBuf, String> {
         return Ok(out);
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let status =
-        std::process::Command::new("afconvert").args(["-f", "WAVE", "-d", "LEI16"]).arg(path).arg(&out).status().map_err(|_| {
+    // Written beside it and moved into place when complete, so a reader never meets half a file.
+    let partial = dir.join(format!("{:016x}.{}.part.wav", hasher.finish(), std::process::id()));
+    let converted = afconvert(path, &partial, MAX_MEDIA_BYTES);
+    if let Err(e) = converted.and_then(|_| std::fs::rename(&partial, &out).map_err(|e| e.to_string())) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    trim_cache(&dir, &out, AFCONVERT_CACHE_BYTES);
+    Ok(out)
+}
+
+/// What afconvert is given to read: never a path it could take for an option.
+fn afconvert_input(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(".").join(path)
+    }
+}
+
+/// Convert `path` to a 16-bit WAV at `out` with afconvert, stopping it once the WAV grows past
+/// `limit` bytes: a few kilobytes of compressed silence can decode to gigabytes.
+fn afconvert(path: &Path, out: &Path, limit: u64) -> Result<(), String> {
+    let mut child = std::process::Command::new("afconvert")
+        .args(["-f", "WAVE", "-d", "LEI16"])
+        .arg(afconvert_input(path))
+        .arg(out)
+        // The MCP server's stdout carries only protocol messages.
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| {
             format!("'{}' is not WAV, AIFF or uncompressed CAF, and afconvert (macOS) is not available to convert it", path.display())
         })?;
-    if !status.success() {
-        return Err(format!("could not decode '{}'", path.display()));
+    let too_large = || std::fs::metadata(out).is_ok_and(|m| m.len() > limit);
+    let error = || format!("'{}' decodes to more than {} MB of audio", path.display(), limit >> 20);
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return match status.success() {
+                true if too_large() => Err(error()),
+                true => Ok(()),
+                false => Err(format!("could not decode '{}'", path.display())),
+            };
+        }
+        if too_large() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    Ok(out)
+}
+
+/// Delete the oldest WAVs in the conversion cache `dir` (never `keep`) until it holds at most `most` bytes.
+fn trim_cache(dir: &Path, keep: &Path, most: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok().filter(|m| m.is_file())?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort();
+    for (_, len, path) in files {
+        if total <= most {
+            break;
+        }
+        if path != keep && std::fs::remove_file(&path).is_ok() {
+            total -= len;
+        }
+    }
 }
 
 /// Read a zone's slice of a file, at most `limit` seconds of it. Also returns
@@ -1281,7 +1525,7 @@ fn raw16_slice(path: &Path, offset: u64, start: u64, end: u64, rate: u32, limit:
     let limit = limit.min(MAX_ZONE_SECONDS);
     let wanted = (limit * rate as f64).ceil() as u64;
     let frames = (end.saturating_sub(start)).min(wanted);
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     file.seek(SeekFrom::Start(offset + start * 2)).map_err(|e| e.to_string())?;
     let mut bytes = vec![0u8; frames as usize * 2];
     file.read_exact(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
@@ -1303,7 +1547,7 @@ fn raw16_slice(path: &Path, offset: u64, start: u64, end: u64, rate: u32, limit:
 /// at byte `offset` of `path`, decoded in memory.
 fn ogg_vorbis_slice(path: &Path, offset: u64, length: u64, limit: f64) -> Result<(Vec<f32>, u32, bool), String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     file.take(length).read_to_end(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
@@ -1422,24 +1666,73 @@ fn load_folder(dir: &Path) -> Result<Vec<Zone>, String> {
 
 // ---- SFZ -------------------------------------------------------------------------
 
+/// Most text an .sfz expands to, with its #includes and #defines (and the most text
+/// one #define may hold): real instruments are well under a megabyte.
+const MAX_SFZ_TEXT: usize = MAX_PRESET_BYTES as usize;
+/// Most bytes read for one .sfz, counting each #include every time it is read.
+const MAX_SFZ_READ: u64 = 4 * MAX_PRESET_BYTES;
+/// Most #includes in one .sfz (a file that includes itself a few times per line
+/// would otherwise be read an exponential number of times).
+const MAX_SFZ_INCLUDES: usize = 10_000;
+
+/// What preprocessing an .sfz has gathered and used so far.
+#[derive(Default)]
+struct SfzText {
+    /// The expanded text.
+    out: String,
+    /// `$NAME` -> value, with the #defines before it already substituted.
+    defines: HashMap<String, String>,
+    /// Bytes held by `defines`.
+    define_bytes: usize,
+    /// Bytes read, includes counted each time.
+    read: u64,
+    includes: usize,
+}
+
+impl SfzText {
+    /// Append `text` with #defines substituted, and a line break.
+    fn push_line(&mut self, text: &str, path: &Path) -> Result<(), String> {
+        let expanded = expand_defines(text, &self.defines, MAX_SFZ_TEXT.saturating_sub(self.out.len()), path)?;
+        self.out.push_str(&expanded);
+        self.out.push('\n');
+        if self.out.len() > MAX_SFZ_TEXT {
+            return Err(too_much_sfz_text(path));
+        }
+        Ok(())
+    }
+}
+
+fn too_much_sfz_text(path: &Path) -> String {
+    format!("'{}' expands to more than {} MB of text (check its #define and #include lines)", path.display(), MAX_SFZ_TEXT >> 20)
+}
+
 /// Expand `#include "file"` (relative to the top-level file's folder) and
 /// `#define $NAME value` (substituted in everything after it).
-fn preprocess_sfz(path: &Path, root: &Path, defines: &mut Vec<(String, String)>, depth: usize) -> Result<String, String> {
+fn preprocess_sfz(path: &Path, root: &Path, state: &mut SfzText, depth: usize) -> Result<(), String> {
     if depth > 16 {
         return Err(format!("'{}': #include nests too deeply", path.display()));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let bytes = read_file(path, MAX_PRESET_BYTES)?;
+    state.read += bytes.len() as u64;
+    if state.read > MAX_SFZ_READ {
+        return Err(format!("'{}' reads more than {} MB through its #include lines", path.display(), MAX_SFZ_READ >> 20));
+    }
     let text = String::from_utf8_lossy(&bytes).to_string();
-    let mut out = String::new();
+    drop(bytes);
     for raw in text.lines() {
         let line = raw.split("//").next().unwrap_or("").trim();
         if let Some(rest) = line.strip_prefix("#define") {
             let mut parts = rest.trim().splitn(2, char::is_whitespace);
             if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
-                defines.retain(|(n, _)| n != name);
-                defines.push((name.to_string(), value.trim().to_string()));
-                // longest names first, so $VEL10 is not replaced as $VEL1 + "0"
-                defines.sort_by_key(|d| std::cmp::Reverse(d.0.len()));
+                // Defines in the value are substituted now, so a value never needs
+                // expanding again (and a chain of defines cannot multiply).
+                let value = expand_defines(value.trim(), &state.defines, MAX_SFZ_TEXT, path)?;
+                let old = state.defines.get(name).map_or(0, |v| name.len() + v.len());
+                state.define_bytes = state.define_bytes - old + name.len() + value.len();
+                if state.define_bytes > MAX_SFZ_TEXT {
+                    return Err(too_much_sfz_text(path));
+                }
+                state.defines.insert(name.to_string(), value);
             }
             continue;
         }
@@ -1450,8 +1743,7 @@ fn preprocess_sfz(path: &Path, root: &Path, defines: &mut Vec<(String, String)>,
         while let Some(at) = rest.find("#include") {
             let before = &rest[..at];
             if !before.trim().is_empty() {
-                out.push_str(&expand_defines(before, defines));
-                out.push('\n');
+                state.push_line(before, path)?;
             }
             let after = rest[at + "#include".len()..].trim_start();
             let (file, remainder) = match after.strip_prefix('"').and_then(|a| a.find('"').map(|end| (&a[..end], &a[end + 1..]))) {
@@ -1462,32 +1754,63 @@ fn preprocess_sfz(path: &Path, root: &Path, defines: &mut Vec<(String, String)>,
                     (&after[..end], &after[end..])
                 }
             };
-            let file = expand_defines(&file.replace('\\', "/"), defines);
-            out.push_str(&preprocess_sfz(&root.join(file.trim()), root, defines, depth + 1)?);
-            out.push('\n');
+            state.includes += 1;
+            if state.includes > MAX_SFZ_INCLUDES {
+                return Err(format!("'{}' has more than {} #include lines", path.display(), MAX_SFZ_INCLUDES));
+            }
+            let file = expand_defines(&file.replace('\\', "/"), &state.defines, 4096, path)?;
+            preprocess_sfz(&root.join(file.trim()), root, state, depth + 1)?;
+            state.out.push('\n');
             rest = remainder;
         }
         if !rest.trim().is_empty() {
-            out.push_str(&expand_defines(rest, defines));
-            out.push('\n');
+            state.push_line(rest, path)?;
         }
+    }
+    Ok(())
+}
+
+/// `text` with each `$NAME` that is defined replaced by its value (the longest name
+/// that matches, so `$VEL10` is not read as `$VEL1` + "0"). Names are `$` and
+/// letters, digits or underscores. Fails past `limit` bytes.
+fn expand_defines(text: &str, defines: &HashMap<String, String>, limit: usize, path: &Path) -> Result<String, String> {
+    if defines.is_empty() || !text.contains('$') {
+        return Ok(text.to_string());
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(found) = text[at..].find('$') {
+        let dollar = at + found;
+        let run = bytes[dollar + 1..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+        // The longest defined name starting here (names are ASCII, so every cut is on a char boundary).
+        let matched = (1..=run).rev().find_map(|n| defines.get(&text[dollar..dollar + 1 + n]).map(|value| (n, value)));
+        match matched {
+            Some((n, value)) => {
+                out.push_str(&text[copied..dollar]);
+                out.push_str(value);
+                copied = dollar + 1 + n;
+                at = copied;
+                if out.len() > limit {
+                    return Err(too_much_sfz_text(path));
+                }
+            }
+            None => at = dollar + 1,
+        }
+    }
+    out.push_str(&text[copied..]);
+    if out.len() > limit {
+        return Err(too_much_sfz_text(path));
     }
     Ok(out)
 }
 
-fn expand_defines(text: &str, defines: &[(String, String)]) -> String {
-    let mut expanded = text.to_string();
-    if expanded.contains('$') {
-        for (name, value) in defines {
-            expanded = expanded.replace(name.as_str(), value);
-        }
-    }
-    expanded
-}
-
 fn load_sfz(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
     let base = path.parent().unwrap_or(Path::new("."));
-    let text = preprocess_sfz(path, base, &mut Vec::new(), 0)?;
+    let mut state = SfzText::default();
+    preprocess_sfz(path, base, &mut state, 0)?;
+    let text = state.out;
     let mut control: HashMap<String, String> = HashMap::new();
     let mut global: HashMap<String, String> = HashMap::new();
     let mut master: HashMap<String, String> = HashMap::new();
@@ -1619,7 +1942,7 @@ fn load_sfz(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
             continue; // round robins beyond what was asked for
         }
         // `transpose` plays the sample N semitones higher: the same as a lower root.
-        let transpose = number(r, "transpose").unwrap_or(0.0) as i32;
+        let transpose = number(r, "transpose").unwrap_or(0.0).clamp(-127.0, 127.0) as i32;
         let root = note(r, "pitch_keycenter").or(key).unwrap_or(60) - transpose;
         let default_path = r.get("default_path").unwrap_or(&fallback_path).replace('\\', "/");
         let file = base.join(&default_path).join(sample.replace('\\', "/"));
@@ -1637,14 +1960,16 @@ fn load_sfz(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
             }
             _ => None,
         };
-        let gain = 10f32.powf(number(r, "volume").unwrap_or(0.0) as f32 / 20.0);
+        // SFZ allows -144 to +6 dB; a little headroom past that, never an infinite gain.
+        let gain = 10f32.powf(number(r, "volume").unwrap_or(0.0).clamp(-144.0, 24.0) as f32 / 20.0);
         let pitched = number(r, "pitch_keytrack") != Some(0.0);
         seen_ranges.push((lo, hi, lovel, hivel));
         zones.push(Zone {
             root,
             lo,
             hi,
-            fine_cents: -number(r, "tune").unwrap_or(0.0),
+            // SFZ allows ±100 cents; ±2 octaves covers every library seen.
+            fine_cents: -number(r, "tune").unwrap_or(0.0).clamp(-2400.0, 2400.0),
             gain,
             data: ZoneAudio::lazy(file, start, end),
             looping,
@@ -1739,7 +2064,7 @@ const LOGIC_TECHNIQUE_CODES: [&str; 13] = ["DN", "DNH", "NH", "SSld", "LSld", "H
 /// name) followed by `size` bytes of data. A set 0x80 bit in the signature's
 /// high byte flags a size field with 0x8000 set.
 fn load_exs(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
-    let b = std::fs::read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let b = read_file(path, MAX_PRESET_BYTES)?;
     if b.len() < 84 || !matches!(&b[16..20], b"TBOS" | b"JBOS" | b"SOBT") {
         return Err(format!("'{}' is not an EXS instrument this version understands", path.display()));
     }
@@ -1824,6 +2149,9 @@ fn load_exs(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
                 });
             }
             3 => {
+                if samples.len() >= MAX_EXS_SAMPLES {
+                    return Err(format!("'{}' names more than {} samples, more than salt loads", path.display(), MAX_EXS_SAMPLES));
+                }
                 let name = c_string(i + 20, 64);
                 let dir = if size >= 80 + 256 { c_string(d + 80, 256) } else { String::new() };
                 let long_name = if size > 336 { c_string(d + 336, 256) } else { String::new() };
@@ -1837,8 +2165,15 @@ fn load_exs(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
         return Err(format!("no zones found in '{}'", path.display()));
     }
 
-    // Resolve sample files.
-    let resolved: Vec<Option<PathBuf>> = samples.iter().map(|(dir, name)| resolve_sample(path, dir, name)).collect();
+    // Resolve sample files: each name once, each folder searched walked once.
+    let mut finder = SampleFinder::default();
+    let mut known: HashMap<(&str, &str), Option<PathBuf>> = HashMap::new();
+    let resolved: Vec<Option<PathBuf>> = samples
+        .iter()
+        .map(|(dir, name)| {
+            known.entry((dir.as_str(), name.as_str())).or_insert_with(|| resolve_sample(path, dir, name, &mut finder)).clone()
+        })
+        .collect();
 
     // Region boundaries per sample, to cap a zone at the next zone's start.
     let mut starts: HashMap<i32, Vec<u64>> = HashMap::new();
@@ -2022,17 +2357,21 @@ fn measured_midi(audio: &[i16], rate: u32) -> Option<f64> {
     Some(69.0 + 12.0 * (sr / lag / 440.0).log2())
 }
 
+/// Most sample records one EXS instrument may name: Logic's largest have a few thousand.
+const MAX_EXS_SAMPLES: usize = 65_536;
+
 /// Find an EXS sample: the stored folder, next to the instrument, or in the
 /// usual Logic sample folders.
-fn resolve_sample(instrument: &Path, dir: &str, name: &str) -> Option<PathBuf> {
+fn resolve_sample(instrument: &Path, dir: &str, name: &str, finder: &mut SampleFinder) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
     // An instrument in a Logic library bundle uses that bundle's samples: an older
     // library elsewhere can hold a different file with the same name.
-    for bundle in crate::setup::logic_bundles() {
+    let (bundles, roots) = finder.places(instrument).clone();
+    for bundle in bundles {
         if instrument.starts_with(&bundle) {
-            if let Some(found) = find_file(&bundle.join("Samples"), name, 6) {
+            if let Some(found) = finder.find(&bundle.join("Samples"), name) {
                 return Some(found);
             }
         }
@@ -2045,28 +2384,57 @@ fn resolve_sample(instrument: &Path, dir: &str, name: &str) -> Option<PathBuf> {
     if beside.is_file() {
         return Some(beside);
     }
-    let home = crate::setup::home().to_string_lossy().into_owned();
-    let mut roots = crate::setup::logic_sample_folders();
-    roots.push(PathBuf::from(&home).join("Music/Audio Music Apps/Sampler Instruments"));
-    roots.push(instrument.parent().map(Path::to_path_buf).unwrap_or_default());
-    roots.iter().find_map(|root| find_file(root, name, 6))
+    roots.iter().find_map(|root| finder.find(root, name))
 }
 
-fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
+/// Finds files by name in folders, walking each folder once (6 folders deep) however many
+/// names are looked up: an instrument naming thousands of missing samples must not walk a
+/// library thousands of times.
+#[derive(Default)]
+struct SampleFinder {
+    files: HashMap<PathBuf, HashMap<std::ffi::OsString, PathBuf>>,
+    /// Logic's library bundles, and the folders to search, found once.
+    places: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
+}
+
+impl SampleFinder {
+    fn places(&mut self, instrument: &Path) -> &(Vec<PathBuf>, Vec<PathBuf>) {
+        self.places.get_or_insert_with(|| {
+            let mut roots = crate::setup::logic_sample_folders();
+            roots.push(crate::setup::home().join("Music/Audio Music Apps/Sampler Instruments"));
+            roots.push(instrument.parent().map(Path::to_path_buf).unwrap_or_default());
+            (crate::setup::logic_bundles(), roots)
+        })
+    }
+
+    /// The file called `name` in `root` or below that a depth-first search looking at each
+    /// folder's files before its subfolders meets first.
+    fn find(&mut self, root: &Path, name: &str) -> Option<PathBuf> {
+        let files = self.files.entry(root.to_path_buf()).or_insert_with(|| {
+            let mut files = HashMap::new();
+            find_file(root, false, 6, &mut crate::setup::Walk::new(), &mut files);
+            files
+        });
+        files.get(std::ffi::OsStr::new(name)).cloned()
+    }
+}
+
+/// Every file in `dir` and below by name, the first met kept (see [`SampleFinder::find`]).
+fn find_file(dir: &Path, linked: bool, depth: usize, walk: &mut crate::setup::Walk, files: &mut HashMap<std::ffi::OsString, PathBuf>) {
     let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            subdirs.push(p);
-        } else if p.file_name().is_some_and(|n| n == name) {
-            return Some(p);
+    for (entry, folder, link) in walk.entries(dir, linked) {
+        if folder {
+            subdirs.push((entry.path(), link));
+        } else {
+            files.entry(entry.file_name()).or_insert_with(|| entry.path());
         }
     }
     if depth == 0 {
-        return None;
+        return;
     }
-    subdirs.iter().find_map(|d| find_file(d, name, depth - 1))
+    for (d, link) in subdirs {
+        find_file(&d, link, depth - 1, walk, files);
+    }
 }
 
 /// Instruments (.exs, .sfz, SoundFont presets, Decent Sampler and Ableton presets) in
@@ -2087,11 +2455,12 @@ pub fn find_instruments(extra_dirs: &[PathBuf], query: &str) -> Vec<PathBuf> {
     // One folder can have several names (a case-insensitive disk: ~/Documents/soundfonts
     // and ~/Documents/SoundFonts): search each folder once.
     let mut seen = std::collections::HashSet::new();
+    let mut walk = crate::setup::Walk::new();
     for root in roots {
         if !seen.insert(folder_identity(&root)) {
             continue;
         }
-        collect_instruments(&root, &query, 6, &mut out);
+        collect_instruments(&root, false, &query, 6, &mut walk, &mut out);
     }
     // Only the sample sources chosen in setup (folders asked for explicitly always count).
     out.retain(|p| extra.iter().any(|e| p.starts_with(e)) || crate::setup::uses(crate::setup::source_of(p)));
@@ -2103,8 +2472,9 @@ pub fn find_instruments(extra_dirs: &[PathBuf], query: &str) -> Vec<PathBuf> {
 /// Every instrument in `folders` (whatever sources are chosen).
 pub(crate) fn instruments_in(folders: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut walk = crate::setup::Walk::new();
     for folder in folders {
-        collect_instruments(folder, "", 8, &mut out);
+        collect_instruments(folder, false, "", 8, &mut walk, &mut out);
     }
     out
 }
@@ -2121,15 +2491,15 @@ pub(crate) fn folder_identity(path: &Path) -> String {
     path.to_string_lossy().to_ascii_lowercase()
 }
 
-fn collect_instruments(dir: &Path, query: &str, depth: usize, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
+/// `linked`: `dir` was reached through a link (see [`crate::setup::Walk`]).
+fn collect_instruments(dir: &Path, linked: bool, query: &str, depth: usize, walk: &mut crate::setup::Walk, out: &mut Vec<PathBuf>) {
+    for (entry, folder, link) in walk.entries(dir, linked) {
         let p = entry.path();
-        if p.is_dir() {
+        if folder {
             // `includes` folders hold fragments that other .sfz files pull in, not instruments
             let fragments = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("includes"));
             if depth > 0 && !fragments {
-                collect_instruments(&p, query, depth - 1, out);
+                collect_instruments(&p, link, query, depth - 1, walk, out);
             }
         } else if (p
             .extension()
@@ -2185,7 +2555,7 @@ pub const GM_DRUM_KEYS: [(&str, &[i32]); 15] = [
 ];
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2449,5 +2819,340 @@ mod tests {
             eprintln!("   soft rms {:.4} hard rms {:.4}", soft, hard);
             assert!(hard > soft * 1.5, "{}: hard hits are louder than soft ones", name);
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("salt_sampler_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Run `f` on another thread, failing (instead of hanging the tests) if it takes
+    /// longer than `seconds`.
+    fn within<T: Send + 'static>(seconds: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(f());
+        });
+        receive.recv_timeout(std::time::Duration::from_secs(seconds)).expect("finishes quickly")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_devices_and_fifos_are_not_instruments() {
+        for device in ["/dev/zero", "/dev/null", "/dev/stdin"] {
+            let device = Path::new(device);
+            if !device.exists() {
+                continue;
+            }
+            // /dev/stdin is whatever the test runner's input is (a terminal, a pipe, /dev/null).
+            if std::fs::metadata(device).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let error = within(5, move || read_file(device, MAX_PRESET_BYTES).unwrap_err());
+            assert!(error.contains("is not a regular file"), "{}", error);
+            let error = within(5, move || Sampler::load(device).unwrap_err());
+            assert!(error.contains("is not a regular file"), "{}", error);
+            assert!(read_audio(device, 0, None).unwrap_err().contains("is not a regular file"));
+        }
+        // A FIFO with no writer: opening it would wait forever; reading it, until the writer is done.
+        let dir = scratch("fifo");
+        let fifo = dir.join("piano.sfz");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("mkfifo is not available: skipping the FIFO checks");
+            return;
+        }
+        let path = fifo.clone();
+        let error = within(5, move || open_file(&path, MAX_PRESET_BYTES).unwrap_err());
+        assert!(error.contains("is not a regular file"), "{}", error);
+        let path = fifo.clone();
+        let error = within(5, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("is not a regular file"), "{}", error);
+        // ... nor as a sample, an #include or a room.
+        std::fs::write(dir.join("include.sfz"), "#include \"piano.sfz\"\n<region> sample=tone.wav key=60\n").unwrap();
+        let path = dir.join("include.sfz");
+        let error = within(5, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("is not a regular file"), "{}", error);
+        let path = fifo.clone();
+        let error = within(5, move || read_audio_stereo(&path).unwrap_err());
+        assert!(error.contains("is not a regular file"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_an_sfz_cannot_include_a_device() {
+        let dir = scratch("include_device");
+        write_wav(&dir.join("tone.wav"), 440.0, 0.2);
+        std::fs::write(dir.join("zero.sfz"), "#include \"/dev/zero\"\n<region> sample=tone.wav key=60\n").unwrap();
+        let path = dir.join("zero.sfz");
+        let error = within(5, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("'/dev/zero' is not a regular file"), "{}", error);
+        // A region that plays /dev/zero is refused when it is read: no sound, nothing read.
+        std::fs::write(dir.join("sample.sfz"), "<region> sample=/dev/zero key=60\n").unwrap();
+        let path = dir.join("sample.sfz");
+        let loaded = within(5, move || Sampler::load(&path).map(|s| s.zones.iter().map(|z| z.data.all().0.len()).sum::<usize>()));
+        assert!(loaded.is_err() || loaded == Ok(0), "{:?}", loaded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_define_chain_cannot_multiply() {
+        let dir = scratch("defines");
+        write_wav(&dir.join("tone.wav"), 440.0, 0.2);
+        // Each define twice the one before: 2^40 copies if expanded.
+        let mut text = String::from("#define $L tone.wav\n");
+        let mut name = String::from("$L");
+        for _ in 0..40 {
+            text.push_str(&format!("#define {}a {}{}\n", name, name, name));
+            name.push('a');
+        }
+        text.push_str(&format!("<region> sample={} key=60\n", name));
+        std::fs::write(dir.join("laughs.sfz"), text).unwrap();
+        let path = dir.join("laughs.sfz");
+        let error = within(10, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("expands to more than 16 MB"), "{}", error);
+        // Many lines, each well inside the limit, add up past it too.
+        let line = format!("<region> sample=tone.wav key=60 // {}\n<region> sample=$BIG key=61\n", "x");
+        let mut text = format!("#define $BIG {}\n", "y".repeat(1 << 20));
+        text.push_str(&line.repeat(20));
+        std::fs::write(dir.join("long.sfz"), text).unwrap();
+        let path = dir.join("long.sfz");
+        let error = within(10, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("expands to more than 16 MB"), "{}", error);
+        // A file that includes itself several times on a line is stopped too.
+        std::fs::write(
+            dir.join("again.sfz"),
+            "#include \"again.sfz\" #include \"again.sfz\" #include \"again.sfz\" #include \"again.sfz\"\n",
+        )
+        .unwrap();
+        let path = dir.join("again.sfz");
+        let error = within(10, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("#include"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_defines_expand_as_before() {
+        let path = Path::new("x.sfz");
+        let mut defines = HashMap::new();
+        defines.insert("$VEL1".to_string(), "1".to_string());
+        defines.insert("$VEL10".to_string(), "10".to_string());
+        defines.insert("$NOTE".to_string(), "c4".to_string());
+        // The longest name wins; an unknown name and a lone `$` stay as written.
+        assert_eq!(
+            expand_defines("lovel=$VEL10 hivel=$VEL1 $VEL100 key=$NOTE $OTHER $", &defines, 1000, path).unwrap(),
+            "lovel=10 hivel=1 100 key=c4 $OTHER $"
+        );
+        assert!(expand_defines("$VEL10", &defines, 1, path).is_err());
+        // A define may use the ones before it.
+        let mut state = SfzText::default();
+        let dir = scratch("define_chain");
+        std::fs::write(dir.join("a.sfz"), "#define $ROOT c4\n#define $KEYS lokey=$ROOT hikey=$ROOT\n<region> $KEYS\n").unwrap();
+        preprocess_sfz(&dir.join("a.sfz"), &dir, &mut state, 0).unwrap();
+        assert_eq!(state.out, "<region> lokey=c4 hikey=c4\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kit_zones_sharing_a_recording_keep_their_own_level() {
+        let dir = scratch("kit_gain");
+        write_wav(&dir.join("hit.wav"), 200.0, 0.3);
+        // One recording for two velocity ranges, the soft one 20 dB down.
+        std::fs::write(
+            dir.join("kit.sfz"),
+            "<region> sample=hit.wav key=36 lovel=1 hivel=80 volume=-20\n<region> sample=hit.wav key=36 lovel=81 hivel=127 volume=0\n",
+        )
+        .unwrap();
+        let kit = load_kit(&dir.join("kit.sfz"), &[36]).unwrap();
+        let peak = |hits: &[DrumHit]| hits[0].0.iter().fold(0i32, |m, s| m.max((*s as i32).abs())) as f64;
+        let (soft, normal) = (peak(&kit[&36].soft), peak(&kit[&36].normal));
+        // The kit's velocity curve ((v/127)^1.7, soft 45, normal 95) on top of the 20 dB.
+        let expected = 10.0 * (95.0f64 / 45.0).powf(1.7);
+        assert!(
+            (normal / soft / expected - 1.0).abs() < 0.05,
+            "normal {} soft {}: ratio {} (expected {})",
+            normal,
+            soft,
+            normal / soft,
+            expected
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An EXS instrument with one zone and `names` sample records.
+    fn exs_naming(names: usize) -> Vec<u8> {
+        let record = |kind: u32, name: &str, data: &[u8]| {
+            let mut r = Vec::new();
+            r.extend(((kind << 24) | 0x0101).to_le_bytes());
+            r.extend((data.len() as u32).to_le_bytes());
+            r.extend([0u8; 8]);
+            r.extend(b"TBOS");
+            let mut field = name.as_bytes().to_vec();
+            field.resize(64, 0);
+            r.extend(field);
+            r.extend(data);
+            r
+        };
+        let mut zone = vec![0u8; 96];
+        zone[1] = 60;
+        zone[7] = 127;
+        zone[16..20].copy_from_slice(&1000u32.to_le_bytes());
+        zone[88..92].copy_from_slice(&(-1i32).to_le_bytes());
+        let mut b = record(0, "inst", &[]);
+        b.extend(record(1, "zone", &zone));
+        for i in 0..names {
+            b.extend(record(3, &format!("missing{:07}.wav", i), &[]));
+        }
+        b
+    }
+
+    #[test]
+    fn test_exs_sample_names_are_looked_up_once() {
+        // Thousands of missing samples beside thousands of files: each folder is walked once,
+        // not once per name.
+        let dir = scratch("exs_names");
+        for i in 0..3000 {
+            let sub = dir.join(format!("d{}", i % 30));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("other{}.wav", i)), b"").unwrap();
+        }
+        let path = dir.join("Many.exs");
+        std::fs::write(&path, exs_naming(3000)).unwrap();
+        let p = path.clone();
+        assert!(within(20, move || Sampler::load(&p).is_err()));
+        // And there is a most.
+        std::fs::write(&path, exs_naming(MAX_EXS_SAMPLES + 1)).unwrap();
+        let error = within(20, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("more than 65536 samples"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_links_that_loop_are_walked_once() {
+        let dir = scratch("link_loops");
+        std::fs::write(dir.join("a.sfz"), "<region> sample=a.wav\n").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let other = scratch("link_loops_other");
+        std::fs::write(other.join("c.sfz"), "<region> sample=c.wav\n").unwrap();
+        // Links to the folder itself and to its parent would loop; links to a file, or to a
+        // library elsewhere, are followed.
+        for (target, link) in
+            [(Path::new("."), dir.join("again")), (Path::new(".."), dir.join("sub/up")), (Path::new("a.sfz"), dir.join("b.sfz"))]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        std::os::unix::fs::symlink(&other, dir.join("elsewhere")).unwrap();
+        let d = dir.clone();
+        let mut found = within(10, move || instruments_in(&[d]));
+        found.sort();
+        assert_eq!(found, vec![dir.join("a.sfz"), dir.join("b.sfz"), dir.join("elsewhere/c.sfz")]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_afconvert_stops_at_its_limit() {
+        assert_eq!(afconvert_input(Path::new("-v.m4a")), Path::new("./-v.m4a"), "never read as an option");
+        assert_eq!(afconvert_input(Path::new("/x/-v.m4a")), Path::new("/x/-v.m4a"));
+        let dir = scratch("afconvert");
+        let path = dir.join("one-second.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: 44_100, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for i in 0..44_100 {
+            writer.write_sample((i % 200) as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let out = dir.join("out.wav");
+        if afconvert(&path, &out, MAX_MEDIA_BYTES).is_err() {
+            eprintln!("afconvert is not available: skipping");
+            return;
+        }
+        assert!(std::fs::metadata(&out).unwrap().len() > 80_000);
+        let error = afconvert(&path, &dir.join("small.wav"), 1_000).unwrap_err();
+        assert!(error.contains("decodes to more than"), "{}", error);
+        // The cache keeps the newest files under its size.
+        for (i, name) in ["old.wav", "mid.wav", "new.wav"].iter().enumerate() {
+            let file = dir.join("cache").join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, vec![0u8; 1000]).unwrap();
+            let when = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + i as u64);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+        }
+        trim_cache(&dir.join("cache"), &dir.join("cache/old.wav"), 2000);
+        assert!(dir.join("cache/old.wav").exists() && !dir.join("cache/mid.wav").exists() && dir.join("cache/new.wav").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A mono 32-bit float WAV of a 220 Hz tone at 22,050 Hz, with `bad` at sample 100.
+    pub fn write_float_wav(path: &Path, bad: f32) {
+        let spec = hound::WavSpec { channels: 1, sample_rate: 22_050, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..22_050 {
+            let v = if i == 100 { bad } else { (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 22_050.0).sin() * 0.5 };
+            w.write_sample(v).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn test_float_samples_that_are_not_numbers_play_as_silence() {
+        let dir = std::env::temp_dir().join(format!("salt_sampler_nan_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, bad) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY].into_iter().enumerate() {
+            let folder = dir.join(i.to_string());
+            std::fs::create_dir_all(&folder).unwrap();
+            write_float_wav(&folder.join("tone A3.wav"), bad);
+            // Read as it is (a `sample` or a room recording): the bad number is silence.
+            let (audio, _) = read_audio(&folder.join("tone A3.wav"), 0, None).unwrap();
+            assert!(audio.iter().all(|s| s.is_finite()) && audio[100] == 0.0, "{}", bad);
+            let (left, right, _) = read_audio_stereo(&folder.join("tone A3.wav")).unwrap();
+            assert!(left.iter().chain(&right).all(|s| s.is_finite()), "{}", bad);
+            let sampler = Sampler::load(&folder).unwrap();
+            let out = sampler.render(220.0, 0.3, 1.0, 80, Envelope::default(), 22_050);
+            assert!(out.iter().all(|s| s.is_finite()) && out.iter().any(|s| s.abs() > 0.01), "{}", bad);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sfz_numbers_out_of_range_play_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("salt_sampler_extreme_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("tone.wav"), 261.63, 1.0);
+        let looped = "loop_mode=loop_continuous loop_start=1000 loop_end=1100";
+        for opcodes in [
+            "transpose=-2000000000",
+            "transpose=2000000000",
+            "tune=1e12",
+            "tune=-1e12",
+            "volume=1000",
+            "volume=-1e30",
+            "transpose=127 tune=2400",
+        ] {
+            for looping in ["", looped] {
+                let sfz = format!("{}_{}.sfz", opcodes.len(), looping.len());
+                std::fs::write(dir.join(&sfz), format!("<region> sample=tone.wav pitch_keycenter=60 {} {}\n", opcodes, looping)).unwrap();
+                let sampler = Sampler::load(&dir.join(&sfz)).unwrap();
+                let start = std::time::Instant::now();
+                let out = sampler.render(261.63, 0.5, 1.0, 80, Envelope::default(), 22_050);
+                assert!(out.iter().all(|s| s.is_finite()), "{} {}", opcodes, looping);
+                assert!(start.elapsed() < std::time::Duration::from_secs(5), "{} {}: {:?}", opcodes, looping, start.elapsed());
+            }
+        }
+        // Within the ranges real libraries use, nothing changes.
+        std::fs::write(
+            dir.join("real.sfz"),
+            "<region> sample=tone.wav key=60 transpose=-12 tune=-35 volume=6\n<region> sample=tone.wav key=61 pitch_keycenter=61\n",
+        )
+        .unwrap();
+        let real = Sampler::load(&dir.join("real.sfz")).unwrap();
+        let (tuned, plain) = (real.zone(60), real.zone(61));
+        assert_eq!((tuned.root, tuned.fine_cents, plain.root), (72, 35.0, 61));
+        assert!((tuned.gain / plain.gain - 10f32.powf(6.0 / 20.0)).abs() < 1e-4, "{} {}", tuned.gain, plain.gain);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

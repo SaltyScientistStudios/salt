@@ -82,6 +82,8 @@ impl Drop for File {
 
 fn open(path: &Path) -> Result<File, String> {
     use std::os::unix::ffi::OsStrExt;
+    // ExtAudioFile opens the path itself: hand it only a regular file.
+    crate::sampler::check_regular_file(path)?;
     let bytes = path.as_os_str().as_bytes();
     unsafe {
         let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, 0);
@@ -100,7 +102,19 @@ fn open(path: &Path) -> Result<File, String> {
 
 /// Frames `start..end` (or to the end of the file) of `path`, at most `max_seconds`
 /// of them, as floats per channel, and the file's sample rate.
+/// Decoding stops at [`crate::sampler::MAX_DECODED_SAMPLES`] samples (all channels together), as
+/// salt's own FLAC and Ogg decoders do: a few kilobytes of compressed silence can decode to hours.
 pub fn read_slice(path: &Path, start: u64, end: Option<u64>, max_seconds: Option<f64>) -> Result<(Vec<Vec<f32>>, u32), String> {
+    read_slice_capped(path, start, end, max_seconds, crate::sampler::MAX_DECODED_SAMPLES as u64)
+}
+
+fn read_slice_capped(
+    path: &Path,
+    start: u64,
+    end: Option<u64>,
+    max_seconds: Option<f64>,
+    most_samples: u64,
+) -> Result<(Vec<Vec<f32>>, u32), String> {
     let file = open(path)?;
     let fail = |what: &str, status: OSStatus| format!("macOS could not {} '{}' (error {})", what, path.display(), status);
     unsafe {
@@ -147,6 +161,7 @@ pub fn read_slice(path: &Path, start: u64, end: Option<u64>, max_seconds: Option
         if let Some(seconds) = max_seconds {
             wanted = wanted.min((seconds * format.sample_rate).ceil() as u64 + 1);
         }
+        wanted = wanted.min(most_samples / channels as u64);
         // The header's length is a claim, not a promise: grow with what really decodes.
         let mut out = vec![Vec::with_capacity(wanted.min(1 << 22) as usize); channels as usize];
         if wanted == 0 {
@@ -180,5 +195,30 @@ pub fn read_slice(path: &Path, start: u64, end: Option<u64>, max_seconds: Option
             done += frames as u64;
         }
         Ok((out, format.sample_rate as u32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decoding_stops_at_the_sample_cap() {
+        let dir = std::env::temp_dir().join(format!("salt_ext_audio_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("two-seconds.wav");
+        let spec = hound::WavSpec { channels: 2, sample_rate: 8_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for i in 0..32_000 {
+            writer.write_sample((i % 100) as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        // With no seconds limit, a file is read up to the cap (both channels counted).
+        let (channels, rate) = read_slice_capped(&path, 0, None, None, 10_000).unwrap();
+        assert_eq!((channels.len(), rate), (2, 8_000));
+        assert_eq!(channels[0].len(), 5_000);
+        let (channels, _) = read_slice(&path, 0, None, None).unwrap();
+        assert_eq!(channels[0].len(), 16_000, "an ordinary file is read whole");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

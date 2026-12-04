@@ -1,6 +1,6 @@
 {
   "name": "salt-lang",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Adaptive game music for the web: salt's player on the Web Audio API, a Phaser 3 plugin, and salt compiled to WebAssembly to render .slt songs in the browser",
   "type": "module",
   "main": "./salt-music.js",

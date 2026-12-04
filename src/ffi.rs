@@ -12,8 +12,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_float, c_int, CStr, CString};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
-use std::thread::ThreadId;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A player for C callers: a [`GameMusic`] plus the text it hands back across the
 /// C interface (the last error, the status line). Create one with
@@ -25,21 +24,41 @@ pub struct SaltMusic {
 }
 
 /// Text handed to C, one string per calling thread: a pointer one thread holds stays valid
-/// while other threads fail or ask for the status, until that thread's next call.
-#[derive(Default)]
-struct Texts(Mutex<HashMap<ThreadId, CString>>);
+/// while other threads fail or ask for the status, until that thread's next call. The
+/// strings live in each thread's own storage, so they go when the thread ends (a game's
+/// short-lived worker threads leave nothing behind).
+struct Texts(u64);
+
+thread_local! {
+    static TEXTS: std::cell::RefCell<HashMap<u64, CString>> = std::cell::RefCell::new(HashMap::new());
+}
+
+impl Default for Texts {
+    fn default() -> Texts {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Texts(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 impl Texts {
     fn set(&self, text: String) -> *const c_char {
-        let mut texts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = texts.entry(std::thread::current().id()).or_default();
-        *slot = CString::new(text.replace('\0', " ")).unwrap_or_default();
-        slot.as_ptr()
+        TEXTS.with(|texts| {
+            let mut texts = texts.borrow_mut();
+            let slot = texts.entry(self.0).or_default();
+            *slot = CString::new(text.replace('\0', " ")).unwrap_or_default();
+            slot.as_ptr()
+        })
     }
 
     fn get(&self) -> *const c_char {
-        let mut texts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        texts.entry(std::thread::current().id()).or_default().as_ptr()
+        TEXTS.with(|texts| texts.borrow_mut().entry(self.0).or_default().as_ptr())
+    }
+}
+
+impl Drop for Texts {
+    fn drop(&mut self) {
+        // This thread's copy (other threads' go when they end).
+        let _ = TEXTS.try_with(|texts| texts.borrow_mut().remove(&self.0));
     }
 }
 
@@ -96,13 +115,16 @@ unsafe fn with_player(m: *mut SaltMusic, f: impl FnOnce(&SaltMusic) -> c_int) ->
     }
 }
 
-/// Create a player producing audio at `sample_rate`. Free it with `salt_music_free`.
-/// NULL if it could not be created.
+/// Create a player producing audio at `sample_rate` (8000 to 192000 Hz). Free it with
+/// `salt_music_free`. NULL if it could not be created (a rate outside that range).
 #[no_mangle]
 pub extern "C" fn salt_music_new(sample_rate: u32) -> *mut SaltMusic {
+    if !crate::driver::SAMPLE_RATES.contains(&sample_rate) {
+        return std::ptr::null_mut();
+    }
     guard(std::ptr::null_mut(), || {
         Box::into_raw(Box::new(SaltMusic {
-            music: GameMusic::new(sample_rate.max(8_000)),
+            music: GameMusic::new(sample_rate),
             last_error: Texts::default(),
             status_text: Texts::default(),
         }))
@@ -205,14 +227,24 @@ pub unsafe extern "C" fn salt_music_unload(m: *mut SaltMusic, song: *const c_cha
     }
 }
 
-/// 1 when the song has finished rendering, else 0.
+/// 1 when the song has finished rendering, 0 while it renders (or when there is no such
+/// song), -1 when rendering failed and no earlier version is loaded (`salt_music_last_error`
+/// says why; loading the song again tries again).
 ///
 /// # Safety
 /// `song` must be a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn salt_music_is_ready(m: *mut SaltMusic, song: *const c_char) -> c_int {
     match (player(m), text(song)) {
-        (Some(p), Some(song)) => guard(0, || p.music.is_ready(song) as c_int),
+        (Some(p), Some(song)) => guard(0, || {
+            if p.music.is_ready(song) {
+                return 1;
+            }
+            match p.music.load_error(song) {
+                Some(why) if p.music.song_info(song).is_some() => p.fail(why),
+                _ => 0,
+            }
+        }),
         _ => 0,
     }
 }
@@ -432,6 +464,48 @@ mod tests {
             salt_music_fill(null, out.as_mut_ptr(), 4000, 2);
             assert!(out.iter().all(|s| *s == 0.0));
             assert!(salt_music_status(null).is_null());
+        }
+    }
+
+    #[test]
+    fn test_c_interface_failures() {
+        unsafe {
+            // A rate salt does not play at: no player.
+            assert!(salt_music_new(0).is_null());
+            assert!(salt_music_new(1_000_000).is_null());
+            let m = salt_music_new(8_000);
+            let song = c"section a\n  piano q1 q3 q5 q8 |\nend_section\n";
+            assert_eq!(salt_music_load(m, c"s".as_ptr(), song.as_ptr(), std::ptr::null(), 0), 0);
+            assert!((*m).music.wait_until_ready("s", std::time::Duration::from_secs(20)));
+            assert_eq!(salt_music_is_ready(m, c"s".as_ptr()), 1);
+            assert_eq!(salt_music_is_ready(m, c"nothing".as_ptr()), 0);
+            // A render that fails: -1, and the last error says why.
+            (*m).music.load_failing("broken", "s", "a damaged sample file");
+            let mut ready = 0;
+            for _ in 0..4000 {
+                ready = salt_music_is_ready(m, c"broken".as_ptr());
+                if ready != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(ready, -1);
+            let error = CStr::from_ptr(salt_music_last_error(m)).to_str().unwrap().to_string();
+            assert!(error.contains("a damaged sample file"), "{}", error);
+            // Each thread has its own last error: one thread failing leaves another's text alone.
+            let held = salt_music_last_error(m);
+            let address = m as usize;
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(move || {
+                        let m = address as *mut SaltMusic;
+                        assert_eq!(salt_music_play(m, c"elsewhere".as_ptr()), -1);
+                        assert!(CStr::from_ptr(salt_music_last_error(m)).to_str().unwrap().contains("elsewhere"));
+                    });
+                }
+            });
+            assert_eq!(CStr::from_ptr(held).to_str().unwrap(), error);
+            salt_music_free(m);
         }
     }
 }

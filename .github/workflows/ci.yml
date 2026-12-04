@@ -100,6 +100,7 @@ jobs:
       - run: cargo build --release --locked --target wasm32-unknown-unknown --no-default-features --lib
       - run: node examples/wasm_smoke.mjs target/wasm32-unknown-unknown/release/salt.wasm
       - run: node --check bindings/web/salt-music.js && node --check bindings/web/salt-phaser.js && node --check bindings/web/salt-worker.js
+      - run: node examples/web_player_smoke.mjs
       - name: The npm package holds what it names
         run: |
           cp target/wasm32-unknown-unknown/release/salt.wasm LICENSE-MIT LICENSE-APACHE bindings/web/

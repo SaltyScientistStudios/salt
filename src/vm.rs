@@ -113,6 +113,10 @@ pub struct VM {
     hit_layer: Option<u8>,
     /// A drum line's own settings (volume, pan, effects) while it is read.
     hit_line: Option<HitLine>,
+    /// Whether a `key` or `scale` was set outside any section, and the sections that
+    /// set their own (for [`MusicEngine::declared_keys`]).
+    key_declared: bool,
+    keyed_sections: std::collections::HashSet<String>,
     /// Voice settings made outside any section (the song defaults).
     global_voice: Voice,
     /// Voice settings in effect right now.
@@ -160,6 +164,8 @@ impl VM {
             hairpin: None,
             hit_layer: None,
             hit_line: None,
+            key_declared: false,
+            keyed_sections: std::collections::HashSet::new(),
             global_voice: Voice::default(),
             voice: Voice::default(),
             last_note: None,
@@ -364,7 +370,7 @@ impl VM {
             .find(|p| p.is_file())
             .ok_or_else(|| format!("sample file '{}' not found", filename))?;
 
-        let head = std::fs::read(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let head = crate::sampler::read_file(&path, crate::sampler::MAX_MEDIA_BYTES)?;
         if head.starts_with(b"version https://git-lfs") {
             return Err(format!("{} is a Git LFS pointer, not audio (run `git lfs pull` to download it)", path.display()));
         }
@@ -377,7 +383,10 @@ impl VM {
                 let max = (1i64 << (spec.bits_per_sample - 1)) as f32;
                 reader.samples::<i32>().filter_map(Result::ok).map(|s| s as f32 / max).collect()
             }
-            hound::SampleFormat::Float => reader.samples::<f32>().filter_map(Result::ok).collect(),
+            // NaN or infinity (a damaged file) plays as silence instead of spreading through the mix.
+            hound::SampleFormat::Float => {
+                reader.samples::<f32>().filter_map(Result::ok).map(|s| if s.is_finite() { s } else { 0.0 }).collect()
+            }
         };
         let channels = spec.channels.max(1) as usize;
         let mono = if channels > 1 { samples.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32).collect() } else { samples };
@@ -454,7 +463,10 @@ impl VM {
     }
 
     fn run(&mut self, chunk: &Chunk) {
+        let (mut checked, mut last_offset) = (self.errors.len(), 0);
         for (offset, op) in chunk.instructions() {
+            self.name_phrase_errors(chunk, &mut checked, last_offset);
+            last_offset = offset;
             let arg = offset + 1;
             let line = chunk.get_line(offset);
             self.line = line;
@@ -491,7 +503,7 @@ impl VM {
                 }
                 x if x == OpCode::OpBpm as u8 => self.music_engine.set_bpm(Self::number(chunk, arg)),
                 x if x == OpCode::OpBpmFromStack as u8 => {
-                    if let Some(bpm) = self.pop_number(line, "bpm") {
+                    if let Some(bpm) = self.pop_number(line, "bpm").and_then(|bpm| self.valid_bpm(bpm, line)) {
                         self.music_engine.set_bpm(bpm);
                     }
                 }
@@ -499,7 +511,7 @@ impl VM {
                     self.music_engine.set_current_section_bpm(Self::number(chunk, arg));
                 }
                 x if x == OpCode::OpSectionBpmFromStack as u8 => {
-                    if let Some(bpm) = self.pop_number(line, "bpm") {
+                    if let Some(bpm) = self.pop_number(line, "bpm").and_then(|bpm| self.valid_bpm(bpm, line)) {
                         self.music_engine.set_current_section_bpm(bpm);
                     }
                 }
@@ -581,7 +593,10 @@ impl VM {
                 x if x == OpCode::OpScale as u8 => {
                     let name = Self::string(chunk, arg);
                     match Scale::parse(&name) {
-                        Some(scale) => self.set_voice(|v| v.scale = scale.clone()),
+                        Some(scale) => {
+                            self.declare_key(&scale);
+                            self.set_voice(|v| v.scale = scale.clone())
+                        }
                         None => self.errors.push(crate::error::Error::new(line as usize, format!("Unknown scale '{}'", name))),
                     }
                 }
@@ -847,6 +862,37 @@ impl VM {
                 _ => {} // OpReturn and arithmetic opcodes are not used by the language yet
             }
         }
+        self.name_phrase_errors(chunk, &mut checked, last_offset);
+    }
+
+    /// A tempo from a variable, held to the same range as a written one.
+    fn valid_bpm(&mut self, bpm: f64, line: u64) -> Option<f64> {
+        use crate::parser::{MAX_BPM, MIN_BPM};
+        if (MIN_BPM..=MAX_BPM).contains(&bpm) {
+            return Some(bpm);
+        }
+        self.errors.push(crate::error::Error::new(
+            line as usize,
+            format!(
+                "Invalid BPM {}: use a number from {} to {}",
+                if bpm.abs() < 1e9 { bpm.to_string() } else { format!("{:e}", bpm) },
+                MIN_BPM,
+                MAX_BPM
+            ),
+        ));
+        None
+    }
+
+    /// Errors the op at `offset` raised while playing a phrase's notes say which phrase.
+    fn name_phrase_errors(&mut self, chunk: &Chunk, checked: &mut usize, offset: usize) {
+        if self.errors.len() > *checked {
+            if let Some(name) = chunk.phrase_at(offset) {
+                for error in &mut self.errors[*checked..] {
+                    error.message = format!("{} (in phrase '{}')", error.message, name);
+                }
+            }
+        }
+        *checked = self.errors.len();
     }
 
     fn emit(&mut self, text: String) {
@@ -896,6 +942,21 @@ impl VM {
         self.voice.velocity = velocity;
     }
 
+    /// Note a `key` or `scale` for [`MusicEngine::declared_keys`]: outside a section it
+    /// is the key of the sections that follow; inside one, the first sets its key.
+    fn declare_key(&mut self, scale: &Scale) {
+        let Some(mut top) = self.music_engine.current_section.clone() else {
+            self.key_declared = true;
+            return;
+        };
+        while let Some(parent) = self.music_engine.sections.get(&top).and_then(|s| s.parent.clone()) {
+            top = parent;
+        }
+        if self.keyed_sections.insert(top.clone()) {
+            self.music_engine.declared_keys.insert(top, scale.clone());
+        }
+    }
+
     fn begin_section(&mut self, name: String) {
         self.hairpin = None;
         if name.contains('~') {
@@ -919,6 +980,10 @@ impl VM {
         } else {
             self.music_engine.add_section(name.clone());
             self.voice = self.global_voice.clone();
+            self.keyed_sections.remove(&name);
+            if self.key_declared {
+                self.music_engine.declared_keys.insert(name.clone(), self.global_voice.scale.clone());
+            }
         }
         self.cursors.insert(name, 0.0);
         self.last_note = None;
@@ -1011,7 +1076,9 @@ impl VM {
     /// with (for `salt-lang upgrade`).
     fn record_origin(&mut self, origin: usize, midi: Option<i32>, shift: i32) {
         if let (true, Some(midi)) = (origin > 0, midi) {
-            self.pitch_origins.entry(origin - 1).or_default().insert((midi, shift));
+            // The pitch as written: `transpose` moves note names too.
+            let written = midi - self.voice.transpose;
+            self.pitch_origins.entry(origin - 1).or_default().insert((written, shift));
         }
     }
 
@@ -2079,6 +2146,41 @@ mod tests {
             let engine = vm.get_music_engine();
             assert_eq!(engine.sections["m~1"].notes.len(), 3, "{}", source);
         }
+    }
+
+    #[test]
+    fn test_a_wrapped_line_may_start_with_any_note_item() {
+        // A phrase, a dynamic, a slide, or tabs for the indent: still the line above, carried on.
+        for wrapped in ["       hook |", "       mf q4 q5 h6 |", "       mf: q4 q5 h6 |", "\t\tq4 q5 h6 |"] {
+            let source = format!("phrase hook = q4 q5 h6 |\nsection m\n    bell octave 6 q1 q2 h3 |\n{}\nend_section", wrapped);
+            let compiled = crate::driver::compile(&source, None, false);
+            assert!(compiled.ok(), "{:?}: {:?}", wrapped, compiled.errors);
+            let line = &compiled.song.sections["m~1"];
+            assert_eq!(line.notes.len(), 6, "{:?}", wrapped);
+            assert_eq!(line.notes[3].start, 4.0, "{:?}", wrapped);
+            assert!(!compiled.song.sections.contains_key("m~2"), "{:?}", wrapped);
+        }
+    }
+
+    #[test]
+    fn test_phrases_that_multiply_stop_with_an_error() {
+        // Each level repeats the one below twenty times: 20^8 bars if nothing stopped it.
+        let mut source = format!("phrase p0 = {}\n", "| ".repeat(20));
+        for level in 1..8 {
+            source.push_str(&format!("phrase p{} = {}\n", level, format!("p{} ", level - 1).repeat(20)));
+        }
+        source.push_str("section a\n  piano p7\nend_section\n");
+        let started = std::time::Instant::now();
+        let compiled = crate::driver::compile(&source, None, false);
+        assert!(compiled.errors.iter().any(|e| e.contains("too many notes")), "{:?}", compiled.errors);
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn test_a_phrase_named_like_a_setting_does_not_wrap() {
+        let source = "phrase octave = q1 q2 q3 q4 |\nsection a\n  piano q1 q2 q3 q4 |\n    octave 5\nend_section\n";
+        let compiled = crate::driver::compile(source, None, false);
+        assert!(!compiled.errors.iter().any(|e| e.contains("Unexpected '5'")), "{:?}", compiled.errors);
     }
 
     // ---- sample libraries are optional ------------------------------------------
