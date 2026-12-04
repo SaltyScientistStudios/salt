@@ -92,6 +92,8 @@
 //!   `.sf3` SoundFonts, Decent Sampler and Ableton Live presets, folders of samples).
 //! - [`reverb`], [`snes`] and [`effects`] (a line's chain: drive, crush, filters, and its
 //!   sends to the reverb and echo) are effects.
+//! - [`compose`] writes songs from a brief: a genre from a dozen families (or a mix of them,
+//!   "bossa nova verses with a rock chorus"), a key, a tempo, how bright and how busy.
 //! - [`analysis`] describes how a song sounds, for writers who cannot hear it; [`listen`]
 //!   describes a recording and writes a salt sketch of it.
 //! - [`setup`] chooses and downloads sample libraries; [`score`] writes MusicXML;
@@ -102,6 +104,7 @@
 // The engine: what games and tools build on.
 pub mod analysis;
 pub mod brief;
+pub mod compose;
 pub mod daw;
 pub mod driver;
 pub mod effects;

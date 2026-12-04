@@ -7,11 +7,14 @@ machine. A fun extra: it is off until you start it, and one button turns it off 
 
 - `/music` opens the pane beside the chat and starts the music.
 - `/music lofi and chill`, `/music jazz`, `/music metal while we bang code out`: say what you like.
-  Saying it to Claude works too ("start a jazz song while we work"). Eight styles (lofi, jazz,
-  ambient, acoustic, orchestral, chiptune, synthwave, rock); other genres find the nearest one
-  (bossa nova plays jazz, house synthwave, thrash metal a heavier rock).
+  Saying it to Claude works too ("start a jazz song while we work"). About a hundred genres in
+  twelve families: rock, metal, pop, hip-hop and R&B, electronic, jazz and blues, soul and funk,
+  country and folk, classical, Latin, Caribbean and African, and flamenco, fado, filmi and
+  qawwali. Mix them within one song: `/music bossa nova verses with a rock chorus`,
+  `/music cool jazz with a metal bridge` (verses are the calm part, the chorus the groove, the
+  bridge the tension).
 - `/music next` (or **Next**): skip to a different kind of song. When you named a style it stays
-  in that style; otherwise it moves to another one.
+  in that style; otherwise it moves to another family.
 - `/music save` (or **Save**): keep the playing song as a `.slt` file in `~/Music/salt`. Play it again
   with `salt-lang mood ~/Music/salt/<song>.slt`, or open it in any salt editor.
 - `/music keep`: hold this song; `/music vary`: new songs again.
@@ -25,8 +28,10 @@ and **✕** (turn it off).
 ## What you hear
 
 Every song is new: salt's composer writes one in your style every few minutes (key, tempo,
-harmony, instruments, grooves and tunes all vary; over a thousand distinct songs per style), and
-the player moves to it at the end of a section. Each song has three moods that follow Claude:
+harmony, instruments, grooves and tunes all vary), and the player moves to it at the end of a
+section. Without a style of yours it drifts slowly: each song is a little calmer or busier,
+darker or brighter than the last, and now and then it steps to a neighbouring genre (house to
+deep house, boom bap to cool jazz). A style you named, or **keep**, holds it. Each song has three moods that follow Claude:
 
 | Claude is...                         | The music                                   |
 | ------------------------------------ | ------------------------------------------- |

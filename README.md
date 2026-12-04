@@ -147,6 +147,7 @@ enemies are near". The agent's tools:
 | `instrument_catalog` | Recommended sampled instruments that are installed, with roles, measured tuning, a declaration to copy, and which may ship in a game |
 | `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets, Decent Sampler and Ableton presets) |
 | `plan_song` | Turn your description of a song into a brief the song is then checked against |
+| `compose_song` | Write a whole song in a genre, or a mix by part ("bossa nova verses with a rock chorus"), to start from |
 | `check_song` | Compile without playing: errors with suggestions, or the arrangement, and the brief's lines it meets |
 | `analyze_song` | The "ears": the loudness arc, the chords that sound in each bar, clashes, sour melody notes, the melody's shape, tuning, grating sounds and the balance of the mix |
 | `show_notes` | One section bar by bar: every part's notes by name, with the chord |
@@ -172,9 +173,14 @@ own instruments to the catalog.
 
 `salt-lang mood` plays background music that changes with what you are doing: each song has
 three moods (focus, work, tension), `layer N` parts that come in as the intensity rises, and a
-`done` stinger. It writes a new song every few minutes, in eight styles, with salt's own synth
-patches and effect chains, and moves to it at the end of a section. Anything can steer it over
-HTTP on 127.0.0.1:7879; `/api/save` keeps the playing song as a `.slt` file.
+`done` stinger. It writes a new song every few minutes and moves to it at the end of a section.
+The songs come from salt's composer (`salt::compose`): about a hundred genres in twelve families,
+from thrash metal and drum and bass to bossa nova, fado and qawwali, each with its own grooves,
+harmony, bass lines, shippable instruments and effect chains. Words pick them, also mixed within
+one song (`--style "bossa nova verses with a rock chorus"`). Left to itself it drifts: each song
+moves energy and brightness a little and now and then steps to a neighbouring genre; a style you
+named stays. Anything can steer it over HTTP on 127.0.0.1:7879; `/api/save` keeps the playing
+song as a `.slt` file.
 
 The **salt-music** plugin for Claude Code drives it from Claude's work: calm while Claude reads,
 a groove while it edits, tension while tests run, a stinger when it is done, then quieter until

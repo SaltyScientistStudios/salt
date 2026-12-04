@@ -5,8 +5,10 @@
 //! intensity rises, and short sections (`done`) are stingers. Moods change at the end of a
 //! section and intensity fades over seconds, so the music moves slowly but surely.
 //!
-//! Every few minutes it writes a new song in the same style ([`compose`]) and moves to it at a
-//! section end; a brief (`POST /api/song`, JSON: style, key, tempo, energy, brightness,
+//! Every few minutes it writes a variation ([`compose::drift`]): a little more or less energy
+//! and brightness, and now and then a step to a neighbouring genre, so over an afternoon the
+//! music wanders slowly between genres (unless the listener named a style, or asked to keep the
+//! song). It moves to the new song at a section end. A brief (`POST /api/song`, JSON: style, key, tempo, energy, brightness,
 //! instruments, title) asks for a particular one, for example from an agent that knows what is
 //! being worked on. `keep` holds the current song. `rest` winds the music down, a layer at a
 //! time and then softer, until the next request.
@@ -15,10 +17,8 @@
 //! pause button and a save button (`POST /api/save` writes the playing song to `~/Music/salt`).
 //! Without a song or a style it starts with `examples/songs/work_moods.slt`.
 
-pub mod compose;
-
-use compose::{Brief, Song};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use salt::compose::{self, Brief, Song};
 use salt::game::{GameMusic, When};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -40,21 +40,26 @@ const REST_FIRST: Duration = Duration::from_secs(3);
 const REST_FLOOR: f32 = 0.35;
 
 pub const USAGE: &str = "\
-salt-lang mood [song.slt] [--style lofi|jazz|ambient|acoustic|orchestral|chiptune] [--port N]
-               [--mood NAME] [--intensity N] [--volume V] [--stopped] [--vary MINUTES] [--keepalive S] [--save-dir DIR] [--print]
+salt-lang mood [song.slt] [--style WORDS] [--port N]
+               [--mood NAME] [--intensity N] [--volume V] [--stopped] [--vary MINUTES] [--keepalive S] [--save-dir DIR] [--print [--seed N]]
   Background music with moods. Each section is a mood (focus, work, tension) that loops until
   another is asked for; it changes at the end of a section. `layer N` parts come in as the
-  intensity rises. Every few minutes (--vary, default 4; 0 never) salt writes a new song in the
-  same style and moves to it. With a song file it plays that song and writes no new ones.
+  intensity rises. Every few minutes (--vary, default 4; 0 never) salt writes a variation and
+  moves to it: a little more or less energy, now and then a neighbouring genre (never with
+  --style, which holds the style). With a song file it plays that song and writes no new ones.
+  --style takes a genre or a mix in words: \"bossa nova\", \"thrash metal\", \"jazz verses with a
+  rock chorus\" (genres from rock, metal, pop, hip-hop, electronic, jazz and blues, soul, country
+  and folk, classical, latin, caribbean and african, flamenco, fado, filmi and qawwali).
   Controls: http://127.0.0.1:7879/ (a page), or POST with the header `X-Salt: 1`:
     /api/mood?name=work[&intensity=2][&when=end|bar|now]   /api/intensity?value=2
-    /api/song (a JSON brief: style, key, tempo, energy, brightness, keys, pad, lead, bass, title)
+    /api/song (a JSON brief: style, key, tempo, energy, brightness, keys, pad, lead, bass, title;
+               \"hold\": true when the listener chose the style, so variations keep to it)
     /api/keep?on=1   /api/rest   /api/volume?value=0.8   /api/sting?name=done
     /api/next[?style=same] (skips to a different kind of song at the next bar; same: in the same style)
     /api/save (writes the playing song to --save-dir, default ~/Music/salt, as title.slt)
     /api/play   /api/stop   /api/quit
   GET /api/state answers what is playing. --keepalive S quits after S seconds without a request.
-  --print writes one song in the style and prints it instead of playing.";
+  --print writes one song in the style and prints it instead of playing (--seed N: the same one again).";
 
 /// One loaded song.
 #[derive(Clone)]
@@ -149,7 +154,8 @@ pub fn run(args: &[String]) -> i32 {
     let style = option(args, "--style");
     if args.iter().any(|a| a == "--print") {
         // Write one song and show it, to read, keep or edit.
-        print!("{}", compose::compose(&Brief { style, ..Brief::default() }, seed()).source);
+        let seed = option(args, "--seed").and_then(|s| s.parse::<u64>().ok()).unwrap_or_else(seed);
+        print!("{}", compose::compose(&Brief { style, ..Brief::default() }, seed).source);
         return 0;
     }
 
@@ -162,7 +168,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    let brief = Brief { style: style.clone(), ..Brief::default() };
+    let brief = Brief { style: style.clone(), hold: style.is_some(), ..Brief::default() };
     let (source, base_dir, first) = match (&path, &style) {
         (Some(p), _) => match std::fs::read_to_string(p) {
             Ok(s) => {
@@ -198,7 +204,7 @@ pub fn run(args: &[String]) -> i32 {
                 name: "song1".into(),
                 number: 1,
                 title: "Work Moods".into(),
-                style: "lofi".into(),
+                style: "lo-fi hip-hop".into(),
                 summary: "D major, 80 bpm, rhodes and kalimba".into(),
                 source: Arc::from(DEFAULT_SONG),
                 saved: None,
@@ -354,9 +360,23 @@ fn next_song(shared: &Arc<Shared>, keep_style: bool) {
     let last = {
         let mut wish = shared.wish();
         wake(shared, &mut wish);
-        wish.song.made.as_deref().cloned().unwrap_or_else(|| Song {
-            // The built-in song (or yours): lofi, calm, Rhodes and kalimba.
-            style: wish.brief.style.clone().unwrap_or_else(|| "lofi".into()),
+        made(&wish)
+    };
+    let keep_style = keep_style && compose::find_genre(&last.style).is_some();
+    let brief = compose::contrast(&last, keep_style, seed());
+    new_song_at(shared, brief, When::NextBar);
+}
+
+/// How the playing song was written; for the built-in song (or yours), what it is like:
+/// lo-fi, calm, Rhodes and kalimba.
+fn made(wish: &Wish) -> Song {
+    wish.song.made.as_deref().cloned().unwrap_or_else(|| {
+        let style = wish.brief.style.clone().unwrap_or_else(|| "lo-fi hip-hop".into());
+        let genre = compose::find_genre(&style).map(|g| g.name).unwrap_or("lo-fi hip-hop").to_string();
+        Song {
+            family: compose::genres::genre(&genre).map(|g| g.family).unwrap_or("hiphop").to_string(),
+            genres: [genre.clone(), genre.clone(), genre],
+            style,
             energy: 0.4,
             brightness: 0.5,
             instruments: vec!["rhodes".into(), "kalimba".into(), "warmpad".into(), "fbass".into()],
@@ -364,11 +384,8 @@ fn next_song(shared: &Arc<Shared>, keep_style: bool) {
             fingerprint: String::new(),
             title: String::new(),
             summary: String::new(),
-        })
-    };
-    let keep_style = keep_style && compose::STYLES.contains(&last.style.as_str());
-    let brief = compose::contrast(&last, keep_style, seed());
-    new_song_at(shared, brief, When::NextBar);
+        }
+    })
 }
 
 /// Once a second: rest a step further, or start a new song when it is time.
@@ -389,11 +406,9 @@ fn tick(shared: &Arc<Shared>) {
     }
     let due = shared.vary.is_some_and(|every| wish.last_song_at.elapsed() >= every);
     if due && !wish.keep && wish.next.is_none() && wish.resting.is_none() {
-        // A variation: the same style and brief, new everything else.
-        let mut brief = wish.brief.clone();
-        brief.title = None;
-        brief.key = None;
-        brief.tempo = None;
+        // A variation: a little more or less energy and brightness, now and then a
+        // neighbouring genre (unless the listener chose this style).
+        let brief = compose::drift(&wish.brief, &made(&wish), seed());
         drop(wish);
         new_song(shared, brief);
     }
@@ -744,6 +759,7 @@ fn state_json(shared: &Shared) -> String {
         "reason": wish.reason,
         "resting": wish.resting.is_some(),
         "keep": wish.keep,
+        "hold": wish.brief.hold,
         "bar": s.bar,
         "moods": MOODS,
         "song": {"number": wish.song.number, "title": wish.song.title, "style": wish.song.style, "summary": wish.song.summary},

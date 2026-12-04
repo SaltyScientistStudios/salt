@@ -147,6 +147,8 @@ test('/music with words sets the taste and asks for a song in it', async ($, on)
   expect(store.get('style')).toBe('lofi and chill')
   expect(store.get('enabled')).toBe(true)
   expect(player.heard.some(r => r.startsWith('/api/song?force=1'))).toBe(true)
+  // A taste the listener named holds: the player does not drift away from it.
+  expect(player.bodies.some(b => JSON.parse(b).hold === true)).toBe(true)
 })
 
 test('the pane skips, saves, keeps and turns the feature off', async ($, on) => {
