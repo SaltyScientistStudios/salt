@@ -2059,6 +2059,28 @@ mod tests {
         assert_eq!(engine.sections["m"].instrument_events["kick"], vec![(1.0, 4.0)]);
     }
 
+    #[test]
+    fn test_a_wrapped_line_carries_on_the_instrument_line_above() {
+        // Indented past the instrument's name: the same line, bar 2 after bar 1.
+        let vm = run_source("section m\n  bell octave 6 q1 q2 h3 |\n       q4 q5 h6 |\n         q1 h.2 |\n  kick \"x...\"\nend_section");
+        let engine = vm.get_music_engine();
+        let line = &engine.sections["m~1"];
+        let starts: Vec<f64> = line.notes.iter().map(|n| n.start).collect();
+        assert_eq!(starts, vec![0.0, 1.0, 2.0, 4.0, 5.0, 6.0, 8.0, 9.0]);
+        assert!(line.notes.iter().all(|n| n.wave == Wave::Bell));
+        assert!(!engine.sections.contains_key("m~2"), "no second part: {:?}", engine.sections.keys().collect::<Vec<_>>());
+
+        // At the names' own column, or after another line, notes are a part of their own as before.
+        for source in [
+            "section m\n  bell octave 6 q1 q2 h3 |\n  q4 q5 h6 |\nend_section",
+            "section m\n  bell octave 6 q1 q2 h3 |\n  kick \"x...\"\n       q4 q5 h6 |\nend_section",
+        ] {
+            let vm = run_source(source);
+            let engine = vm.get_music_engine();
+            assert_eq!(engine.sections["m~1"].notes.len(), 3, "{}", source);
+        }
+    }
+
     // ---- sample libraries are optional ------------------------------------------
 
     #[test]

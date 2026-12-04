@@ -1334,8 +1334,12 @@ play intro, groove*2, intro             // name*N repeats; without `play`, secti
   `eC2 ~ eF2` slides a bass into the next chorus. Use slides on 808s, basses, leads and string sweeps,
   sparingly: one per phrase reads as an expressive bend, every note reads as out of tune.
 - Each instrument line starts at the top of its section, so several lines play together (a band).
-  `then` on the next line continues the same instrument where it stopped (same settings).
-  Bare note lines with no instrument use the section's `wave` and continue from where the previous bare line ended.
+  `then` on the next line continues the same instrument where it stopped (same settings). So does a
+  line of notes indented further than the instrument's name, for wrapping a long line:
+  `acid octave 2 eA2 A2 A3 A2 | eA2 A2 E3 A2 |` then, below it and indented past `acid`,
+  `eA2 A2 A3 A2 | eF2 F2 G2 G2 |`.
+  Bare note lines at the instrument names' own indent use the section's `wave` and continue from
+  where the previous bare line ended.
 - A section lasts as many whole bars as its longest line or drum pattern. Shorter drum patterns repeat
   to fill it; melodic lines do not repeat, so write them out (with `then`) to the full length.
 - `end` closes a section (`end_section` is the same).
