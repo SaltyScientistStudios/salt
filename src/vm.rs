@@ -364,7 +364,7 @@ impl VM {
             .find(|p| p.is_file())
             .ok_or_else(|| format!("sample file '{}' not found", filename))?;
 
-        let head = std::fs::read(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let head = crate::sampler::read_file(&path, crate::sampler::MAX_MEDIA_BYTES)?;
         if head.starts_with(b"version https://git-lfs") {
             return Err(format!("{} is a Git LFS pointer, not audio (run `git lfs pull` to download it)", path.display()));
         }
@@ -2093,6 +2093,27 @@ mod tests {
             assert_eq!(line.notes[3].start, 4.0, "{:?}", wrapped);
             assert!(!compiled.song.sections.contains_key("m~2"), "{:?}", wrapped);
         }
+    }
+
+    #[test]
+    fn test_phrases_that_multiply_stop_with_an_error() {
+        // Each level repeats the one below twenty times: 20^8 bars if nothing stopped it.
+        let mut source = format!("phrase p0 = {}\n", "| ".repeat(20));
+        for level in 1..8 {
+            source.push_str(&format!("phrase p{} = {}\n", level, format!("p{} ", level - 1).repeat(20)));
+        }
+        source.push_str("section a\n  piano p7\nend_section\n");
+        let started = std::time::Instant::now();
+        let compiled = crate::driver::compile(&source, None, false);
+        assert!(compiled.errors.iter().any(|e| e.contains("too many notes")), "{:?}", compiled.errors);
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn test_a_phrase_named_like_a_setting_does_not_wrap() {
+        let source = "phrase octave = q1 q2 q3 q4 |\nsection a\n  piano q1 q2 q3 q4 |\n    octave 5\nend_section\n";
+        let compiled = crate::driver::compile(source, None, false);
+        assert!(!compiled.errors.iter().any(|e| e.contains("Unexpected '5'")), "{:?}", compiled.errors);
     }
 
     // ---- sample libraries are optional ------------------------------------------

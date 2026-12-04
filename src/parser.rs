@@ -65,6 +65,9 @@ const MAX_BPM: f64 = 1000.0;
 /// Upper bound for `loop N` and `play name*N`.
 const MAX_REPEATS: f64 = 1000.0;
 const MAX_BEATS_PER_LINE: f64 = 4096.0;
+/// How many note items phrases may expand to in a whole song (phrases inside phrases,
+/// repeated, multiply): far more than any real song, small enough to stay quick.
+const MAX_PHRASE_WORK: usize = 500_000;
 
 pub struct Parser<'a> {
     tokens: &'a [Token<'a>],
@@ -88,6 +91,10 @@ pub struct Parser<'a> {
     wrap_from: Option<(usize, usize)>,
     /// Named phrases: token ranges of notes, or drum pattern strings.
     phrases: HashMap<String, Phrase>,
+    /// Tokens read so far by phrase expansion, against MAX_PHRASE_WORK (and whether that
+    /// was reported).
+    phrase_work: usize,
+    phrase_work_reported: bool,
     /// A `~` was written: the next note is slid into.
     glide_pending: bool,
     /// An open hairpin in this note line: (direction, line, velocity it starts from).
@@ -159,6 +166,8 @@ impl<'a> Parser<'a> {
             last_voice: None,
             wrap_from: None,
             phrases: HashMap::new(),
+            phrase_work: 0,
+            phrase_work_reported: false,
             bar_length: 0.0,
             bar_number: 1,
             sample_names: HashSet::new(),
@@ -191,6 +200,9 @@ impl<'a> Parser<'a> {
             }
             self.report(error);
             chunk.add_end_section(line as u64);
+        }
+        if chunk.too_large {
+            self.error_at(1, "This song is too large to compile (more than 16 million values): make it shorter".to_string());
         }
 
         chunk
@@ -985,8 +997,23 @@ impl<'a> Parser<'a> {
         (column > indent && self.peek().line > self.tokens.get(after.checked_sub(1)?)?.line).then_some(voice)
     }
 
+    /// Count a phrase expansion (`times` copies of tokens `from..to`) against the song's budget.
+    /// False, with one error, once phrases have expanded too far.
+    fn phrase_budget(&mut self, line: u64, from: usize, to: usize, times: usize) -> bool {
+        self.phrase_work = self.phrase_work.saturating_add(to.saturating_sub(from).max(1).saturating_mul(times));
+        if self.phrase_work <= MAX_PHRASE_WORK {
+            return true;
+        }
+        if !self.phrase_work_reported {
+            self.phrase_work_reported = true;
+            self.error_at(line, "Phrases expand to too many notes (phrases inside phrases multiply): write fewer repeats".to_string());
+        }
+        false
+    }
+
     /// Whether the next token can start a line of notes: a note, a bar line, a slide, a
-    /// hairpin, a dynamic mark or a phrase name.
+    /// hairpin, a dynamic mark or a phrase name (not one named like a setting or a statement,
+    /// which an indented line may also start with).
     fn starts_note_item(&self) -> bool {
         match self.peek().token_type {
             TokenType::Note
@@ -998,7 +1025,12 @@ impl<'a> Parser<'a> {
             | TokenType::BracketLeft => true,
             TokenType::Identifier => {
                 let word = self.peek().lexeme.trim_end_matches(':');
-                DYNAMICS.iter().any(|(d, _)| *d == word) || self.phrases.contains_key(word)
+                let other = CONTEXTUAL_KEYWORDS.contains(&word)
+                    || LINE_SETTINGS.contains(&word)
+                    || matches!(word, "then" | "end" | "section" | "play" | "phrase")
+                    || self.instrument_names.contains(word)
+                    || self.sample_names.contains(word);
+                DYNAMICS.iter().any(|(d, _)| *d == word) || (self.phrases.contains_key(word) && !other)
             }
             _ => false,
         }
@@ -1262,6 +1294,7 @@ impl<'a> Parser<'a> {
                     let name = self.advance().lexeme.to_string();
                     let (shift, times) = self.phrase_modifiers(line, &name);
                     match self.phrases.get(&name).cloned() {
+                        Some(Phrase::Notes(from, to)) if depth < 8 && !self.phrase_budget(line, from, to, times) => {}
                         Some(Phrase::Notes(from, to)) if depth < 8 => {
                             let outer_length = self.last_length;
                             for _ in 0..times {

@@ -743,6 +743,11 @@ impl GameMusic {
         let target = state.resolve(section)?;
         state.queue.push_back(target);
         state.flow = Flow::Loop;
+        // A switch still waiting would set the flow when it starts: make it loop too,
+        // or `play` then `then` would go on through the song's order after the queue.
+        if let Some(p) = state.pending.as_mut() {
+            p.flow = Flow::Loop;
+        }
         Ok(())
     }
 
@@ -1056,31 +1061,29 @@ fn top_sections(engine: &MusicEngine) -> Vec<String> {
 /// `song.json` manifest, for [`GameMusic::load_rendered`]. Returns the files written.
 pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result<Vec<PathBuf>, String> {
     // Never through a symbolic link: the folder and each file in it must be plain.
-    let plain = |path: &Path| match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symbolic link; salt writes only to plain files", path.display())),
-        _ => Ok(()),
-    };
-    plain(dir)?;
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a symbolic link; salt writes only to plain files", dir.display()));
+    }
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     let (manifest, stems) = export_data(engine, sample_rate);
     let mut written = Vec::new();
     let files = manifest["sections"].as_array().into_iter().flatten().flat_map(|s| s["stems"].as_array().into_iter().flatten());
     for (stem, audio) in files.zip(&stems) {
         let path = dir.join(stem["file"].as_str().unwrap_or_default());
-        plain(&path)?;
         // 16-bit at the section's full scale; "level" in the manifest sets the song's balance.
         let spec = hound::WavSpec { channels: 1, sample_rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-        let mut writer = hound::WavWriter::create(&path, spec).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
-        for s in audio.iter() {
-            writer.write_sample(*s).map_err(|e| e.to_string())?;
-        }
-        writer.finalize().map_err(|e| e.to_string())?;
+        crate::music::save_file(&path, true, |file| {
+            let mut writer = hound::WavWriter::new(file, spec).map_err(std::io::Error::other)?;
+            for s in audio.iter() {
+                writer.write_sample(*s).map_err(std::io::Error::other)?;
+            }
+            writer.finalize().map_err(std::io::Error::other)
+        })?;
         written.push(path);
     }
     let path = dir.join("song.json");
-    plain(&path)?;
-    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap())
-        .map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
+    let text = serde_json::to_string_pretty(&manifest).unwrap();
+    crate::music::save_file(&path, true, |file| std::io::Write::write_all(file, text.as_bytes()))?;
     written.push(path);
     Ok(written)
 }
@@ -1436,6 +1439,16 @@ play calm, duel
         run(&music, 2.0);
         let status = music.status();
         assert_eq!((status.song.as_deref(), status.section.as_deref()), (Some("other"), Some("boss")));
+    }
+
+    #[test]
+    fn test_then_right_after_play_repeats_the_queued_section() {
+        let music = player();
+        music.play("school").unwrap();
+        music.then("fanfare").unwrap();
+        // calm (2 s), then fanfare (2 s) over and over, not back to the song's order.
+        run(&music, 7.0);
+        assert_eq!(music.status().section.as_deref(), Some("fanfare"));
     }
 
     #[test]

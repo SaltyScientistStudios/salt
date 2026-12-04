@@ -207,19 +207,7 @@ pub fn not_a_link(path: &std::path::Path) -> Result<(), String> {
 /// Writes a file salt was asked to write, never through a symbolic link. Without `overwrite`
 /// only a new file is made: nothing that is there (a dangling link included) is replaced.
 pub fn write_file(path: &std::path::Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
-    not_a_link(path)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    if overwrite {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
-    }
-    let mut file = options.open(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => format!("{} exists already; salt does not write over it", path.display()),
-        _ => format!("cannot write {}: {}", path.display(), e),
-    })?;
-    file.write_all(bytes).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    crate::music::save_file(path, overwrite, |file| file.write_all(bytes))
 }
 
 /// Reads a request until one deadline for all of it, not a timeout for each read: a client
@@ -315,12 +303,18 @@ pub fn serve(player: Arc<LivePlayer>, port: Option<u16>) -> Result<String, Strin
 /// Whether a request may be served. Only the page itself may use the player: the Host must be
 /// exactly this server (a page on another name that resolves here, DNS rebinding, is refused),
 /// and a POST must carry `X-Salt: 1`, a header another site's page cannot send without a CORS
-/// preflight this server never answers, and no foreign `Origin`.
-fn allowed(method: &str, host: Option<&str>, origin: Option<&str>, x_salt: bool, port: u16) -> bool {
+/// preflight this server never answers, and no foreign `Origin`. A GET of `/api/` must not come
+/// from another site either (an `<img>` there could otherwise tell the server the page is open).
+fn allowed(method: &str, path: &str, host: Option<&str>, origin: Option<&str>, site: Option<&str>, x_salt: bool, port: u16) -> bool {
     let ours = |h: &str| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}");
     let host_ok = host.is_some_and(ours);
     let origin_ok = origin.is_none_or(|o| o.strip_prefix("http://").is_some_and(ours));
-    host_ok && (method == "GET" || (x_salt && origin_ok))
+    let site_ok = site.is_none_or(|s| s != "cross-site" && s != "same-site");
+    host_ok
+        && match method {
+            "GET" => !path.starts_with("/api/") || (origin_ok && site_ok),
+            _ => x_salt && origin_ok && site_ok,
+        }
 }
 
 fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<()> {
@@ -333,7 +327,7 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
     let target = parts.next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
-    let (mut host, mut origin, mut x_salt) = (None, None, false);
+    let (mut host, mut origin, mut site, mut x_salt) = (None, None, None, false);
     let mut complete = false;
     loop {
         let mut header = String::new();
@@ -350,6 +344,7 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
             "content-length" => content_length = value.parse().unwrap_or(0),
             "host" => host = Some(value.to_string()),
             "origin" => origin = Some(value.to_string()),
+            "sec-fetch-site" => site = Some(value.to_string()),
             "x-salt" => x_salt = value == "1",
             _ => {}
         }
@@ -358,10 +353,10 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
     if !complete {
         return respond(&mut out, "431 Request Header Fields Too Large", "text/plain", "headers too large");
     }
-    if !allowed(&method, host.as_deref(), origin.as_deref(), x_salt, port) {
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    if !allowed(&method, path, host.as_deref(), origin.as_deref(), site.as_deref(), x_salt, port) {
         return respond(&mut out, "403 Forbidden", "text/plain", "forbidden");
     }
-    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let limit = if path == "/api/take" { MAX_TAKE_BYTES } else { MAX_BODY_BYTES };
     if content_length > limit {
         return respond(&mut out, "413 Payload Too Large", "text/plain", "too large");
@@ -837,19 +832,26 @@ mod tests {
     #[test]
     fn test_only_the_page_itself_may_use_the_player() {
         let host = Some("127.0.0.1:7878");
-        assert!(allowed("GET", host, None, false, 7878));
-        assert!(allowed("GET", Some("localhost:7878"), None, false, 7878));
-        assert!(allowed("POST", host, Some("http://127.0.0.1:7878"), true, 7878));
-        assert!(allowed("POST", host, None, true, 7878));
+        assert!(allowed("GET", "/", host, None, None, false, 7878));
+        assert!(allowed("GET", "/", Some("localhost:7878"), None, None, false, 7878));
+        assert!(allowed("POST", "/", host, Some("http://127.0.0.1:7878"), None, true, 7878));
+        assert!(allowed("POST", "/", host, None, None, true, 7878));
         // DNS rebinding: another name, or a name that only starts like ours.
-        assert!(!allowed("GET", Some("localhost.attacker.example:7878"), None, false, 7878));
-        assert!(!allowed("GET", Some("127.0.0.1.nip.io:7878"), None, false, 7878));
-        assert!(!allowed("GET", Some("127.0.0.1:9999"), None, false, 7878));
-        assert!(!allowed("GET", None, None, false, 7878));
+        assert!(!allowed("GET", "/", Some("localhost.attacker.example:7878"), None, None, false, 7878));
+        assert!(!allowed("GET", "/", Some("127.0.0.1.nip.io:7878"), None, None, false, 7878));
+        assert!(!allowed("GET", "/", Some("127.0.0.1:9999"), None, None, false, 7878));
+        assert!(!allowed("GET", "/", None, None, None, false, 7878));
         // Another site's page posting blind: no X-Salt header, or a foreign Origin.
-        assert!(!allowed("POST", host, Some("https://evil.example"), false, 7878));
-        assert!(!allowed("POST", host, Some("https://evil.example"), true, 7878));
-        assert!(!allowed("POST", host, None, false, 7878));
+        assert!(!allowed("POST", "/", host, Some("https://evil.example"), None, false, 7878));
+        assert!(!allowed("POST", "/", host, Some("https://evil.example"), None, true, 7878));
+        assert!(!allowed("POST", "/", host, None, None, false, 7878));
+        // Another site's page may load the page, but not touch /api/ even with a GET.
+        assert!(allowed("GET", "/api/state", host, None, Some("same-origin"), false, 7878));
+        assert!(allowed("GET", "/api/state", host, None, None, false, 7878));
+        assert!(!allowed("GET", "/api/state", host, None, Some("cross-site"), false, 7878));
+        assert!(!allowed("GET", "/api/state", host, Some("https://evil.example"), None, false, 7878));
+        assert!(allowed("GET", "/", host, None, Some("cross-site"), false, 7878));
+        assert!(!allowed("POST", "/api/play", host, None, Some("cross-site"), true, 7878));
     }
 
     #[test]

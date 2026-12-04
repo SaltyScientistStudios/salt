@@ -149,7 +149,9 @@ fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayer
             // A drum hit needs a few seconds at most (a crash's tail fades under the mix).
             let (audio, rate) = match &zone.data.file {
                 Some(source) => {
-                    let key = format!("{:?}|{:?}|{:?}|{:?}", source, zone.looping, zone.shape, zone.release);
+                    // `hit` applies the zone's gain, so zones sharing a recording at
+                    // different levels (`volume=`, SF2 attenuation) are decoded apart.
+                    let key = format!("{:?}|{:?}|{:?}|{:?}|{}", source, zone.looping, zone.shape, zone.release, zone.gain.to_bits());
                     decoded.entry(key).or_insert_with(|| zone.hit(KIT_MAX_SECONDS)).clone()
                 }
                 None => zone.hit(KIT_MAX_SECONDS),
@@ -495,6 +497,9 @@ impl Sampler {
         if !file.exists() {
             return Err(format!("'{}' does not exist", file.display()));
         }
+        if !file.is_dir() {
+            check_regular_file(&file)?;
+        }
         let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let mut zones = if path.is_dir() {
             load_folder(path)?
@@ -786,6 +791,113 @@ impl PcmLayout {
     }
 }
 
+// ---- opening files -----------------------------------------------------------------
+
+// Instruments and samples are often downloaded, so every file one names is opened
+// through `open_file`: a device (`/dev/zero`, `/dev/stdin`), a FIFO or a socket is
+// refused before anything is read from it, and so is a file too large to be what
+// it claims.
+
+/// Most bytes of a text or preset file: an .sfz and each file it #includes, a Decent
+/// Sampler, EXS or Ableton preset. Real ones are kilobytes (a large orchestral .exs or
+/// a generated .sfz is a megabyte or two), so 16 MB leaves plenty of room while
+/// keeping a file that is read whole, and parsed, small.
+pub(crate) const MAX_PRESET_BYTES: u64 = 16 << 20;
+/// Most bytes of an audio file or SoundFont. The largest SoundFonts in use are about
+/// 1.5 GB and an hour of 96 kHz 24-bit stereo WAV is about 2 GB; these are mostly
+/// read in slices (and decoding stops at [`MAX_DECODED_SAMPLES`]), so the limit only
+/// turns away what cannot be an instrument.
+pub(crate) const MAX_MEDIA_BYTES: u64 = 2 << 30;
+
+/// Open without waiting for a FIFO's writer (the opened file is checked straight
+/// after; on a regular file the flag changes nothing). `O_NONBLOCK`, whose value
+/// depends on the system; elsewhere the check before opening has to do.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )
+))]
+fn without_waiting(options: &mut std::fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flag = if cfg!(any(target_os = "linux", target_os = "android")) { 0o4000 } else { 0x0004 };
+    options.custom_flags(flag);
+}
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )
+)))]
+fn without_waiting(_options: &mut std::fs::OpenOptions) {}
+
+/// `path` if it is a regular file (following links), for decoders that open the file
+/// themselves.
+pub(crate) fn check_regular_file(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    Ok(())
+}
+
+/// Open `path` for reading if it is a regular file of at most `limit` bytes. The
+/// opened file itself is checked (fstat), so a path swapped for a device or FIFO
+/// after the first look is still refused, and opening a FIFO does not wait.
+pub(crate) fn open_file(path: &Path, limit: u64) -> Result<File, String> {
+    check_regular_file(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    without_waiting(&mut options);
+    let file = options.open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let meta = file.metadata().map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    if meta.len() > limit {
+        return Err(format!("'{}' is larger than {} MB", path.display(), limit >> 20));
+    }
+    Ok(file)
+}
+
+/// The whole of a regular file of at most `limit` bytes (see [`open_file`]). Reads at
+/// most `limit` bytes even if the file grows meanwhile.
+pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let file = open_file(path, limit)?;
+    let mut bytes = Vec::with_capacity(file.metadata().map_or(0, |m| m.len()) as usize);
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("'{}' is larger than {} MB", path.display(), limit >> 20));
+    }
+    Ok(bytes)
+}
+
 /// Read frames `start..end` (all of them when `end` is None) as mono f32.
 pub fn read_audio(path: &Path, start: u64, end: Option<u64>) -> Result<(Vec<f32>, u32), String> {
     read_audio_limited(path, start, end, None)
@@ -800,7 +912,7 @@ fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option
         }
         None => end,
     };
-    let mut file = File::open(path).map_err(|e| format!("cannot open '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     let mut magic = [0u8; 12];
     file.read_exact(&mut magic).map_err(|_| format!("'{}' is too short to be audio", path.display()))?;
     if magic.starts_with(b"version https://git-lfs") {
@@ -833,7 +945,7 @@ fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option
                 return Ok(((0..frames).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / count).collect(), rate));
             }
             let converted = convert_with_afconvert(path)?;
-            let mut file = File::open(&converted).map_err(|e| e.to_string())?;
+            let mut file = open_file(&converted, MAX_MEDIA_BYTES)?;
             file.read_exact(&mut magic).map_err(|e| e.to_string())?;
             let layout = wav_layout(&mut file).map_err(|e| format!("cannot read converted '{}': {}", path.display(), e))?;
             let end = limit_end(&layout);
@@ -845,7 +957,7 @@ fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option
 /// Left and right of an audio file (a mono file gives the same on both), for
 /// stereo impulse responses.
 pub fn read_audio_stereo(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32), String> {
-    let mut file = File::open(path).map_err(|e| format!("cannot open '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     let mut magic = [0u8; 12];
     file.read_exact(&mut magic).map_err(|_| format!("'{}' is too short to be audio", path.display()))?;
     let layout = match &magic[..4] {
@@ -865,7 +977,7 @@ pub fn read_audio_stereo(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32), Strin
                 return Ok((left, right, rate));
             }
             let converted = convert_with_afconvert(path)?;
-            let mut file = File::open(&converted).map_err(|e| e.to_string())?;
+            let mut file = open_file(&converted, MAX_MEDIA_BYTES)?;
             file.read_exact(&mut magic).map_err(|e| e.to_string())?;
             (wav_layout(&mut file).map_err(|e| format!("cannot read converted '{}': {}", path.display(), e))?, file)
         }
@@ -944,7 +1056,7 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
 /// Where a 16-bit mono PCM WAV keeps its samples, for streaming it:
 /// (byte offset of the first sample, frames, sample rate).
 pub fn wav_pcm16_mono(path: &Path) -> Result<(u64, u64, u32), String> {
-    let mut file = File::open(path).map_err(|e| format!("cannot open '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     let mut magic = [0u8; 12];
     file.read_exact(&mut magic).map_err(|_| format!("'{}' is too short to be audio", path.display()))?;
     if &magic[..4] != b"RIFF" {
@@ -1156,8 +1268,7 @@ fn decode_portable(
     match magic.get(..4)? {
         b"fLaC" => Some(read_flac(path, 0, start, end, seconds).map(|(c, rate)| (slice(c, rate), rate))),
         b"OggS" => Some(
-            std::fs::read(path)
-                .map_err(|e| format!("cannot read '{}': {}", path.display(), e))
+            read_file(path, MAX_MEDIA_BYTES)
                 .and_then(|bytes| decode_ogg_vorbis(&bytes, f64::INFINITY))
                 .map(|(mono, rate, _)| (slice(vec![mono], rate), rate))
                 .map_err(|e| format!("cannot decode '{}': {}", path.display(), e)),
@@ -1175,7 +1286,7 @@ fn flac_after_id3(path: &Path, magic: &[u8]) -> Option<u64> {
     // The tag's size: four 7-bit bytes, plus the 10-byte header (and a footer if flagged).
     let size = magic[6..10].iter().fold(0u64, |n, b| (n << 7) | (*b & 0x7f) as u64);
     let offset = 10 + size + if magic[5] & 0x10 != 0 { 10 } else { 0 };
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut head = [0u8; 4];
     file.read_exact(&mut head).ok()?;
@@ -1192,7 +1303,7 @@ pub(crate) const MAX_DECODED_SAMPLES: usize = 1 << 26;
 fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, seconds: Option<f64>) -> Result<(Vec<Vec<f32>>, u32), String> {
     use std::io::{Seek, SeekFrom};
     let fail = |e: claxon::Error| format!("cannot decode '{}': {}", path.display(), e);
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     file.seek(SeekFrom::Start(offset)).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
     let mut reader = claxon::FlacReader::new(std::io::BufReader::new(file)).map_err(fail)?;
     let info = reader.streaminfo();
@@ -1242,6 +1353,8 @@ fn convert_with_afconvert(path: &Path) -> Result<PathBuf, String> {
             path.display()
         ));
     }
+    // afconvert opens the file itself: hand it only a regular file.
+    check_regular_file(path)?;
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
@@ -1289,7 +1402,7 @@ fn raw16_slice(path: &Path, offset: u64, start: u64, end: u64, rate: u32, limit:
     let limit = limit.min(MAX_ZONE_SECONDS);
     let wanted = (limit * rate as f64).ceil() as u64;
     let frames = (end.saturating_sub(start)).min(wanted);
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     file.seek(SeekFrom::Start(offset + start * 2)).map_err(|e| e.to_string())?;
     let mut bytes = vec![0u8; frames as usize * 2];
     file.read_exact(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
@@ -1311,7 +1424,7 @@ fn raw16_slice(path: &Path, offset: u64, start: u64, end: u64, rate: u32, limit:
 /// at byte `offset` of `path`, decoded in memory.
 fn ogg_vorbis_slice(path: &Path, offset: u64, length: u64, limit: f64) -> Result<(Vec<f32>, u32, bool), String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     file.take(length).read_to_end(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
@@ -1430,24 +1543,73 @@ fn load_folder(dir: &Path) -> Result<Vec<Zone>, String> {
 
 // ---- SFZ -------------------------------------------------------------------------
 
+/// Most text an .sfz expands to, with its #includes and #defines (and the most text
+/// one #define may hold): real instruments are well under a megabyte.
+const MAX_SFZ_TEXT: usize = MAX_PRESET_BYTES as usize;
+/// Most bytes read for one .sfz, counting each #include every time it is read.
+const MAX_SFZ_READ: u64 = 4 * MAX_PRESET_BYTES;
+/// Most #includes in one .sfz (a file that includes itself a few times per line
+/// would otherwise be read an exponential number of times).
+const MAX_SFZ_INCLUDES: usize = 10_000;
+
+/// What preprocessing an .sfz has gathered and used so far.
+#[derive(Default)]
+struct SfzText {
+    /// The expanded text.
+    out: String,
+    /// `$NAME` -> value, with the #defines before it already substituted.
+    defines: HashMap<String, String>,
+    /// Bytes held by `defines`.
+    define_bytes: usize,
+    /// Bytes read, includes counted each time.
+    read: u64,
+    includes: usize,
+}
+
+impl SfzText {
+    /// Append `text` with #defines substituted, and a line break.
+    fn push_line(&mut self, text: &str, path: &Path) -> Result<(), String> {
+        let expanded = expand_defines(text, &self.defines, MAX_SFZ_TEXT.saturating_sub(self.out.len()), path)?;
+        self.out.push_str(&expanded);
+        self.out.push('\n');
+        if self.out.len() > MAX_SFZ_TEXT {
+            return Err(too_much_sfz_text(path));
+        }
+        Ok(())
+    }
+}
+
+fn too_much_sfz_text(path: &Path) -> String {
+    format!("'{}' expands to more than {} MB of text (check its #define and #include lines)", path.display(), MAX_SFZ_TEXT >> 20)
+}
+
 /// Expand `#include "file"` (relative to the top-level file's folder) and
 /// `#define $NAME value` (substituted in everything after it).
-fn preprocess_sfz(path: &Path, root: &Path, defines: &mut Vec<(String, String)>, depth: usize) -> Result<String, String> {
+fn preprocess_sfz(path: &Path, root: &Path, state: &mut SfzText, depth: usize) -> Result<(), String> {
     if depth > 16 {
         return Err(format!("'{}': #include nests too deeply", path.display()));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let bytes = read_file(path, MAX_PRESET_BYTES)?;
+    state.read += bytes.len() as u64;
+    if state.read > MAX_SFZ_READ {
+        return Err(format!("'{}' reads more than {} MB through its #include lines", path.display(), MAX_SFZ_READ >> 20));
+    }
     let text = String::from_utf8_lossy(&bytes).to_string();
-    let mut out = String::new();
+    drop(bytes);
     for raw in text.lines() {
         let line = raw.split("//").next().unwrap_or("").trim();
         if let Some(rest) = line.strip_prefix("#define") {
             let mut parts = rest.trim().splitn(2, char::is_whitespace);
             if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
-                defines.retain(|(n, _)| n != name);
-                defines.push((name.to_string(), value.trim().to_string()));
-                // longest names first, so $VEL10 is not replaced as $VEL1 + "0"
-                defines.sort_by_key(|d| std::cmp::Reverse(d.0.len()));
+                // Defines in the value are substituted now, so a value never needs
+                // expanding again (and a chain of defines cannot multiply).
+                let value = expand_defines(value.trim(), &state.defines, MAX_SFZ_TEXT, path)?;
+                let old = state.defines.get(name).map_or(0, |v| name.len() + v.len());
+                state.define_bytes = state.define_bytes - old + name.len() + value.len();
+                if state.define_bytes > MAX_SFZ_TEXT {
+                    return Err(too_much_sfz_text(path));
+                }
+                state.defines.insert(name.to_string(), value);
             }
             continue;
         }
@@ -1458,8 +1620,7 @@ fn preprocess_sfz(path: &Path, root: &Path, defines: &mut Vec<(String, String)>,
         while let Some(at) = rest.find("#include") {
             let before = &rest[..at];
             if !before.trim().is_empty() {
-                out.push_str(&expand_defines(before, defines));
-                out.push('\n');
+                state.push_line(before, path)?;
             }
             let after = rest[at + "#include".len()..].trim_start();
             let (file, remainder) = match after.strip_prefix('"').and_then(|a| a.find('"').map(|end| (&a[..end], &a[end + 1..]))) {
@@ -1470,32 +1631,63 @@ fn preprocess_sfz(path: &Path, root: &Path, defines: &mut Vec<(String, String)>,
                     (&after[..end], &after[end..])
                 }
             };
-            let file = expand_defines(&file.replace('\\', "/"), defines);
-            out.push_str(&preprocess_sfz(&root.join(file.trim()), root, defines, depth + 1)?);
-            out.push('\n');
+            state.includes += 1;
+            if state.includes > MAX_SFZ_INCLUDES {
+                return Err(format!("'{}' has more than {} #include lines", path.display(), MAX_SFZ_INCLUDES));
+            }
+            let file = expand_defines(&file.replace('\\', "/"), &state.defines, 4096, path)?;
+            preprocess_sfz(&root.join(file.trim()), root, state, depth + 1)?;
+            state.out.push('\n');
             rest = remainder;
         }
         if !rest.trim().is_empty() {
-            out.push_str(&expand_defines(rest, defines));
-            out.push('\n');
+            state.push_line(rest, path)?;
         }
+    }
+    Ok(())
+}
+
+/// `text` with each `$NAME` that is defined replaced by its value (the longest name
+/// that matches, so `$VEL10` is not read as `$VEL1` + "0"). Names are `$` and
+/// letters, digits or underscores. Fails past `limit` bytes.
+fn expand_defines(text: &str, defines: &HashMap<String, String>, limit: usize, path: &Path) -> Result<String, String> {
+    if defines.is_empty() || !text.contains('$') {
+        return Ok(text.to_string());
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(found) = text[at..].find('$') {
+        let dollar = at + found;
+        let run = bytes[dollar + 1..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+        // The longest defined name starting here (names are ASCII, so every cut is on a char boundary).
+        let matched = (1..=run).rev().find_map(|n| defines.get(&text[dollar..dollar + 1 + n]).map(|value| (n, value)));
+        match matched {
+            Some((n, value)) => {
+                out.push_str(&text[copied..dollar]);
+                out.push_str(value);
+                copied = dollar + 1 + n;
+                at = copied;
+                if out.len() > limit {
+                    return Err(too_much_sfz_text(path));
+                }
+            }
+            None => at = dollar + 1,
+        }
+    }
+    out.push_str(&text[copied..]);
+    if out.len() > limit {
+        return Err(too_much_sfz_text(path));
     }
     Ok(out)
 }
 
-fn expand_defines(text: &str, defines: &[(String, String)]) -> String {
-    let mut expanded = text.to_string();
-    if expanded.contains('$') {
-        for (name, value) in defines {
-            expanded = expanded.replace(name.as_str(), value);
-        }
-    }
-    expanded
-}
-
 fn load_sfz(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
     let base = path.parent().unwrap_or(Path::new("."));
-    let text = preprocess_sfz(path, base, &mut Vec::new(), 0)?;
+    let mut state = SfzText::default();
+    preprocess_sfz(path, base, &mut state, 0)?;
+    let text = state.out;
     let mut control: HashMap<String, String> = HashMap::new();
     let mut global: HashMap<String, String> = HashMap::new();
     let mut master: HashMap<String, String> = HashMap::new();
@@ -1747,7 +1939,7 @@ const LOGIC_TECHNIQUE_CODES: [&str; 13] = ["DN", "DNH", "NH", "SSld", "LSld", "H
 /// name) followed by `size` bytes of data. A set 0x80 bit in the signature's
 /// high byte flags a size field with 0x8000 set.
 fn load_exs(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
-    let b = std::fs::read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let b = read_file(path, MAX_PRESET_BYTES)?;
     if b.len() < 84 || !matches!(&b[16..20], b"TBOS" | b"JBOS" | b"SOBT") {
         return Err(format!("'{}' is not an EXS instrument this version understands", path.display()));
     }
@@ -2457,5 +2649,166 @@ mod tests {
             eprintln!("   soft rms {:.4} hard rms {:.4}", soft, hard);
             assert!(hard > soft * 1.5, "{}: hard hits are louder than soft ones", name);
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("salt_sampler_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Run `f` on another thread, failing (instead of hanging the tests) if it takes
+    /// longer than `seconds`.
+    fn within<T: Send + 'static>(seconds: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(f());
+        });
+        receive.recv_timeout(std::time::Duration::from_secs(seconds)).expect("finishes quickly")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_devices_and_fifos_are_not_instruments() {
+        for device in ["/dev/zero", "/dev/null", "/dev/stdin"] {
+            let device = Path::new(device);
+            if !device.exists() {
+                continue;
+            }
+            // /dev/stdin is whatever the test runner's input is (a terminal, a pipe, /dev/null).
+            if std::fs::metadata(device).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let error = within(5, move || read_file(device, MAX_PRESET_BYTES).unwrap_err());
+            assert!(error.contains("is not a regular file"), "{}", error);
+            let error = within(5, move || Sampler::load(device).unwrap_err());
+            assert!(error.contains("is not a regular file"), "{}", error);
+            assert!(read_audio(device, 0, None).unwrap_err().contains("is not a regular file"));
+        }
+        // A FIFO with no writer: opening it would wait forever; reading it, until the writer is done.
+        let dir = scratch("fifo");
+        let fifo = dir.join("piano.sfz");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("mkfifo is not available: skipping the FIFO checks");
+            return;
+        }
+        let path = fifo.clone();
+        let error = within(5, move || open_file(&path, MAX_PRESET_BYTES).unwrap_err());
+        assert!(error.contains("is not a regular file"), "{}", error);
+        let path = fifo.clone();
+        let error = within(5, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("is not a regular file"), "{}", error);
+        // ... nor as a sample, an #include or a room.
+        std::fs::write(dir.join("include.sfz"), "#include \"piano.sfz\"\n<region> sample=tone.wav key=60\n").unwrap();
+        let path = dir.join("include.sfz");
+        let error = within(5, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("is not a regular file"), "{}", error);
+        let path = fifo.clone();
+        let error = within(5, move || read_audio_stereo(&path).unwrap_err());
+        assert!(error.contains("is not a regular file"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_an_sfz_cannot_include_a_device() {
+        let dir = scratch("include_device");
+        write_wav(&dir.join("tone.wav"), 440.0, 0.2);
+        std::fs::write(dir.join("zero.sfz"), "#include \"/dev/zero\"\n<region> sample=tone.wav key=60\n").unwrap();
+        let path = dir.join("zero.sfz");
+        let error = within(5, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("'/dev/zero' is not a regular file"), "{}", error);
+        // A region that plays /dev/zero is refused when it is read: no sound, nothing read.
+        std::fs::write(dir.join("sample.sfz"), "<region> sample=/dev/zero key=60\n").unwrap();
+        let path = dir.join("sample.sfz");
+        let loaded = within(5, move || Sampler::load(&path).map(|s| s.zones.iter().map(|z| z.data.all().0.len()).sum::<usize>()));
+        assert!(loaded.is_err() || loaded == Ok(0), "{:?}", loaded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_define_chain_cannot_multiply() {
+        let dir = scratch("defines");
+        write_wav(&dir.join("tone.wav"), 440.0, 0.2);
+        // Each define twice the one before: 2^40 copies if expanded.
+        let mut text = String::from("#define $L tone.wav\n");
+        let mut name = String::from("$L");
+        for _ in 0..40 {
+            text.push_str(&format!("#define {}a {}{}\n", name, name, name));
+            name.push('a');
+        }
+        text.push_str(&format!("<region> sample={} key=60\n", name));
+        std::fs::write(dir.join("laughs.sfz"), text).unwrap();
+        let path = dir.join("laughs.sfz");
+        let error = within(10, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("expands to more than 16 MB"), "{}", error);
+        // Many lines, each well inside the limit, add up past it too.
+        let line = format!("<region> sample=tone.wav key=60 // {}\n<region> sample=$BIG key=61\n", "x");
+        let mut text = format!("#define $BIG {}\n", "y".repeat(1 << 20));
+        text.push_str(&line.repeat(20));
+        std::fs::write(dir.join("long.sfz"), text).unwrap();
+        let path = dir.join("long.sfz");
+        let error = within(10, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("expands to more than 16 MB"), "{}", error);
+        // A file that includes itself several times on a line is stopped too.
+        std::fs::write(
+            dir.join("again.sfz"),
+            "#include \"again.sfz\" #include \"again.sfz\" #include \"again.sfz\" #include \"again.sfz\"\n",
+        )
+        .unwrap();
+        let path = dir.join("again.sfz");
+        let error = within(10, move || Sampler::load(&path).unwrap_err());
+        assert!(error.contains("#include"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_defines_expand_as_before() {
+        let path = Path::new("x.sfz");
+        let mut defines = HashMap::new();
+        defines.insert("$VEL1".to_string(), "1".to_string());
+        defines.insert("$VEL10".to_string(), "10".to_string());
+        defines.insert("$NOTE".to_string(), "c4".to_string());
+        // The longest name wins; an unknown name and a lone `$` stay as written.
+        assert_eq!(
+            expand_defines("lovel=$VEL10 hivel=$VEL1 $VEL100 key=$NOTE $OTHER $", &defines, 1000, path).unwrap(),
+            "lovel=10 hivel=1 100 key=c4 $OTHER $"
+        );
+        assert!(expand_defines("$VEL10", &defines, 1, path).is_err());
+        // A define may use the ones before it.
+        let mut state = SfzText::default();
+        let dir = scratch("define_chain");
+        std::fs::write(dir.join("a.sfz"), "#define $ROOT c4\n#define $KEYS lokey=$ROOT hikey=$ROOT\n<region> $KEYS\n").unwrap();
+        preprocess_sfz(&dir.join("a.sfz"), &dir, &mut state, 0).unwrap();
+        assert_eq!(state.out, "<region> lokey=c4 hikey=c4\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kit_zones_sharing_a_recording_keep_their_own_level() {
+        let dir = scratch("kit_gain");
+        write_wav(&dir.join("hit.wav"), 200.0, 0.3);
+        // One recording for two velocity ranges, the soft one 20 dB down.
+        std::fs::write(
+            dir.join("kit.sfz"),
+            "<region> sample=hit.wav key=36 lovel=1 hivel=80 volume=-20\n<region> sample=hit.wav key=36 lovel=81 hivel=127 volume=0\n",
+        )
+        .unwrap();
+        let kit = load_kit(&dir.join("kit.sfz"), &[36]).unwrap();
+        let peak = |hits: &[DrumHit]| hits[0].0.iter().fold(0i32, |m, s| m.max((*s as i32).abs())) as f64;
+        let (soft, normal) = (peak(&kit[&36].soft), peak(&kit[&36].normal));
+        // The kit's velocity curve ((v/127)^1.7, soft 45, normal 95) on top of the 20 dB.
+        let expected = 10.0 * (95.0f64 / 45.0).powf(1.7);
+        assert!(
+            (normal / soft / expected - 1.0).abs() < 0.05,
+            "normal {} soft {}: ratio {} (expected {})",
+            normal,
+            soft,
+            normal / soft,
+            expected
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

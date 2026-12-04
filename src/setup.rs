@@ -607,7 +607,8 @@ fn fetch_files(files: &[(&str, &str)], folder: &Path) -> Result<(), String> {
         let name = url.rsplit('/').next().unwrap_or("download");
         let file = dir.join(name);
         let output = std::process::Command::new("curl")
-            .args(["--silent", "--show-error", "--fail", "--location", "--max-time", "900"])
+            // The largest library is a few hundred MB: 2 GB stops a runaway download.
+            .args(["--silent", "--show-error", "--fail", "--location", "--max-time", "900", "--max-filesize", "2147483648"])
             // https only, redirects included (the tests serve local files).
             .args(["--proto", if url.starts_with("file://") { "=file" } else { "=https" }, "--proto-redir", "=https", "--output"])
             .arg(&file)

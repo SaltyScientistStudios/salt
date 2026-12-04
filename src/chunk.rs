@@ -116,11 +116,13 @@ pub struct Chunk {
     pub constants: Vec<f64>,
     pub strings: Vec<String>,
     lines: Vec<u64>,
+    /// More than 16 million constants were written: the song is too large to run.
+    pub too_large: bool,
 }
 
 impl Chunk {
     pub fn new() -> Chunk {
-        Chunk { code: Vec::new(), constants: Vec::new(), strings: Vec::new(), lines: Vec::new() }
+        Chunk { code: Vec::new(), constants: Vec::new(), strings: Vec::new(), lines: Vec::new(), too_large: false }
     }
 
     // ---- low level -------------------------------------------------------
@@ -140,7 +142,13 @@ impl Chunk {
         self.write(u8::from(op), line);
     }
     fn write_index(&mut self, index: usize, line: u64) {
-        assert!(index <= MAX_INDEX, "program too large: more than 16 million constants");
+        // Past the limit the program is wrong anyway: the parser reports it as an error.
+        let index = if index > MAX_INDEX {
+            self.too_large = true;
+            0
+        } else {
+            index
+        };
         self.write((index >> 16) as u8, line);
         self.write((index >> 8 & 0xff) as u8, line);
         self.write((index & 0xff) as u8, line);

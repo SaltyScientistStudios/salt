@@ -44,7 +44,9 @@ pub struct Region {
 /// which multiply, and `globalTuning`/`groupTuning`, which add; release-triggered and
 /// disabled groups are left out.
 pub fn decent_sampler(path: &Path) -> Result<Vec<Region>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let bytes = crate::sampler::read_file(path, crate::sampler::MAX_PRESET_BYTES)?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("'{}' is not a valid Decent Sampler preset: not UTF-8 text", path.display()))?;
     let doc = roxmltree::Document::parse(&text).map_err(|e| format!("'{}' is not a valid Decent Sampler preset: {}", path.display(), e))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let mut regions = Vec::new();
@@ -122,7 +124,7 @@ fn semitones(value: Option<&str>) -> f64 {
 /// The first loop stored in a WAV file's `smpl` chunk (start, one past the end), in frames.
 fn wav_loop(path: &Path) -> Option<(u64, u64)> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::sampler::open_file(path, crate::sampler::MAX_MEDIA_BYTES).ok()?;
     let mut header = [0u8; 12];
     file.read_exact(&mut header).ok()?;
     if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
@@ -232,14 +234,27 @@ pub fn ableton(path: &Path) -> Result<Vec<Region>, String> {
 
 /// The XML of an Ableton Live preset (gzipped on disk).
 fn ableton_xml(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let bytes = crate::sampler::read_file(path, crate::sampler::MAX_PRESET_BYTES)?;
     if !bytes.starts_with(&[0x1f, 0x8b]) {
         return String::from_utf8(bytes).map_err(|_| format!("'{}' is not an Ableton Live preset", path.display()));
     }
+    gunzip_text(&bytes, MAX_UNPACKED_PRESET).map_err(|e| format!("cannot unpack '{}': {}", path.display(), e))
+}
+
+/// Most text an Ableton preset may unpack to. Live's presets unpack to a few
+/// megabytes at most (a big rack of Samplers to tens); a few kilobytes of gzip can
+/// claim gigabytes, and instrument lists open every rack.
+const MAX_UNPACKED_PRESET: u64 = 64 << 20;
+
+/// Gunzip `bytes` as UTF-8 text, failing once it passes `limit` bytes.
+fn gunzip_text(bytes: &[u8], limit: u64) -> Result<String, String> {
     use std::io::Read;
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut text).map_err(|e| format!("cannot unpack '{}': {}", path.display(), e))?;
-    Ok(text)
+    let mut text = Vec::new();
+    flate2::read::GzDecoder::new(bytes).take(limit + 1).read_to_end(&mut text).map_err(|e| e.to_string())?;
+    if text.len() as u64 > limit {
+        return Err(format!("it unpacks to more than {} MB", limit >> 20));
+    }
+    String::from_utf8(text).map_err(|_| "it is not UTF-8 text".to_string())
 }
 
 /// Whether an Ableton preset (a rack, say) has sample parts salt can play.
@@ -489,5 +504,47 @@ mod tests {
         let error = ableton(&operator).unwrap_err();
         assert!(error.contains("Operator preset"), "{}", error);
         let _ = std::fs::remove_dir_all(&pack);
+    }
+
+    /// A gzip stream of `size` bytes of XML-ish filler (it compresses to almost nothing).
+    fn gzip_of(size: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let chunk = vec![b'<'; 1 << 20];
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            encoder.write_all(&chunk[..n]).unwrap();
+            left -= n;
+        }
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn test_a_preset_that_unpacks_too_far_is_refused() {
+        assert_eq!(gunzip_text(&gzip_of(1000), 1000).unwrap().len(), 1000);
+        let error = gunzip_text(&gzip_of(1001), 1000).unwrap_err();
+        assert!(error.contains("more than"), "{}", error);
+        // The whole way, as listing instruments opens every rack: a few hundred
+        // kilobytes on disk that would unpack past the limit.
+        let dir = dir("bomb");
+        let bomb = dir.join("Instrument Rack/bomb.adg");
+        std::fs::create_dir_all(bomb.parent().unwrap()).unwrap();
+        let packed = gzip_of(MAX_UNPACKED_PRESET as usize + 1);
+        assert!(packed.len() < 1 << 20, "{} bytes", packed.len());
+        std::fs::write(&bomb, &packed).unwrap();
+        let error = ableton(&bomb).unwrap_err();
+        assert!(error.contains("cannot unpack") && error.contains("more than 64 MB"), "{}", error);
+        assert!(!plays_samples(&bomb));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_presets_must_be_regular_files() {
+        let error = decent_sampler(Path::new("/dev/zero")).unwrap_err();
+        assert!(error.contains("is not a regular file"), "{}", error);
+        let error = ableton(Path::new("/dev/zero")).unwrap_err();
+        assert!(error.contains("is not a regular file"), "{}", error);
     }
 }

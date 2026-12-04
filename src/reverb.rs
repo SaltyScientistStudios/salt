@@ -161,14 +161,17 @@ pub fn hall_from(send: &[f32], left: &mut [f32], right: &mut [f32], amount: f32,
 
 type Spectrum = Vec<(f64, f64)>;
 
-/// The hall's two responses as spectra, made once per amount and rate.
+/// The hall's two responses as spectra, made once per amount and rate. Only a few
+/// are kept (a long-running player meets many amounts), and the lock is held while
+/// one is made, so layers rendering side by side make it once between them.
 fn hall_spectra(amount: f32, sample_rate: u32) -> std::sync::Arc<(Spectrum, Spectrum)> {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    const KEPT: usize = 4;
     static CACHE: OnceLock<Mutex<HashMap<(u32, u32), Arc<(Spectrum, Spectrum)>>>> = OnceLock::new();
     let key = (amount.to_bits(), sample_rate);
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(found) = cache.lock().unwrap().get(&key) {
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = cache.get(&key) {
         return found.clone();
     }
     let spectrum = |ir: &[f32]| {
@@ -184,7 +187,10 @@ fn hall_spectra(amount: f32, sample_rate: u32) -> std::sync::Arc<(Spectrum, Spec
         spectrum(&hall_response(amount, sample_rate, 0x9E37_79B9_7F4A_7C15)),
         spectrum(&hall_response(amount, sample_rate, 0xD1B5_4A32_D192_ED03)),
     ));
-    cache.lock().unwrap().insert(key, made.clone());
+    if cache.len() >= KEPT {
+        cache.clear();
+    }
+    cache.insert(key, made.clone());
     made
 }
 
@@ -225,17 +231,21 @@ fn convolve_add_pair(input: &[f32], spectra: &(Spectrum, Spectrum), left: &mut [
     }
 }
 
-/// Run `a` and `b` side by side (one after the other in a browser, which has no threads here).
-/// `work` on each item, side by side on threads (one after the other in a browser, which
-/// has no threads here), the results in the items' order.
+/// `work` on each item, side by side on threads (at most four at once, which bounds
+/// the memory of whole-song renders; one after the other in a browser, which has no
+/// threads here), the results in the items' order.
 pub(crate) fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let work = &work;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = items.iter().map(|item| scope.spawn(move || work(item))).collect();
-            handles.into_iter().map(|h| h.join().expect("a render thread failed")).collect()
-        })
+        let mut results = Vec::with_capacity(items.len());
+        for group in items.chunks(4) {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = group.iter().map(|item| scope.spawn(move || work(item))).collect();
+                results.extend(handles.into_iter().map(|h| h.join().expect("a render thread failed")));
+            });
+        }
+        results
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -243,6 +253,7 @@ pub(crate) fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R
     }
 }
 
+/// Run `a` and `b` side by side (one after the other in a browser, which has no threads here).
 fn both(a: impl FnOnce() + Send, b: impl FnOnce()) {
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {

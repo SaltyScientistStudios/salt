@@ -605,7 +605,12 @@ fn melody_stats(notes: &[Note]) -> MelodyStats {
         let entry = shapes.entry(w.to_vec()).or_insert((0, notes[i].start));
         entry.0 += 1;
     }
-    let motif = shapes.into_iter().filter(|(_, (n, _))| *n >= 2).max_by_key(|(_, (n, _))| *n).map(|(k, (n, at))| (k, n, at));
+    // Ties go to the shape heard first (then the smaller shape), so every run says the same.
+    let motif = shapes
+        .into_iter()
+        .filter(|(_, (n, _))| *n >= 2)
+        .max_by(|(ka, (na, ta)), (kb, (nb, tb))| na.cmp(nb).then(tb.total_cmp(ta)).then(kb.cmp(ka)))
+        .map(|(k, (n, at))| (k, n, at));
     MelodyStats { lo, hi, steps, largest_leap, longest_rest, motif }
 }
 
@@ -874,7 +879,8 @@ pub fn analyze(engine: &MusicEngine, rendered: Option<&RenderedSong>) -> String 
     let mut tuning_notes: Vec<String> = Vec::new();
     let mut timbre_notes: Vec<String> = Vec::new();
     let avoided = avoided_sounds();
-    let mut song_motifs: HashMap<Vec<i32>, Vec<String>> = HashMap::new();
+    // Ordered, so the recurring figures come out the same way every run.
+    let mut song_motifs: std::collections::BTreeMap<Vec<i32>, Vec<String>> = std::collections::BTreeMap::new();
     for name in &sections {
         let Some(timing) = engine.section_timing(name) else { continue };
         let members = engine.section_members(name);

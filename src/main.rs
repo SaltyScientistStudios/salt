@@ -248,13 +248,13 @@ fn cmd_listen(path: &Path, rest: &[String]) -> i32 {
     };
     println!("{}", report);
     match option(rest, "-o") {
-        Some(out) => match std::fs::write(&out, &sketch) {
+        Some(out) => match music::save_file(Path::new(&out), true, |f| f.write_all(sketch.as_bytes())) {
             Ok(()) => {
                 println!("Wrote the sketch to {}", out);
                 0
             }
             Err(e) => {
-                eprintln!("error: cannot write {}: {}", out, e);
+                eprintln!("error: {}", e);
                 74
             }
         },
@@ -288,13 +288,13 @@ fn cmd_score(path: &Path, rest: &[String]) -> i32 {
             return 64;
         }
     };
-    match fs::write(&out, bytes) {
+    match music::save_file(&out, true, |f| f.write_all(&bytes)) {
         Ok(()) => {
             println!("Wrote {} ({})", out.display(), done);
             0
         }
         Err(e) => {
-            eprintln!("Cannot write {}: {}", out.display(), e);
+            eprintln!("{}", e);
             73
         }
     }
@@ -317,19 +317,17 @@ fn cmd_import(path: &Path, rest: &[String]) -> i32 {
             return 65;
         }
     };
-    let out = match option(rest, "-o") {
-        Some(o) => PathBuf::from(o),
-        None => {
-            let out = path.with_extension("slt");
-            if out.exists() {
-                eprintln!("error: {} exists already: name another file with -o", out.display());
-                return 73;
-            }
-            out
-        }
+    // The default name is next to the file: it is made new, never written over.
+    let (out, overwrite) = match option(rest, "-o") {
+        Some(o) => (PathBuf::from(o), true),
+        None => (path.with_extension("slt"), false),
     };
-    if let Err(e) = fs::write(&out, &imported.salt) {
-        eprintln!("Cannot write {}: {}", out.display(), e);
+    if let Err(e) = music::save_file(&out, overwrite, |f| f.write_all(imported.salt.as_bytes())) {
+        if overwrite {
+            eprintln!("{}", e);
+        } else {
+            eprintln!("error: {}: name another file with -o", e);
+        }
         return 73;
     }
     println!("{}\nWrote {}", imported.report, out.display());
@@ -350,8 +348,8 @@ fn cmd_upgrade(path: &Path, rest: &[String]) -> i32 {
                 if rest.iter().any(|a| a == "--in-place") { Some(path.to_path_buf()) } else { option(rest, "-o").map(PathBuf::from) };
             match target {
                 Some(out) => {
-                    if let Err(e) = fs::write(&out, &up.text) {
-                        eprintln!("Cannot write {}: {}", out.display(), e);
+                    if let Err(e) = music::save_file(&out, true, |f| f.write_all(up.text.as_bytes())) {
+                        eprintln!("{}", e);
                         return 73;
                     }
                     eprintln!(

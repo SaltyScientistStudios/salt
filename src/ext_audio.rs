@@ -82,6 +82,8 @@ impl Drop for File {
 
 fn open(path: &Path) -> Result<File, String> {
     use std::os::unix::ffi::OsStrExt;
+    // ExtAudioFile opens the path itself: hand it only a regular file.
+    crate::sampler::check_regular_file(path)?;
     let bytes = path.as_os_str().as_bytes();
     unsafe {
         let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, 0);

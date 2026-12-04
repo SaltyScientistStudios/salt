@@ -65,7 +65,7 @@ fn name_at(b: &[u8], o: usize) -> String {
 fn parse(path: &Path) -> Result<SoundFont, String> {
     use std::io::{Read, Seek, SeekFrom};
     let fail = |e: std::io::Error| format!("cannot read '{}': {}", path.display(), e);
-    let mut file = std::fs::File::open(path).map_err(fail)?;
+    let mut file = crate::sampler::open_file(path, crate::sampler::MAX_MEDIA_BYTES)?;
     let length = file.metadata().map_err(fail)?.len();
     let mut header = [0u8; 12];
     file.read_exact(&mut header).map_err(|_| format!("'{}' is not a SoundFont 2 file", path.display()))?;

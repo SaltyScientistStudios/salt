@@ -273,18 +273,7 @@ pub enum Verdict {
 /// The song's own key, as written (`A minor`, `A_minor`) and as a scale: the first `key` or
 /// `scale` line outside the brief, preferring one before the first section.
 fn song_scale(source: &str) -> Option<(String, crate::music::Scale)> {
-    let mut in_brief = false;
-    let outside = source.lines().filter(|l| match first_word(l) {
-        Some("brief") => {
-            in_brief = true;
-            false
-        }
-        Some("end_brief") => {
-            in_brief = false;
-            false
-        }
-        _ => !in_brief,
-    });
+    let outside = outside_brief(source);
     let mut first_section = None;
     let keys: Vec<(bool, String, crate::music::Scale)> = outside
         .enumerate()
@@ -306,10 +295,25 @@ fn song_scale(source: &str) -> Option<(String, crate::music::Scale)> {
     Some((pick.1.clone(), pick.2.clone()))
 }
 
+/// The song's lines outside its brief (found the way [`parse`] finds it).
+fn outside_brief(source: &str) -> impl Iterator<Item = &str> {
+    let mut in_brief = false;
+    source.lines().filter(move |l| match keyword(l) {
+        Some("brief") => {
+            in_brief = true;
+            false
+        }
+        Some("end_brief") => {
+            in_brief = false;
+            false
+        }
+        _ => !in_brief,
+    })
+}
+
 /// The files the song's `sample` and `drumkit` lines load (outside the brief).
 fn sound_files(source: &str) -> Vec<String> {
-    source
-        .lines()
+    outside_brief(source)
         .filter(|l| matches!(first_word(l), Some("sample" | "drumkit")))
         .filter_map(|l| {
             let (text, _) = split_comment(l);
@@ -390,8 +394,11 @@ pub fn check(brief: &Brief, song: &MusicEngine, source: &str, rendered: Option<&
                         }
                     }
                 }
+                // Sample and drum kit files from a library that may not ship (the user's own
+                // recordings are theirs to ship).
                 for file in sound_files(source) {
-                    if !crate::setup::ships(&crate::soundfont::split(Path::new(&file)).0) {
+                    let path = crate::soundfont::split(Path::new(&file)).0;
+                    if crate::setup::source_of(&path) != "own" && !crate::setup::ships(&path) {
                         not_shipping.insert(file);
                     }
                 }
@@ -679,7 +686,20 @@ const GENRES: [(&str, &str); 22] = [
 /// What can be read straight from the words: numbers with units, game or track, instruments
 /// and drums salt knows, genres with an example song. The rest is for the writer to read.
 pub fn found_in(words: &str) -> Vec<String> {
-    let lower = words.to_lowercase();
+    // A slash stays only between digits (`3/4`); `jazz/funk` is two words.
+    let chars: Vec<char> = words.to_lowercase().chars().collect();
+    let lower: String = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let digits = i > 0 && chars[i - 1].is_ascii_digit() && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+            if c == '/' && !digits {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
     let tokens: Vec<String> = lower
         .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == ':' || c == '.' || c == '/'))
         .map(|w| w.trim_end_matches('.'))
@@ -930,6 +950,11 @@ play a, b
             assert!(line.trim_start().starts_with("ok"), "{} over {}: {}", brief, key, line);
         }
         let line = verdict("key G minor", &song("key A minor"), "the song is in", false);
+        // A brief written right after its word: its own key line is not the song's.
+        let source = "brief\"x\"\n  key A minor\nend_brief\nkey C major\nsection a\n  flute q1 q2 q3 q4 |\nend_section\n";
+        let compiled = crate::driver::compile(source, None, false);
+        let report = report(&compiled.brief.clone().unwrap(), &compiled.song, source, None);
+        assert!(report.contains("the song is in C major"), "{}", report);
         assert!(line.contains("the brief says G minor"), "{}", line);
         assert!(parse("brief \"x\"\n  key blue\nend_brief\n").is_err());
     }
@@ -944,6 +969,9 @@ play a, b
         assert!(report(&brief, &compiled.song, source, None).contains("ok for game"));
         let line = report(&brief, &compiled.song, &with_file, None);
         assert!(line.contains("Sonatina/kit.sf2 may not ship"), "{}", line);
+        // The user's own recordings are theirs to ship.
+        let own = format!("sample clap = \"hit.wav\"\n{}", source);
+        assert!(report(&brief, &compiled.song, &own, None).contains("ok for game"));
     }
 
     #[test]
@@ -990,6 +1018,8 @@ play a, b
             assert!(!found(odd).contains("length") && !found(odd).contains("tempo"), "{}: {}", odd, found(odd));
         }
         assert!(plan("calm\nloop").contains("brief \"calm loop\""));
+        let slashed = found("an upbeat jazz/funk loop with piano/bass for a game/menu screen");
+        assert!(slashed.contains("parts piano bass") && slashed.contains("song_examples jazz"), "{}", slashed);
         assert_eq!(fmt_time(119.6), "2:00");
     }
 

@@ -1771,7 +1771,8 @@ pub(crate) fn drum_hit_bars(section: &Section, instrument: &str) -> Vec<usize> {
 // ---- WAV output -------------------------------------------------------------
 
 /// Write a rendered song as a 16-bit WAV file: stereo when it has a stereo mix,
-/// otherwise mono. Creates the folder if needed.
+/// otherwise mono. Creates the folder if needed, and never writes through a
+/// symbolic link (see [`save_file`]).
 pub fn write_wav(song: &RenderedSong, path: &std::path::Path) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
@@ -1785,19 +1786,67 @@ pub fn write_wav(song: &RenderedSong, path: &std::path::Path) -> Result<(), Stri
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut writer = hound::WavWriter::create(path, spec).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
-    let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-    if stereo {
-        for (l, r) in song.left.iter().zip(song.right.iter()) {
-            writer.write_sample(to_i16(*l)).map_err(|e| e.to_string())?;
-            writer.write_sample(to_i16(*r)).map_err(|e| e.to_string())?;
+    save_file(path, true, |file| {
+        let mut writer = hound::WavWriter::new(file, spec).map_err(std::io::Error::other)?;
+        let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        if stereo {
+            for (l, r) in song.left.iter().zip(song.right.iter()) {
+                writer.write_sample(to_i16(*l)).map_err(std::io::Error::other)?;
+                writer.write_sample(to_i16(*r)).map_err(std::io::Error::other)?;
+            }
+        } else {
+            for s in &song.mono() {
+                writer.write_sample(to_i16(*s)).map_err(std::io::Error::other)?;
+            }
         }
-    } else {
-        for s in &song.mono() {
-            writer.write_sample(to_i16(*s)).map_err(|e| e.to_string())?;
-        }
+        writer.finalize().map_err(std::io::Error::other)
+    })
+}
+
+/// Write a file salt was asked to write, never through a symbolic link: a link named
+/// like the output (in a folder someone else made, say) could point at any file.
+/// Without `overwrite` only a new file is made, and nothing there is replaced (a
+/// dangling link included). With it, the file is written beside the target under a
+/// fresh name and renamed over it, which replaces a link itself, never what it points to.
+#[doc(hidden)]
+pub fn save_file(
+    path: &std::path::Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let shown = || path.display().to_string();
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a symbolic link; salt writes only to plain files", shown()));
     }
-    writer.finalize().map_err(|e| e.to_string())
+    let fill = |file: std::fs::File| -> std::io::Result<()> {
+        let mut out = std::io::BufWriter::new(file);
+        write(&mut out)?;
+        out.flush()?;
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()
+    };
+    if !overwrite {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("{} exists already; salt does not write over it", shown()),
+            _ => format!("Cannot write {}: {}", shown(), e),
+        })?;
+        return fill(file).map_err(|e| format!("Cannot write {}: {}", shown(), e));
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(not(target_arch = "wasm32"))]
+    let process = std::process::id();
+    #[cfg(target_arch = "wasm32")]
+    let process = 0;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let partial = path.with_file_name(format!(".{}.{}-{}.part", name, process, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let file =
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|e| format!("Cannot write {}: {}", shown(), e))?;
+    let done = fill(file).and_then(|_| std::fs::rename(&partial, path));
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("Cannot write {}: {}", shown(), e));
+    }
+    Ok(())
 }
 
 // ---- DSP helpers ------------------------------------------------------------
@@ -2542,6 +2591,40 @@ fn duck(buffer: &mut [f32], kicks: &[f64], amount: f32, sample_rate: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_file_never_writes_through_a_link() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("salt_save_file_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = base.join("song.wav");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        for overwrite in [true, false] {
+            assert!(save_file(&link, overwrite, |f| f.write_all(b"new")).unwrap_err().contains("symbolic link"));
+        }
+        // A dangling link is not a free name either.
+        let dangling = base.join("new.slt");
+        std::os::unix::fs::symlink(base.join("nowhere.txt"), &dangling).unwrap();
+        assert!(save_file(&dangling, false, |f| f.write_all(b"new")).is_err());
+        assert!(!base.join("nowhere.txt").exists());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        // A plain file is replaced whole, and no partial file is left behind.
+        let plain = base.join("plain.txt");
+        std::fs::write(&plain, "old text that is longer").unwrap();
+        save_file(&plain, true, |f| f.write_all(b"new")).unwrap();
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "new");
+        assert!(save_file(&plain, false, |f| f.write_all(b"x")).unwrap_err().contains("exists already"));
+        assert!(save_file(&plain, true, |_| Err(std::io::Error::other("full disk"))).is_err());
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "new");
+        let left: Vec<_> =
+            std::fs::read_dir(&base).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).collect();
+        assert!(left.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn test_section_new() {
