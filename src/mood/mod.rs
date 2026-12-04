@@ -1,0 +1,876 @@
+//! `salt-lang mood`: background music that follows what you are doing.
+//!
+//! Plays mood songs through salt's game music player: each section of a song is a mood
+//! (focus, work, tension) that loops until another is chosen, `layer N` parts come in as the
+//! intensity rises, and short sections (`done`) are stingers. Moods change at the end of a
+//! section and intensity fades over seconds, so the music moves slowly but surely.
+//!
+//! Every few minutes it writes a new song in the same style ([`compose`]) and moves to it at a
+//! section end; a brief (`POST /api/song`, JSON: style, key, tempo, energy, brightness,
+//! instruments, title) asks for a particular one, for example from an agent that knows what is
+//! being worked on. `keep` holds the current song. `rest` winds the music down, a layer at a
+//! time and then softer, until the next request.
+//!
+//! An editor or an agent's hooks drive it over HTTP on 127.0.0.1; a small page at `/` has a
+//! pause button and a save button (`POST /api/save` writes the playing song to `~/Music/salt`).
+//! Without a song or a style it starts with `examples/songs/work_moods.slt`.
+
+pub mod compose;
+
+use compose::{Brief, Song};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use salt::game::{GameMusic, When};
+use serde_json::json;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_PORT: u16 = 7879;
+const DEFAULT_SONG: &str = include_str!("../../examples/songs/work_moods.slt");
+const MOODS: [&str; 3] = ["focus", "work", "tension"];
+const MAX_BODY_BYTES: usize = 64 * 1024;
+/// While resting: how often it steps down a layer, then a little softer.
+const REST_STEP: Duration = Duration::from_secs(12);
+/// The first step comes this soon, so waiting is heard at once.
+const REST_FIRST: Duration = Duration::from_secs(3);
+/// Resting goes no softer than this share of the chosen volume.
+const REST_FLOOR: f32 = 0.35;
+
+pub const USAGE: &str = "\
+salt-lang mood [song.slt] [--style lofi|jazz|ambient|acoustic|orchestral|chiptune] [--port N]
+               [--mood NAME] [--intensity N] [--volume V] [--stopped] [--vary MINUTES] [--keepalive S] [--save-dir DIR] [--print]
+  Background music with moods. Each section is a mood (focus, work, tension) that loops until
+  another is asked for; it changes at the end of a section. `layer N` parts come in as the
+  intensity rises. Every few minutes (--vary, default 4; 0 never) salt writes a new song in the
+  same style and moves to it. With a song file it plays that song and writes no new ones.
+  Controls: http://127.0.0.1:7879/ (a page), or POST with the header `X-Salt: 1`:
+    /api/mood?name=work[&intensity=2][&when=end|bar|now]   /api/intensity?value=2
+    /api/song (a JSON brief: style, key, tempo, energy, brightness, keys, pad, lead, bass, title)
+    /api/keep?on=1   /api/rest   /api/volume?value=0.8   /api/sting?name=done
+    /api/next[?style=same] (skips to a different kind of song at the next bar; same: in the same style)
+    /api/save (writes the playing song to --save-dir, default ~/Music/salt, as title.slt)
+    /api/play   /api/stop   /api/quit
+  GET /api/state answers what is playing. --keepalive S quits after S seconds without a request.
+  --print writes one song in the style and prints it instead of playing.";
+
+/// One loaded song.
+#[derive(Clone)]
+struct Loaded {
+    /// Its name in the game player.
+    name: String,
+    number: u32,
+    title: String,
+    style: String,
+    summary: String,
+    /// The song as salt source, for saving.
+    source: Arc<str>,
+    /// Where it was saved, once it was.
+    saved: Option<PathBuf>,
+    /// How salt wrote it (feel, instruments), for a next song to move away from.
+    made: Option<Arc<Song>>,
+}
+
+struct Wish {
+    mood: String,
+    intensity: f32,
+    /// The volume chosen; resting lowers the playing volume below it.
+    volume: f32,
+    playing_volume: f32,
+    playing: bool,
+    reason: String,
+    keep: bool,
+    resting: Option<Instant>,
+    last_rest_step: Instant,
+    song: Loaded,
+    /// The title of a song being written or rendered.
+    next: Option<String>,
+    /// Its name in the game player, to drop it when a newer one replaces it.
+    next_name: Option<String>,
+    /// The style new songs keep to; the last brief, for variations.
+    brief: Brief,
+    last_song_at: Instant,
+    songs_made: u32,
+    /// Fingerprints of recent songs, so a variation never repeats one.
+    recent: Vec<String>,
+}
+
+struct Shared {
+    music: GameMusic,
+    wish: Mutex<Wish>,
+    vary: Option<Duration>,
+    /// Milliseconds since `started` of the last request.
+    last_request: AtomicU64,
+    started: Instant,
+    /// Where `/api/save` writes songs.
+    save_dir: PathBuf,
+}
+
+impl Shared {
+    fn wish(&self) -> std::sync::MutexGuard<'_, Wish> {
+        self.wish.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn option(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn seed() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)
+}
+
+pub fn run(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", USAGE);
+        return 0;
+    }
+    let path = args.first().filter(|a| !a.starts_with('-')).map(PathBuf::from);
+    let number = |name: &str| option(args, name).map(|v| v.parse::<f64>().map_err(|_| format!("{} needs a number, not '{}'", name, v)));
+    let parsed = (|| -> Result<_, String> {
+        let port = number("--port").transpose()?.map(|p| p as u16).unwrap_or(DEFAULT_PORT);
+        Ok((
+            port,
+            number("--intensity").transpose()?,
+            number("--volume").transpose()?,
+            number("--keepalive").transpose()?,
+            number("--vary").transpose()?,
+        ))
+    })();
+    let (port, intensity, volume, keepalive, vary) = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{}\n\n{}", e, USAGE);
+            return 64;
+        }
+    };
+    let style = option(args, "--style");
+    if args.iter().any(|a| a == "--print") {
+        // Write one song and show it, to read, keep or edit.
+        print!("{}", compose::compose(&Brief { style, ..Brief::default() }, seed()).source);
+        return 0;
+    }
+
+    // Bind first: a second player on the same port would only fight the first.
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Port {} is taken ({}): is a mood player already running at http://127.0.0.1:{}/ ?", port, e, port);
+            return 75;
+        }
+    };
+
+    let brief = Brief { style: style.clone(), ..Brief::default() };
+    let (source, base_dir, first) = match (&path, &style) {
+        (Some(p), _) => match std::fs::read_to_string(p) {
+            Ok(s) => {
+                let title = p.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                (
+                    s.clone(),
+                    p.parent().map(|d| d.to_path_buf()),
+                    Loaded {
+                        name: "song1".into(),
+                        number: 1,
+                        title,
+                        style: "your song".into(),
+                        summary: p.display().to_string(),
+                        source: Arc::from(s.as_str()),
+                        saved: Some(p.clone()),
+                        made: None,
+                    },
+                )
+            }
+            Err(e) => {
+                eprintln!("Cannot read {}: {}", p.display(), e);
+                return 66;
+            }
+        },
+        (None, Some(_)) => {
+            let song = compose::compose(&brief, seed());
+            (song.source.clone(), None, loaded(1, &song))
+        }
+        (None, None) => (
+            DEFAULT_SONG.to_string(),
+            None,
+            Loaded {
+                name: "song1".into(),
+                number: 1,
+                title: "Work Moods".into(),
+                style: "lofi".into(),
+                summary: "D major, 80 bpm, rhodes and kalimba".into(),
+                source: Arc::from(DEFAULT_SONG),
+                saved: None,
+                made: None,
+            },
+        ),
+    };
+    // A song of your own plays as it is; salt's own vary.
+    let vary = if path.is_some() && vary.is_none() { None } else { Some(vary.unwrap_or(4.0)) }
+        .filter(|m| *m > 0.0)
+        .map(|m| Duration::from_secs_f64(m * 60.0));
+
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        eprintln!("No audio output device available");
+        return 70;
+    };
+    let config = match device.default_output_config() {
+        Ok(c) if c.sample_format() == cpal::SampleFormat::F32 => c,
+        _ => {
+            eprintln!("No usable f32 audio output");
+            return 70;
+        }
+    };
+    let channels = config.channels() as usize;
+    let music = GameMusic::new(config.sample_rate().0);
+    let info = match music.load_song(&first.name, &source, base_dir) {
+        Ok(info) => info,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 65;
+        }
+    };
+    for w in info.warnings.iter().filter(|w| !w.starts_with("Arrangement")) {
+        eprintln!("warning: {}", w);
+    }
+    if let Some(missing) = MOODS.iter().find(|m| !info.sections.iter().any(|s| s.name == **m)) {
+        eprintln!("The song has no section '{}': a mood song needs focus, work and tension.", missing);
+        return 65;
+    }
+    let mood = match option(args, "--mood") {
+        Some(m) if MOODS.contains(&m.as_str()) => m,
+        Some(m) => {
+            eprintln!("No mood called '{}'. The moods: {}", m, MOODS.join(", "));
+            return 64;
+        }
+        None => "focus".to_string(),
+    };
+
+    let audio = music.clone();
+    let stream = match device.build_output_stream(
+        &config.into(),
+        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| audio.fill(out, channels),
+        |e| eprintln!("audio error: {}", e),
+        None,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Cannot open audio output: {}", e);
+            return 70;
+        }
+    };
+    let _ = stream.play();
+
+    eprintln!("Rendering the moods...");
+    if !music.wait_until_ready(&first.name, Duration::from_secs(300)) {
+        eprintln!("The song is still rendering after 5 minutes");
+        return 70;
+    }
+    let intensity = intensity.unwrap_or(1.0).clamp(0.0, 9.0) as f32;
+    let volume = volume.unwrap_or(0.8).clamp(0.0, 2.0) as f32;
+    music.set_intensity(intensity, 0.005);
+    music.set_volume(volume);
+    let playing = !args.iter().any(|a| a == "--stopped");
+    let now = Instant::now();
+    let shared = Arc::new(Shared {
+        music: music.clone(),
+        wish: Mutex::new(Wish {
+            mood: mood.clone(),
+            intensity,
+            volume,
+            playing_volume: volume,
+            playing,
+            reason: "started".into(),
+            keep: false,
+            resting: None,
+            last_rest_step: now,
+            song: first.clone(),
+            next: None,
+            next_name: None,
+            brief,
+            last_song_at: now,
+            songs_made: 1,
+            recent: Vec::new(),
+        }),
+        vary,
+        last_request: AtomicU64::new(0),
+        started: now,
+        save_dir: option(args, "--save-dir").map(PathBuf::from).unwrap_or_else(default_save_dir),
+    });
+    if playing {
+        let _ = music.go_to(&format!("{}/{}", first.name, mood), When::Now, 0.3);
+    }
+
+    // The clock: winding down while resting, a new song now and then, and the keepalive.
+    let ticking = shared.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        tick(&ticking);
+        if let Some(seconds) = keepalive.filter(|s| *s > 0.0) {
+            let idle = ticking.started.elapsed().as_millis() as u64 - ticking.last_request.load(Ordering::Relaxed);
+            if idle as f64 > seconds * 1000.0 {
+                eprintln!("No request for {:.0} seconds: stopping.", seconds);
+                ticking.music.stop(1.5);
+                std::thread::sleep(Duration::from_millis(1600));
+                std::process::exit(0);
+            }
+        }
+    });
+
+    // The line a launcher waits for.
+    println!("salt mood player: http://127.0.0.1:{}/ playing {} ({})", port, mood, first.title);
+    let _ = std::io::stdout().flush();
+
+    for stream in listener.incoming().flatten() {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            if let Ok(Reply::Quit) = handle(stream, &shared, port) {
+                shared.music.stop(0.8);
+                std::thread::sleep(Duration::from_millis(900));
+                std::process::exit(0);
+            }
+        });
+    }
+    0
+}
+
+fn loaded(number: u32, song: &Song) -> Loaded {
+    Loaded {
+        name: format!("song{}", number),
+        number,
+        title: song.title.clone(),
+        style: song.style.clone(),
+        summary: song.summary.clone(),
+        source: Arc::from(song.source.as_str()),
+        saved: None,
+        made: Some(Arc::new(song.clone())),
+    }
+}
+
+/// Skip to a song unlike the playing one, at the next bar.
+fn next_song(shared: &Arc<Shared>, keep_style: bool) {
+    let last = {
+        let mut wish = shared.wish();
+        wake(shared, &mut wish);
+        wish.song.made.as_deref().cloned().unwrap_or_else(|| Song {
+            // The built-in song (or yours): lofi, calm, Rhodes and kalimba.
+            style: wish.brief.style.clone().unwrap_or_else(|| "lofi".into()),
+            energy: 0.4,
+            brightness: 0.5,
+            instruments: vec!["rhodes".into(), "kalimba".into(), "warmpad".into(), "fbass".into()],
+            source: String::new(),
+            fingerprint: String::new(),
+            title: String::new(),
+            summary: String::new(),
+        })
+    };
+    let keep_style = keep_style && compose::STYLES.contains(&last.style.as_str());
+    let brief = compose::contrast(&last, keep_style, seed());
+    new_song_at(shared, brief, When::NextBar);
+}
+
+/// Once a second: rest a step further, or start a new song when it is time.
+fn tick(shared: &Arc<Shared>) {
+    let mut wish = shared.wish();
+    if !wish.playing {
+        return;
+    }
+    if wish.resting.is_some() && wish.last_rest_step.elapsed() >= REST_STEP {
+        wish.last_rest_step = Instant::now();
+        if wish.intensity > 0.0 {
+            wish.intensity = (wish.intensity - 1.0).max(0.0);
+            shared.music.set_intensity(wish.intensity, 8.0);
+        } else if wish.playing_volume > wish.volume * REST_FLOOR {
+            wish.playing_volume = (wish.playing_volume - wish.volume * 0.1).max(wish.volume * REST_FLOOR);
+            shared.music.set_volume(wish.playing_volume);
+        }
+    }
+    let due = shared.vary.is_some_and(|every| wish.last_song_at.elapsed() >= every);
+    if due && !wish.keep && wish.next.is_none() && wish.resting.is_none() {
+        // A variation: the same style and brief, new everything else.
+        let mut brief = wish.brief.clone();
+        brief.title = None;
+        brief.key = None;
+        brief.tempo = None;
+        drop(wish);
+        new_song(shared, brief);
+    }
+}
+
+/// Write a song from a brief, render it in the background and move to it at a section end.
+fn new_song(shared: &Arc<Shared>, brief: Brief) {
+    new_song_at(shared, brief, When::SectionEnd)
+}
+
+fn new_song_at(shared: &Arc<Shared>, brief: Brief, when: When) {
+    let mut wish = shared.wish();
+    wish.songs_made += 1;
+    let number = wish.songs_made;
+    let mut song = compose::compose(&brief, seed() ^ number as u64);
+    for attempt in 0..8u64 {
+        if !wish.recent.contains(&song.fingerprint) {
+            break;
+        }
+        song = compose::compose(&brief, seed() ^ (number as u64) << 8 ^ attempt);
+    }
+    wish.recent.push(song.fingerprint.clone());
+    if wish.recent.len() > 200 {
+        wish.recent.remove(0);
+    }
+    let next = loaded(number, &song);
+    // A newer song replaces one still being written: stop rendering that one.
+    if let Some(old) = wish.next_name.take() {
+        shared.music.unload_song(&old);
+    }
+    wish.next = Some(next.title.clone());
+    wish.next_name = Some(next.name.clone());
+    wish.last_song_at = Instant::now();
+    if brief.style.is_some() {
+        wish.brief = brief;
+    }
+    drop(wish);
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let ok = shared.music.load_song(&next.name, &song.source, None).is_ok()
+            && shared.music.wait_until_ready(&next.name, Duration::from_secs(300));
+        let mut wish = shared.wish();
+        if wish.next.as_deref() != Some(next.title.as_str()) || !ok {
+            // A newer brief replaced this one, or it failed: forget it.
+            if wish.next.as_deref() == Some(next.title.as_str()) {
+                wish.next = None;
+                wish.next_name = None;
+            }
+            drop(wish);
+            shared.music.unload_song(&next.name);
+            return;
+        }
+        wish.next = None;
+        wish.next_name = None;
+        let old = std::mem::replace(&mut wish.song, next.clone());
+        if wish.playing {
+            let _ = shared.music.go_to(&format!("{}/{}", next.name, wish.mood), when, 3.0);
+        }
+        drop(wish);
+        // Unload the old song once the new one plays and its tails have rung out.
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_secs(1));
+            if shared.music.status().song.as_deref() != Some(old.name.as_str()) {
+                break;
+            }
+            if shared.wish().song.name != next.name {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(20));
+        if shared.music.status().song.as_deref() != Some(old.name.as_str()) {
+            shared.music.unload_song(&old.name);
+        }
+    });
+}
+
+enum Reply {
+    Done,
+    Quit,
+}
+
+/// Only this machine's own clients: the Host must be this server (no DNS rebinding), and a POST
+/// must carry `X-Salt: 1` (another site's page cannot send it without a preflight this server
+/// never answers) and no foreign Origin.
+fn allowed(method: &str, host: Option<&str>, origin: Option<&str>, x_salt: bool, port: u16) -> bool {
+    let ours = |h: &str| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}");
+    let host_ok = host.is_some_and(ours);
+    let origin_ok = origin.is_none_or(|o| o.strip_prefix("http://").is_some_and(ours));
+    host_ok && (method == "GET" || (x_salt && origin_ok))
+}
+
+fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result<Reply> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(stream.try_clone()?).take(16 * 1024);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let (mut host, mut origin, mut x_salt, mut length) = (None, None, false, 0usize);
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 || header == "\r\n" || header == "\n" {
+            break;
+        }
+        let lower = header.to_ascii_lowercase();
+        let (name, value) = lower.split_once(':').map(|(n, v)| (n.trim(), v.trim())).unwrap_or(("", ""));
+        match name {
+            "host" => host = Some(value.to_string()),
+            "origin" => origin = Some(value.to_string()),
+            "x-salt" => x_salt = value == "1",
+            "content-length" => length = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let mut out = stream;
+    if !allowed(&method, host.as_deref(), origin.as_deref(), x_salt, port) {
+        respond(&mut out, "403 Forbidden", "text/plain", "forbidden")?;
+        return Ok(Reply::Done);
+    }
+    if length > MAX_BODY_BYTES {
+        respond(&mut out, "413 Payload Too Large", "text/plain", "too large")?;
+        return Ok(Reply::Done);
+    }
+    let mut body = vec![0u8; length];
+    reader.into_inner().read_exact(&mut body)?;
+    shared.last_request.store(shared.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let pairs: Vec<(String, String)> =
+        query.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_string(), percent_decode(v))).collect();
+    let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let reason = get("reason").unwrap_or_else(|| "you".into());
+    let fade = |default: f32| get("fade").and_then(|f| f.parse::<f32>().ok()).filter(|f| f.is_finite()).unwrap_or(default);
+
+    let result: Result<Reply, String> = match (method.as_str(), path) {
+        ("GET", "/") => {
+            respond(&mut out, "200 OK", "text/html; charset=utf-8", PAGE)?;
+            return Ok(Reply::Done);
+        }
+        ("GET", "/api/state") => Ok(Reply::Done),
+        ("POST", "/api/mood") => set_mood(shared, &get, &reason, fade(6.0)).map(|_| Reply::Done),
+        ("POST", "/api/intensity") => number(get("value"), 0.0, 9.0).map(|v| {
+            let mut wish = shared.wish();
+            wake(shared, &mut wish);
+            shared.music.set_intensity(v, fade(6.0));
+            wish.intensity = v;
+            wish.reason = reason;
+            Reply::Done
+        }),
+        ("POST", "/api/volume") => number(get("value"), 0.0, 2.0).map(|v| {
+            shared.music.set_volume(v);
+            let mut wish = shared.wish();
+            wish.volume = v;
+            wish.playing_volume = v;
+            Reply::Done
+        }),
+        ("POST", "/api/rest") => {
+            let mut wish = shared.wish();
+            if wish.resting.is_none() {
+                wish.resting = Some(Instant::now());
+                wish.last_rest_step = Instant::now().checked_sub(REST_STEP - REST_FIRST).unwrap_or_else(Instant::now);
+            }
+            wish.reason = reason;
+            Ok(Reply::Done)
+        }
+        ("POST", "/api/keep") => {
+            let mut wish = shared.wish();
+            wish.keep = get("on").as_deref() != Some("0");
+            if !wish.keep {
+                wish.last_song_at = Instant::now();
+            }
+            Ok(Reply::Done)
+        }
+        ("POST", "/api/song") => match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(v) if v.is_object() => {
+                let brief = Brief::from_json(&v);
+                if !shared.wish().keep || get("force").as_deref() == Some("1") {
+                    new_song(shared, brief);
+                } else {
+                    // Keep the song, but later variations follow the brief's style.
+                    let mut wish = shared.wish();
+                    if brief.style.is_some() {
+                        wish.brief = brief;
+                    }
+                }
+                Ok(Reply::Done)
+            }
+            _ => Err("The body must be a JSON brief: {\"style\": \"lofi\", \"key\": \"Eb\", \"tempo\": 80, ...}".into()),
+        },
+        ("POST", "/api/sting") => {
+            let name = get("name").unwrap_or_else(|| "done".into());
+            let wish = shared.wish();
+            if wish.playing {
+                shared.music.stinger(&format!("{}/{}", wish.song.name, name), When::NextBeat).map(|_| Reply::Done)
+            } else {
+                Ok(Reply::Done)
+            }
+        }
+        ("POST", "/api/play") => {
+            let mut wish = shared.wish();
+            wake(shared, &mut wish);
+            let target = format!("{}/{}", wish.song.name, wish.mood);
+            shared.music.go_to(&target, When::Now, 0.5).map(|_| {
+                wish.playing = true;
+                wish.reason = reason;
+                Reply::Done
+            })
+        }
+        ("POST", "/api/stop") => {
+            shared.music.stop(fade(1.5));
+            let mut wish = shared.wish();
+            wish.playing = false;
+            wish.reason = reason;
+            Ok(Reply::Done)
+        }
+        ("POST", "/api/save") => save(shared).map(|_| Reply::Done),
+        ("POST", "/api/next") => {
+            next_song(shared, get("style").as_deref() == Some("same"));
+            Ok(Reply::Done)
+        }
+        ("POST", "/api/quit") => Ok(Reply::Quit),
+        _ => {
+            respond(&mut out, "404 Not Found", "text/plain", "not found")?;
+            return Ok(Reply::Done);
+        }
+    };
+    match result {
+        Ok(reply) => {
+            respond(&mut out, "200 OK", "application/json", &state_json(shared))?;
+            Ok(reply)
+        }
+        Err(e) => {
+            respond(&mut out, "400 Bad Request", "text/plain", &e)?;
+            Ok(Reply::Done)
+        }
+    }
+}
+
+/// Stop resting: the volume comes back.
+fn wake(shared: &Shared, wish: &mut Wish) {
+    if wish.resting.take().is_some() || wish.playing_volume != wish.volume {
+        wish.playing_volume = wish.volume;
+        shared.music.set_volume(wish.volume);
+    }
+}
+
+fn number(value: Option<String>, low: f32, high: f32) -> Result<f32, String> {
+    let v = value.ok_or("needs a `value`")?;
+    v.parse::<f32>()
+        .ok()
+        .filter(|x| x.is_finite() && (low..=high).contains(x))
+        .ok_or(format!("value is a number from {} to {}, not '{}'", low, high, v))
+}
+
+fn set_mood(shared: &Shared, get: &dyn Fn(&str) -> Option<String>, reason: &str, fade: f32) -> Result<(), String> {
+    let name = get("name").ok_or("needs a `name`")?;
+    if !MOODS.contains(&name.as_str()) {
+        return Err(format!("No mood called '{}'. The moods: {}", name, MOODS.join(", ")));
+    }
+    let when = match get("when").as_deref() {
+        None | Some("end") => When::SectionEnd,
+        Some("bar") => When::NextBar,
+        Some("now") => When::Now,
+        Some("beat") => When::NextBeat,
+        Some(other) => return Err(format!("`when` is end, bar, beat or now, not '{}'", other)),
+    };
+    let mut wish = shared.wish();
+    wake(shared, &mut wish);
+    if let Some(v) = get("intensity") {
+        let v = number(Some(v), 0.0, 9.0)?;
+        shared.music.set_intensity(v, fade);
+        wish.intensity = v;
+    }
+    let target = format!("{}/{}", wish.song.name, name);
+    if wish.playing && wish.mood != name {
+        shared.music.go_to(&target, when, 2.0)?;
+    } else if !wish.playing && get("play").as_deref() == Some("1") {
+        shared.music.go_to(&target, When::Now, 0.5)?;
+        wish.playing = true;
+    }
+    wish.mood = name;
+    wish.reason = reason.to_string();
+    Ok(())
+}
+
+/// `~/Music/salt`: where saved songs go unless `--save-dir` says otherwise.
+fn default_save_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    home.join("Music").join("salt")
+}
+
+/// Write the playing song to the save folder as `<title>.slt`, never over another file.
+fn save(shared: &Shared) -> Result<(), String> {
+    let (title, source) = {
+        let wish = shared.wish();
+        if wish.song.saved.is_some() {
+            return Ok(());
+        }
+        (wish.song.title.clone(), wish.song.source.clone())
+    };
+    let path = save_song(&shared.save_dir, &title, &source)?;
+    eprintln!("Saved {}", path.display());
+    let mut wish = shared.wish();
+    if wish.song.title == title {
+        wish.song.saved = Some(path);
+    }
+    Ok(())
+}
+
+fn save_song(dir: &std::path::Path, title: &str, source: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot make {}: {}", dir.display(), e))?;
+    let mut stem: String = title
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .collect::<String>()
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    if stem.is_empty() {
+        stem = "song".into();
+    }
+    for n in 1..1000 {
+        let name = if n == 1 { format!("{}.slt", stem) } else { format!("{}_{}.slt", stem, n) };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(source.as_bytes()).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot write {}: {}", path.display(), e)),
+        }
+    }
+    Err(format!("{} has too many songs called {}", dir.display(), stem))
+}
+
+fn state_json(shared: &Shared) -> String {
+    let s = shared.music.status();
+    let wish = shared.wish();
+    json!({
+        "playing": wish.playing,
+        "mood": wish.mood,
+        "section": s.section,
+        "intensity": wish.intensity,
+        "volume": wish.volume,
+        "reason": wish.reason,
+        "resting": wish.resting.is_some(),
+        "keep": wish.keep,
+        "bar": s.bar,
+        "moods": MOODS,
+        "song": {"number": wish.song.number, "title": wish.song.title, "style": wish.song.style, "summary": wish.song.summary},
+        "saved": wish.song.saved.as_ref().map(|p| p.display().to_string()),
+        "next": wish.next,
+        "style": wish.brief.style.clone().unwrap_or_else(|| wish.song.style.clone()),
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string()
+}
+
+fn respond(out: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+    write!(
+        out,
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        status,
+        content_type,
+        body.len(),
+        body
+    )?;
+    out.flush()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+const PAGE: &str = r#"<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>salt mood player</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; max-width: 420px; }
+  h1 { font-size: 16px; margin: 0 0 2px; }
+  .dim { opacity: .65; font-size: 12px; }
+  .row { display: flex; gap: 6px; margin: 12px 0; }
+  button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid #8884; background: transparent; cursor: pointer; }
+  button.main { background: #111; color: #fff; border-color: #111; }
+</style></head><body>
+<h1 id="title">salt mood player</h1>
+<div class="dim" id="status">connecting...</div>
+<div class="row"><button class="main" id="toggle">Pause</button><button id="next">Next song</button><button id="keep">Keep this song</button><button id="save">Save song</button></div>
+<div class="dim" id="song"></div>
+<script>
+const $ = id => document.getElementById(id);
+let state = null;
+const post = path => fetch(path, { method: "POST", headers: { "X-Salt": "1" } }).then(r => r.json()).then(render);
+function render(s) {
+  state = s;
+  $("title").textContent = "♪ " + s.song.title;
+  $("status").textContent = s.playing ? `${s.mood}${s.resting ? " · winding down" : ""} · ${s.reason}` : "paused";
+  $("toggle").textContent = s.playing ? "Pause" : "Play";
+  $("keep").textContent = s.keep ? "Keep changing" : "Keep this song";
+  $("save").textContent = s.saved ? "Saved" : "Save song";
+  $("save").disabled = !!s.saved;
+  $("save").title = s.saved || "Save this song as a .slt file";
+  $("song").textContent = `${s.song.style} · ${s.song.summary}${s.next ? " · next: " + s.next : ""} · salt ${s.version}`;
+}
+$("toggle").onclick = () => post(state && state.playing ? "/api/stop" : "/api/play");
+$("keep").onclick = () => post("/api/keep?on=" + (state && state.keep ? 0 : 1));
+$("save").onclick = () => post("/api/save");
+$("next").onclick = () => post("/api/next");
+const poll = () => fetch("/api/state").then(r => r.json()).then(render).catch(() => { $("status").textContent = "the mood player is not running"; });
+setInterval(poll, 1000); poll();
+</script></body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_local_clients_may_change_the_music() {
+        assert!(allowed("GET", Some("127.0.0.1:7879"), None, false, 7879));
+        assert!(allowed("POST", Some("127.0.0.1:7879"), None, true, 7879));
+        assert!(!allowed("POST", Some("127.0.0.1:7879"), None, false, 7879));
+        assert!(!allowed("POST", Some("evil.example:7879"), None, true, 7879));
+        assert!(!allowed("POST", Some("127.0.0.1:7879"), Some("http://evil.example"), true, 7879));
+    }
+
+    #[test]
+    fn saving_writes_the_song_and_never_over_another() {
+        let dir = std::env::temp_dir().join(format!("salt-mood-save-{}", seed()));
+        let a = save_song(&dir, "Parser Night Shift", "@salt 1\n").unwrap();
+        let b = save_song(&dir, "Parser Night Shift", "@salt 1\n").unwrap();
+        assert_eq!(a.file_name().unwrap(), "parser_night_shift.slt");
+        assert_eq!(b.file_name().unwrap(), "parser_night_shift_2.slt");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "@salt 1\n");
+        assert_eq!(save_song(&dir, "?!", "x").unwrap().file_name().unwrap(), "song.slt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_built_in_song_has_the_moods_with_layers_and_a_stinger() {
+        let music = GameMusic::new(48_000);
+        let info = music.load_song_with("s", DEFAULT_SONG, None, false).unwrap();
+        for mood in MOODS {
+            let s = info.sections.iter().find(|s| s.name == mood).unwrap();
+            assert!(s.layers.len() >= 3, "{} has layers {:?}", mood, s.layers);
+        }
+        assert!(info.sections.iter().any(|s| s.name == "done" && s.bars <= 2));
+    }
+}

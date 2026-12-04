@@ -1,0 +1,108 @@
+@salt 1
+// Work moods: background music that follows what you (or Claude) are doing.
+// `salt-lang mood` plays it and switches sections on the next bar:
+//   focus    reading and planning: Rhodes and a warm pad; layer 1 kalimba, layer 2 bass and brushes
+//   work     editing: the same chords with a groove; layer 1 drums, layer 2 marimba, layer 3 strings
+//   tension  tests running, something failing: B minor pulse; layer 1 strings, layer 2 drums, layer 3 horns
+//   done     a two-bar stinger played on top when a task finishes
+// Shippable sounds only (FreePats, MuseScore_General, built-ins and synth patches), each with a
+// built-in fallback, so it also plays with no samples installed.
+// focus and work: Gmaj7 | F#m7 | Em9 | Asus4 A | Gmaj7 | F#m7 | Bm7 | Asus4 A7
+// tension: Bm | G | Em | F# (twice, the second time with an F#7 and a fill)
+
+bpm 80
+time_signature 4/4
+key D major
+reverb 0.35
+humanize 0.25
+
+instrument rhodes   = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Tine Electric Piano" or epiano
+instrument warm     = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Warm Pad" or pad
+instrument kalimba  = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Kalimba" or pluck
+instrument fbass    = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Fingered Bass" or bass
+instrument marimba_ = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Marimba" or marimba
+instrument slow     = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Strings Slow" or strings
+instrument fast     = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Strings Fast" or strings
+instrument horns    = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#French Horns" or brass
+instrument timp     = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Timpani" or bass
+instrument musicbox = "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Music Box" or celesta
+drumkit "~/Music/salt-samples/shippable/MuseScore_General/MuseScore_General.sf3#Brush"
+
+// A dark, plucky pulse for the tension section: no samples, so it always ships.
+patch pulse
+  osc saw
+  osc square octave -1 level 0.5
+  filter lowpass 450 resonance 0.4 slope 24
+  filter_envelope amount 1400 decay 0.12 sustain 0.1
+  envelope attack 0.003 decay 0.2 sustain 0.5 release 0.08
+end_patch
+
+// ---- focus ----
+phrase focus_chords = w{Gmaj7} | w{F#m7} | w{Em9} | h{Asus4} h{A} | w{Gmaj7} | w{F#m7} | w{Bm7} | h{Asus4} h{A7} |
+phrase kal_focus    = h_ eD5 eF#5 eA5 eB5 | w_ | h_ eB4 eD5 eE5 eG5 | w_ | h_ eD5 eF#5 eA5 eC#6 | w_ | h_ eF#5 eE5 eD5 eB4 | w_ |
+phrase pad_two      = w[B4 D5] | w[A4 C#5] | w[B4 D5] | h[A4 D5] h[A4 C#5] | w[B4 D5] | w[A4 C#5] | w[B4 D5] | h[A4 D5] h[G4 C#5] |
+phrase bass_focus   = h.G1 qD2 | h.F#1 qC#2 | h.E1 qB1 | hA1 hA1 | h.G1 qD2 | h.F#1 qC#2 | h.B1 qF#1 | hA1 hE1 |
+
+// ---- work: the same chords, pushed on the "and" of two ----
+phrase comp_g  = e_ q.{Gmaj7} e{Gmaj7} q.{Gmaj7} |
+phrase comp_fm = e_ q.{F#m7} e{F#m7} q.{F#m7} |
+phrase comp_em = e_ q.{Em9} e{Em9} q.{Em9} |
+phrase comp_a  = e_ q.{Asus4} e{A} q.{A} |
+phrase comp_bm = e_ q.{Bm7} e{Bm7} q.{Bm7} |
+phrase comp_a7 = e_ q.{Asus4} e{A7} q.{A7} |
+phrase work_chords = comp_g comp_fm comp_em comp_a comp_g comp_fm comp_bm comp_a7
+phrase bass_work = q.G1 eG1 qD2 qB1 | q.F#1 eF#1 qC#2 qE2 | q.E1 eE1 qB1 qD2 | q.A1 eA1 qE2 qC#2 | q.G1 eG1 qD2 qB1 | q.F#1 eF#1 qC#2 qA1 | q.B1 eB1 qF#2 qD2 | q.A1 eA1 eE2 eC#2 eA1 eG#1 |
+phrase mar_work = eG4 eD5 eB4 eD5 eF#5 eD5 eB4 eD5 | eF#4 eC#5 eA4 eC#5 eE5 eC#5 eA4 eC#5 | eE4 eB4 eG4 eB4 eF#5 eB4 eG4 eB4 | eA4 eE5 eD5 eE5 h_ | eG4 eD5 eB4 eD5 eF#5 eD5 eB4 eD5 | eF#4 eC#5 eA4 eC#5 eE5 eC#5 eA4 eC#5 | eB4 eF#5 eD5 eF#5 eA5 eF#5 eD5 eF#5 | eA4 eE5 eD5 eE5 qC#5 q_ |
+
+// ---- tension ----
+phrase ost_b  = eB1 eB1 eB2 eB1 eF#2 eB1 eB2 eB1 |
+phrase ost_g  = eG1 eG1 eG2 eG1 eD2 eG1 eG2 eG1 |
+phrase ost_e  = eE1 eE1 eE2 eE1 eB1 eE1 eE2 eE1 |
+phrase ost_fs = eF#1 eF#1 eF#2 eF#1 eC#2 eF#1 eF#2 eF#1 |
+phrase tension_bass = ost_b ost_g ost_e ost_fs ost_b ost_g ost_e ost_fs
+phrase tension_pad  = w{Bm} | w{G} | w{Em} | w{F#} | w{Bm} | w{G} | w{Em} | w{F#7} |
+phrase str_b  = eF#4 eD4 eB3 eD4 eF#4 eD4 eB3 eD4 |
+phrase str_g  = eG4 eD4 eB3 eD4 eG4 eD4 eB3 eD4 |
+phrase str_e  = eG4 eE4 eB3 eE4 eG4 eE4 eB3 eE4 |
+phrase str_fs = eF#4 eC#4 eA#3 eC#4 eF#4 eC#4 eA#3 eC#4 |
+phrase tension_strings = str_b str_g str_e str_fs str_b str_g str_e str_fs
+phrase horn_call = hF#4 qD4 qE4 | h.F#4 q_ | hG4 qF#4 qE4 | h.C#4 q_ | hF#4 qD4 qE4 | hF#4 qA4 qG4 | hG4 qF#4 qE4 | h.F#4 q_ |
+
+section focus
+  rhodes  octave 3 volume 0.4 p focus_chords
+  warm    volume 0.3 pp pad_two
+  kalimba layer 1 octave 5 volume 1.3 mp kal_focus
+  fbass   layer 2 octave 1 volume 0.5 p bass_focus
+  hihat   layer 2 "..x...x...x...x.|..x...x...x...x.|..x...x...x...x.|..x...x...x.x.x."
+  snare   layer 2 "....o.......o..."
+end_section
+
+section work
+  rhodes   octave 3 volume 0.4 mp work_chords
+  fbass    octave 1 volume 0.9 mp bass_work
+  kick     layer 1 "x.....x.x.......|x.....x.x.......|x.....x.x.......|x.....x.x....x.."
+  snare    layer 1 "....X.......X..o|....X.......X...|....X.......X..o|....X.......X.oo"
+  hihat    layer 1 "x.x.x.x.x.x.x.x."
+  marimba_ layer 2 octave 4 volume 0.9 mp mar_work
+  slow     layer 3 volume 0.35 pp pad_two
+end_section
+
+section tension
+  key B minor
+  pulse  octave 1 volume 0.7 mp tension_bass
+  slow   octave 3 volume 0.4 pp tension_pad
+  hihat  "x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|x.x.x.x.x.xxx.x.|xxx.x.x.xxx.x.x.|xxx.x.x.xxx.x.x.|xxx.x.x.xxx.x.x.|xxx.x.xxxxx.xxxx"
+  fast   layer 1 octave 3 volume 0.5 p tension_strings
+  kick   layer 2 "x.......x.x.....|x.......x.x.....|x.......x.x.....|x.......x.x.x.x.|x.....x.x.x.....|x.......x.x...x.|x.....x.x.x.....|x.......x.x.x.x."
+  snare  layer 2 "....X.......X...|....X.......X...|....X.......X...|....X.......XXXX"
+  timp   layer 2 volume 0.7 mf wB2 | wG2 | wE2 | wF#2 | wB2 | wG2 | wE2 | hF#2 sF#2 sF#2 sF#2 sF#2 qF#2 |
+  horns  layer 3 octave 4 volume 1.0 mp horn_call
+end_section
+
+// Played on top of whatever is playing when a task is done.
+section done
+  musicbox octave 5 mf eD5 eF#5 eA5 eD6 hF#6 | w_ |
+  rhodes   octave 3 volume 0.6 p e_ e_ e_ e_ h[D3 A3 F#4 A4] | w_ |
+end_section
+
+play focus, work, tension

@@ -1,4 +1,6 @@
 use salt::{driver, live, mcp, music, sampler, web};
+
+mod mood;
 #[cfg(test)]
 use salt::{parser, scanner, vm};
 
@@ -61,6 +63,8 @@ Usage:
   salt-lang check <song.slt>                 report errors and show the arrangement
   salt-lang render <song.slt> --profile      also print where time and memory go
   salt-lang game <song.slt>                  try a song as game music: switch sections, intensity, stingers
+  salt-lang mood [song.slt] [--port 7879]    background music with moods (focus, work, tension), switched over HTTP;
+                                             `salt-lang mood --help` for the controls
   salt-lang perform <song.slt> [--bench]     play a song in real time and change it as it plays:
                                              mute, solo, gain, speed, transpose, instrument
   salt-lang analyze <song.slt>               what the song sounds like: arc, chords, clashes, melody, tuning
@@ -119,6 +123,7 @@ fn main() {
         Some("check") => with_file(&args[1..], |path, _| cmd_check(path)),
         Some("instruments") => cmd_instruments(&args[1..]),
         Some("game") => with_file(&args[1..], |path, _| cmd_game(path)),
+        Some("mood") => mood::run(&args[1..]),
         Some("perform") => with_file(&args[1..], |path, rest| cmd_perform(path, rest.iter().any(|a| a == "--bench"))),
         Some("export") => with_file(&args[1..], cmd_export),
         Some("analyze") => with_file(&args[1..], |path, _| cmd_analyze(path)),

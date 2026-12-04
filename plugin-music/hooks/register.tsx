@@ -1,0 +1,656 @@
+import { atom, read, update } from 'claude-code'
+import type { Hook, Register } from 'claude-code'
+
+import type { Link, PlayerState } from '../types'
+
+// Background music by salt that follows what Claude is doing.
+//
+// The music comes from `salt-lang mood`, salt's mood player: a small program on this machine
+// that writes songs, plays them through salt's game music player and takes requests on
+// http://127.0.0.1:7879. Each song has three moods (focus, work, tension) with `layer N` parts
+// that come in as the intensity rises, and a `done` stinger. This mod starts the player when
+// asked, moves the mood as Claude reads, edits and runs tests, winds it down when Claude
+// stops, and now and then asks a small model for a song brief that fits the work.
+//
+// It is a fun extra, off until `/music`; "Turn off" in the pane switches it off again.
+
+type Api = Parameters<Hook<'session.start'>>[0]
+
+const PANE = 'salt-music'
+const TITLE = 'salt music'
+const BASE = 'http://127.0.0.1:7879'
+const TOOL = 'mcp__salt-music__salt_music'
+// The player quits when nobody has asked it anything for this long, so a closed session
+// leaves no music playing; the poll below keeps it alive meanwhile.
+const KEEPALIVE_SECONDS = 90
+const POLL_MS = 3000
+// A song brief from the model at most this often (a new song also comes every few minutes
+// without one: the player varies the last brief).
+const BRIEF_EVERY_MS = 5 * 60_000
+const STYLES = ['lofi', 'jazz', 'ambient', 'acoustic', 'orchestral', 'chiptune', 'synthwave', 'rock']
+// How long after Claude stops before the music winds down: a slash command or a queued message
+// ends a turn too, and work that carries on within this time keeps the music going.
+const SETTLE_MS = 4000
+
+const player = atom({ plugin: 'salt-music', key: 'player' } as const, null as PlayerState | null, { shape: 'player-2' })
+const link = atom({ plugin: 'salt-music', key: 'link' } as const, { status: 'off', message: '' } as Link, { shape: 'link-1' })
+const doing = atom({ plugin: 'salt-music', key: 'doing' } as const, '', { shape: 'doing-1' })
+
+// What this session last asked for, so a burst of tool calls sends one request.
+let sent = { mood: '', intensity: -1 }
+// This turn: edits, files touched, test runs failed in a row.
+let edits = 0
+let failures = 0
+let testsFailing = false
+let files: string[] = []
+let commands: string[] = []
+let prompt = ''
+// Briefs: when the last was asked for, one in flight, songs heard and skipped.
+let lastBrief = 0
+// Bumped by every sign of work, so a wind-down that waited sees work carried on.
+let epoch = 0
+let briefing = false
+const heard: string[] = []
+const skipped: string[] = []
+
+const READING = new Set(['Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'ToolSearch', 'NotebookRead'])
+const EDITING = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+const PLANNING = new Set(['Agent', 'Task', 'TodoWrite', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion'])
+// Commands that build or check the work: the music tenses while they run.
+const CHECKING = /\b(test|tests|pytest|jest|vitest|mocha|rspec|cargo\s+(test|build|check|clippy|run)|go\s+(test|build|vet)|npm\s+(run\s+)?(test|build|lint|check)|pnpm\s+(run\s+)?(test|build|lint)|yarn\s+(test|build|lint)|bun\s+test|make|tsc|eslint|ruff|mypy|swift\s+(test|build)|xcodebuild|gradle|mvn|ctest)\b/
+// A message about the music itself: ask for a brief right away, it may name a style.
+const ABOUT_MUSIC = /\b(music|song|songs|tune|tunes|playlist|genre|lo-?fi|jazz|ambient|chiptune|orchestral|synthwave|rock|metal|pop|hip-?hop|house|techno|classical|folk|country|blues|funk|reggae)\b/i
+
+async function call(
+  $: Api,
+  path: string,
+  query: Record<string, string | number> = {},
+  body?: unknown,
+): Promise<PlayerState | undefined> {
+  const q = Object.entries(query)
+    .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`)
+    .join('&')
+  const url = `${BASE}${path}${q ? `?${q}` : ''}`
+  try {
+    const res = path === '/api/state'
+      ? await $.http.fetch(url, { timeoutMs: 1500 })
+      : await $.http.fetch(url, {
+          method: 'POST',
+          headers: body === undefined ? { 'X-Salt': '1' } : { 'X-Salt': '1', 'Content-Type': 'application/json' },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          timeoutMs: 1500,
+        })
+    if (!res.ok) {
+      await update($, link, l => ({ ...l, message: res.text.slice(0, 200) }))
+      return undefined
+    }
+    const state = JSON.parse(res.text) as PlayerState
+    const before = await read($, player)
+    if (state.song && before?.song?.title !== state.song.title) {
+      heard.push(`${state.song.title} (${state.song.style}, ${state.song.summary})`)
+      if (heard.length > 6) heard.shift()
+    }
+    await update($, player, () => state)
+    await update($, link, () => ({ status: 'on', message: '' }))
+    return state
+  } catch {
+    return undefined
+  }
+}
+
+const enabled = ($: Api): Promise<boolean> => $.store.get('enabled').then(v => v === true).catch(() => false)
+
+/** Reaches the player, starting it when it is not running. */
+async function connect($: Api): Promise<boolean> {
+  if (await call($, '/api/state')) return true
+  const current = await read($, link)
+  if (current.status === 'starting') return false
+  await update($, link, () => ({ status: 'starting', message: 'Starting the salt mood player...' }))
+  const own = (await $.store.get('salt')) as string | undefined
+  const style = ((await $.store.get('style')) as string | undefined) ?? ''
+  const volume = Number((await $.store.get('volume')) ?? 0.7)
+  // Find a salt-lang that has the mood player and start it on its own, so it outlives a reload
+  // of this mod; it quits by itself once no session has asked it anything for a while.
+  // $1 is the style (may be empty), the rest are salt-lang candidates.
+  const script = [
+    'style="$1"; shift',
+    'for b in "$@" "$HOME/.cargo/bin/salt-lang" /opt/homebrew/bin/salt-lang /usr/local/bin/salt-lang; do',
+    '  [ -n "$b" ] || continue',
+    '  command -v "$b" >/dev/null 2>&1 || continue',
+    '  "$b" mood --help >/dev/null 2>&1 || continue',
+    `  if [ -n "$style" ]; then set -- --style "$style"; else set --; fi`,
+    `  nohup "$b" mood --keepalive ${KEEPALIVE_SECONDS} --volume ${volume} "$@" >/dev/null 2>&1 &`,
+    '  echo "$b"; exit 0',
+    'done',
+    'exit 3',
+  ].join('\n')
+  const argv = ['/bin/sh', '-c', script, 'sh', style, ...(own ? [own] : []), 'salt-lang']
+  let started
+  try {
+    started = await $.process.run(argv, { timeoutMs: 10_000 })
+  } catch (error) {
+    await update($, link, () => ({ status: 'error', message: `Could not run a shell: ${String(error)}` }))
+    return false
+  }
+  if (started.exitCode !== 0) {
+    await update($, link, () => ({
+      status: 'error',
+      message:
+        'No salt-lang with the mood player was found. Install salt 1.4 or later (cargo install salt-lang), ' +
+        'or point this at a build: /music salt /path/to/salt-lang',
+    }))
+    return false
+  }
+  // The player renders every mood and layer before it answers: a few seconds.
+  for (let i = 0; i < 60; i++) {
+    await $.clock.sleep(1000)
+    if (await call($, '/api/state')) return true
+  }
+  await update($, link, () => ({ status: 'error', message: 'The mood player started but does not answer on port 7879.' }))
+  return false
+}
+
+/** Moves the music as Claude works; quiet when the feature is off or the music paused. */
+async function steer($: Api, mood: string, intensity: number, reason: string, when = 'end') {
+  await update($, doing, () => reason)
+  const s = await read($, player)
+  if (!s || !s.playing || (await read($, link)).status !== 'on') return
+  const level = Math.max(0, Math.min(3, intensity))
+  if (sent.mood === mood && sent.intensity === level) return
+  sent = { mood, intensity: level }
+  await call($, '/api/mood', { name: mood, intensity: level, reason, play: 0, when })
+}
+
+/** Asks a small model for a song that fits the work and the listener's taste, and sends it to the player. */
+async function brief($: Api, force: boolean, finished = ''): Promise<boolean> {
+  const s = await read($, player)
+  if (briefing || !s || !s.playing || (await read($, link)).status !== 'on') return false
+  if (s.keep && !force) return false
+  if (!force && Date.now() - lastBrief < BRIEF_EVERY_MS) return false
+  briefing = true
+  lastBrief = Date.now()
+  try {
+    const taste = ((await $.store.get('style')) as string | undefined) ?? ''
+    const work = [
+      edits ? `editing ${edits} times` : '',
+      files.length ? `files: ${files.slice(-5).join(', ')}` : '',
+      commands.length ? `commands: ${commands.slice(-3).join('; ')}` : '',
+      testsFailing ? 'tests are failing' : '',
+    ].filter(Boolean).join('; ')
+    const ask = [
+      finished
+        ? 'Claude just finished a piece of work. Pick the song for the moment after: it should feel done and resolved, ' +
+          'brighter and more relaxed than the work, with a title that nods to what was finished.'
+        : 'Pick the next background song for someone working with Claude Code.',
+      finished ? `What Claude finished, in its own words: ${JSON.stringify(finished.slice(0, 400))}.` : '',
+      `Their music taste: ${taste ? JSON.stringify(taste) : 'not given'}.`,
+      `Their latest message to Claude: ${JSON.stringify(prompt.slice(0, 300))}.`,
+      `What Claude is doing: ${work || 'reading and thinking'}.`,
+      heard.length ? `Songs just played: ${heard.join('; ')}.` : '',
+      skipped.length ? `Songs they skipped (avoid that kind): ${skipped.join('; ')}.` : '',
+      `Style is one of: ${STYLES.join(', ')}: pick the nearest to the genre they want (metal and punk are rock, house and pop synthwave, bossa nova jazz, folk acoustic). Keep to their taste when given; if their message asks for a kind of`,
+      'music, follow it and put their words in "taste". Otherwise fit the work: calmer for reading and planning,',
+      'more energy for busy editing, darker when tests fail, and not the same as the songs just played.',
+      'The title: two or three words that nod to the work. No names of real songs, artists or games.',
+    ].filter(Boolean).join('\n')
+    const r = await $.model.complete({
+      model: 'haiku',
+      prompt: ask,
+      maxTokens: 200,
+      timeoutMs: 20_000,
+      schema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          style: { type: 'string', enum: STYLES },
+          energy: { type: 'number', description: '0 calm .. 1 busy' },
+          brightness: { type: 'number', description: '0 dark .. 1 bright' },
+          tempo: { type: 'integer', description: 'bpm, 60..140' },
+          keys: {
+            type: 'string',
+            enum: ['rhodes', 'piano', 'grand', 'harp', 'guitar', 'vibes', 'marimba', 'square', 'supersaw', 'synthpluck', 'dgtr', 'rockgtr', 'organ'],
+            description: 'dgtr: distortion guitar; synth sounds: supersaw, synthpluck',
+          },
+          pad: { type: 'string', enum: ['warmpad', 'strings', 'choir', 'analogpad', 'glasspad', 'supersaw', 'organ'] },
+          lead: {
+            type: 'string',
+            enum: ['kalimba', 'celesta', 'musicbox', 'glock', 'flute', 'clarinet', 'oboe', 'ocarina', 'vibes', 'square', 'glassbell', 'leadsaw', 'synthpluck', 'dgtr'],
+          },
+          bass: { type: 'string', enum: ['fbass', 'upright', 'synthbass', 'moogbass', 'subbass', 'pickbass', 'celli'] },
+          taste: { type: 'string', description: 'the music taste their message states, else empty' },
+        },
+        required: ['title', 'style', 'energy', 'brightness'],
+        additionalProperties: false,
+      },
+    })
+    if (!r.isAnswered) return false
+    const b = JSON.parse(r.text) as Record<string, unknown>
+    if (typeof b.taste === 'string' && b.taste.trim()) await $.store.set('style', b.taste.trim().slice(0, 80))
+    delete b.taste
+    return (await call($, '/api/song', force ? { force: 1 } : {}, b)) !== undefined
+  } catch {
+    // No brief this time: the player keeps varying the last one.
+    return false
+  } finally {
+    briefing = false
+  }
+}
+
+/** Turns the feature on (if it was off) and plays. */
+async function play($: Api) {
+  await $.store.set('enabled', true)
+  if (await connect($)) {
+    sent = { mood: '', intensity: -1 }
+    await call($, '/api/play')
+  }
+}
+
+async function pause($: Api) {
+  await call($, '/api/stop')
+}
+
+/** Skips to a different kind of song; in the same style when the listener chose one. */
+async function nextSong($: Api) {
+  const s = await read($, player)
+  if (s) {
+    skipped.push(`${s.song.title} (${s.song.style}, ${s.song.summary})`)
+    if (skipped.length > 4) skipped.shift()
+  }
+  const taste = (await $.store.get('style')) as string | undefined
+  await call($, '/api/next', taste ? { style: 'same' } : {})
+}
+
+/** Saves the playing song as a .slt file and says where, and what that is. */
+async function save($: Api): Promise<string> {
+  const s = await call($, '/api/save')
+  const text = s?.saved
+    ? `Saved "${s.song.title}" as a salt song (a text file you can read, edit and play) at ${s.saved}. ` +
+      `Play it again with: salt-lang mood "${s.saved}"`
+    : (await read($, link)).message || 'Could not save the song.'
+  $.ui.toast(text, { timeoutMs: 10_000 })
+  return text
+}
+
+/** Shows a saved song in Finder (or opens its folder elsewhere). */
+async function reveal($: Api, path: string) {
+  const argv = ['/bin/sh', '-c', 'if command -v open >/dev/null; then open -R "$1"; else xdg-open "$(dirname "$1")"; fi', 'sh', path]
+  await $.process.run(argv, { timeoutMs: 5000 }).catch(() => undefined)
+}
+
+async function keep($: Api, on: boolean) {
+  await call($, '/api/keep', { on: on ? 1 : 0 })
+}
+
+/** Sets the listener's taste ("lofi and chill", "jazz") and asks for a song in it now. */
+async function setTaste($: Api, words: string) {
+  await $.store.set('style', words.slice(0, 80))
+  await play($)
+  const s = await read($, player)
+  if (s?.keep) await keep($, false)
+  // Without a model answer the player still maps the words to one of its styles.
+  if (!(await brief($, true))) await call($, '/api/song', { force: 1 }, { style: words })
+}
+
+/** Switches the feature off: the music stops, the band goes, the hooks go quiet. */
+async function turnOff($: Api) {
+  await $.store.set('enabled', false)
+  await call($, '/api/quit')
+  await update($, link, () => ({ status: 'off', message: '' }))
+  await update($, player, () => null)
+  await $.ui.close({ id: PANE }).catch(() => undefined)
+}
+
+async function volume($: Api, value: number) {
+  const v = Math.max(0, Math.min(1.5, Math.round(value * 20) / 20))
+  await $.store.set('volume', v)
+  await call($, '/api/volume', { value: v })
+}
+
+function summary(s: PlayerState | null, l: Link): string {
+  if (l.status === 'error') return `salt music: ${l.message}`
+  if (!s) return 'salt music: off.'
+  return `salt music: ${s.playing ? `playing "${s.song.title}" (${s.song.style}, ${s.song.summary})` : 'paused'}` +
+    `${s.keep ? ', keeping this song' : ''}${s.saved ? `, saved at ${s.saved}` : ''}.`
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    await $.command.register({
+      name: 'music',
+      description: 'Background music by salt that follows Claude: /music [lofi and chill | jazz | pause | next | save | keep | off]',
+    })
+    await $.tool.register({
+      name: 'salt_music',
+      title: 'salt music',
+      description:
+        'Background music by salt that follows what Claude is doing. Use it when the person asks for music ' +
+        '("start a jazz song while we work", "something chill", "skip this song", "save this song", "stop the music"). ' +
+        'action: play (style optional: their words, e.g. "lofi and chill"), pause, next (a different kind of song), ' +
+        'save (writes the playing song as a .slt file), keep (hold this song), vary (new songs again), off (turn the feature off).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['play', 'pause', 'next', 'save', 'keep', 'vary', 'off'] },
+          style: { type: 'string', description: 'the kind of music in their words, for play' },
+        },
+        required: ['action'],
+      },
+      searchHint: 'background music song play jazz lofi chill pause skip',
+      whenToUse: 'The person asks to play, change, skip, save or stop background music.',
+    })
+    // Keep the pane current and the player alive while this session runs.
+    $.clock.every(POLL_MS, () => {
+      void (async () => {
+        if ((await read($, link)).status !== 'on') return
+        if (!(await call($, '/api/state'))) {
+          await update($, link, () => ({ status: 'off', message: 'The mood player stopped.' }))
+          await update($, player, () => null)
+        }
+      })()
+    })
+    const wanted = await $.store.get('enabled')
+    if (wanted === true) {
+      $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
+      void connect($)
+    }
+    else if (wanted === undefined) {
+      // Not set up here, but music already playing (another session, or `salt-lang mood` by hand).
+      void call($, '/api/state')
+    }
+    return started
+  })
+
+  on('command.run', { command: 'music' }, async ($, e) => {
+    const words = e.args.trim()
+    const [first, ...rest] = words.split(/\s+/)
+    const word = (first ?? '').toLowerCase()
+    const arg = rest.join(' ')
+    switch (word) {
+      case '':
+      case 'open':
+        await $.ui.open({ id: PANE, title: TITLE })
+        if ((await read($, link)).status !== 'on' || !(await read($, player))?.playing) await play($)
+        return { text: summary(await read($, player), await read($, link)) }
+      case 'play':
+      case 'on':
+        if (arg) await setTaste($, arg)
+        else await play($)
+        break
+      case 'pause':
+      case 'stop':
+        await pause($)
+        break
+      case 'next':
+      case 'skip':
+        await nextSong($)
+        return { text: 'salt music: writing a different kind of song; it comes in at the next bar.' }
+      case 'save':
+        return { text: `salt music: ${await save($)}` }
+      case 'keep':
+        await keep($, true)
+        break
+      case 'vary':
+        await keep($, false)
+        break
+      case 'off':
+        await turnOff($)
+        return { text: 'salt music is off. /music turns it on again.' }
+      case 'louder':
+      case 'softer': {
+        const s = await read($, player)
+        await volume($, (s?.volume ?? 0.7) + (word === 'louder' ? 0.1 : -0.1))
+        break
+      }
+      case 'volume':
+        await volume($, Number(arg) / (Number(arg) > 2 ? 100 : 1))
+        break
+      case 'salt':
+        await $.store.set('salt', arg)
+        return { text: `salt music will start the player with ${arg || 'salt-lang from the PATH'}.` }
+      default:
+        // Anything else is the kind of music: "/music lofi and chill", "/music start a jazz song".
+        await setTaste($, words)
+        return { text: `salt music: "${words}" it is; the next song follows it.` }
+    }
+    return { text: summary(await read($, player), await read($, link)) }
+  })
+
+  // The model's own way in: "start a jazz song while we work".
+  on('tool.call', { tool: TOOL }, async ($, e) => {
+    const input = e as unknown as { action?: string; style?: string }
+    let message = ''
+    try {
+      switch (input.action) {
+        case 'play':
+          $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
+          if (input.style) await setTaste($, input.style)
+          else await play($)
+          break
+        case 'pause':
+          await pause($)
+          break
+        case 'next':
+          await nextSong($)
+          message = 'Writing a different kind of song; it comes in at the next bar.'
+          break
+        case 'save':
+          message = await save($)
+          break
+        case 'keep':
+          await keep($, true)
+          break
+        case 'vary':
+          await keep($, false)
+          break
+        case 'off':
+          await turnOff($)
+          message = 'salt music is off.'
+          break
+      }
+    } catch (error) {
+      message = `salt music could not do that: ${String(error)}`
+    }
+    const text = message || summary(await read($, player), await read($, link))
+    return { result: { text }, content: [{ type: 'text', text }] }
+  })
+
+  // ---- following Claude ----
+
+  on('turn.start', async ($, e, next) => {
+    epoch++
+    if (!e.agentId) {
+      edits = 0
+      failures = 0
+      testsFailing = false
+      files = []
+      commands = []
+      if (e.text) prompt = e.text
+      if (await enabled($)) {
+        void (async () => {
+          await steer($, 'focus', 1, 'reading your message')
+          await brief($, ABOUT_MUSIC.test(e.text))
+        })()
+      }
+    }
+    return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    if (e.tool === TOOL || !(await enabled($).catch(() => false))) return next(e)
+    epoch++
+    // Work again after a wind-down (a slash command mid-turn ends a turn too): move the music back.
+    if ((await read($, player))?.resting) sent = { mood: '', intensity: -1 }
+    let checking = false
+    if (READING.has(e.tool)) void steer($, testsFailing ? 'tension' : 'focus', 2, 'reading')
+    else if (PLANNING.has(e.tool)) void steer($, 'focus', 2, 'planning')
+    else if (EDITING.has(e.tool)) {
+      edits++
+      const path = String((e as { file_path?: unknown }).file_path ?? '')
+      const name = path.split('/').pop()
+      if (name && !files.includes(name)) files.push(name)
+      void steer($, testsFailing ? 'tension' : 'work', testsFailing ? 1 : 1 + Math.min(2, Math.floor(edits / 3)), 'editing')
+    } else if (e.tool === 'Bash') {
+      const command = e.command
+      commands.push(command.split('\n')[0]!.slice(0, 60))
+      if (commands.length > 5) commands.shift()
+      checking = CHECKING.test(command)
+      if (checking) void steer($, 'tension', 1 + Math.min(2, failures), 'running tests')
+      else void steer($, testsFailing ? 'tension' : 'work', testsFailing ? 1 : 2, 'running commands')
+    }
+    const ran = await next(e)
+    if (checking) {
+      const failed = ran.deny === undefined && ran.isError === true
+      if (failed) {
+        failures++
+        testsFailing = true
+        void steer($, 'tension', Math.min(3, 1 + failures), 'tests failing')
+      } else if (ran.deny === undefined) {
+        failures = 0
+        testsFailing = false
+        void steer($, 'work', 2, 'tests passed')
+      }
+    }
+    return ran
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (!e.agentId && (await enabled($))) {
+      const mine = ++epoch
+      void (async () => {
+        await $.clock.sleep(SETTLE_MS)
+        // Work carried on (another turn, a tool call): not waiting after all.
+        if (epoch !== mine) return
+        const s = await read($, player)
+        if (!s || !s.playing) return
+        const finished = e.reason === 'answer' && (edits > 0 || e.durationMs > 120_000)
+        if (finished) await call($, '/api/sting', { name: 'done' })
+        sent = { mood: '', intensity: -1 }
+        // A song for the moment after, that reflects what was done; it comes in at the next section.
+        if (finished && !s.keep) await brief($, true, e.answer)
+        await steer($, 'focus', 1, e.reason === 'answer' ? 'done' : 'waiting', 'bar')
+        if (epoch !== mine) return
+        // Then quieter and quieter until the next message.
+        await call($, '/api/rest', { reason: 'waiting for you' })
+        await update($, doing, () => 'waiting for you')
+      })()
+    }
+    return done
+  })
+
+  // ---- the band: one row above the prompt with the song, Pause, Next and Save ----
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const s = await read($, player)
+    const l = await read($, link)
+    if (e.props.hasSurvey || l.status === 'off') return next(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
+    if (!s || l.status !== 'on') {
+      // Starting, or something went wrong: say so, with a way out.
+      if (l.status === 'on') return next(e)
+      return (
+        <Box flexDirection="row" gap={1} alignItems="center">
+          <Text dimColor>{l.status === 'starting' ? '♪ starting the music...' : `♪ ${l.message || 'salt music stopped'}`}</Text>
+          {l.status === 'error' ? <Button key="band-retry" label="Retry" dimColor onPress={() => play($)} /> : null}
+          <Button key="band-off" label="✕" dimColor onPress={() => turnOff($)} />
+        </Box>
+      )
+    }
+    const what = await read($, doing)
+    const line = s.playing
+      ? `♪ ${s.song.title} · ${s.resting ? 'winding down' : what ? `Claude is ${what}`.replace('Claude is done', 'done').replace('Claude is waiting for you', 'waiting for you') : s.song.style}`
+      : `♪ ${s.song.title} · paused`
+
+    return (
+      <Box flexDirection="row" gap={1} alignItems="center">
+        <Text dimColor>{line}</Text>
+        <Button key="band-toggle" label={s.playing ? 'Pause' : 'Play'} onPress={() => (s.playing ? pause($) : play($))} />
+        <Button key="band-next" label="Next" dimColor onPress={() => nextSong($)} />
+        <Button key="band-save" label={s.saved ? 'Saved ↗' : 'Save'} dimColor onPress={() => (s.saved ? reveal($, s.saved) : save($))} />
+        <Button key="band-off" label="✕" dimColor onPress={() => turnOff($)} />
+      </Box>
+    )
+  })
+
+  // ---- the pane ----
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const s = await read($, player)
+    const l = await read($, link)
+    const what = await read($, doing)
+    const taste = ((await $.store.get('style')) as string | undefined) ?? ''
+    const playing = !!s && s.playing
+
+    if (!s) {
+      return (
+        <Box flexDirection="column" gap={1} padding={1}>
+          <Text bold>{l.status === 'starting' ? 'Starting the music...' : 'salt music'}</Text>
+          <Text dimColor>{l.message || 'Background music written by salt as you work, following what Claude is doing.'}</Text>
+          <Box flexDirection="row" gap={1}>
+            <Button key="toggle" variant="primary" onPress={() => play($)}>
+              Play
+            </Button>
+          </Box>
+        </Box>
+      )
+    }
+
+    const status = !playing
+      ? 'paused'
+      : s.resting
+        ? 'winding down until your next message'
+        : what
+          ? `Claude is ${what}`
+          : s.mood
+
+    return (
+      <Box flexDirection="column" gap={1} padding={1}>
+        <Box flexDirection="column">
+          <Text bold>{`♪ ${s.song.title}`}</Text>
+          <Text dimColor>{`${s.song.style} · ${s.song.summary}`}</Text>
+          <Text dimColor>{status}</Text>
+          {s.next ? <Text dimColor>{`Writing the next song: ${s.next}`}</Text> : null}
+        </Box>
+
+        <Box flexDirection="row" gap={1} flexWrap="wrap">
+          <Button key="toggle" variant="primary" onPress={() => (playing ? pause($) : play($))}>
+            {playing ? 'Pause' : 'Play'}
+          </Button>
+          <Button key="next" onPress={() => nextSong($)}>
+            Next song
+          </Button>
+          <Button key="save" onPress={() => save($)}>
+            {s.saved ? 'Saved' : 'Save song'}
+          </Button>
+          <Button key="keep" onPress={() => keep($, !s.keep)}>
+            {s.keep ? 'Keep changing' : 'Keep this song'}
+          </Button>
+        </Box>
+
+        {s.saved ? (
+          <Box flexDirection="column">
+            <Text dimColor>{`Saved at ${s.saved}`}</Text>
+            <Text dimColor>{`A salt song: a text file you can read, edit and play again with salt-lang mood "${s.saved}".`}</Text>
+            <Box flexDirection="row" gap={1}>
+              <Button key="reveal" dimColor onPress={() => reveal($, s.saved!)}>
+                Show in Finder
+              </Button>
+            </Box>
+          </Box>
+        ) : null}
+        <Text dimColor>
+          {taste ? `Your taste: ${taste}. /music <words> changes it.` : 'Say what you like: /music lofi and chill, /music jazz.'}
+        </Text>
+
+        <Box flexDirection="row" gap={1}>
+          <Button key="off" dimColor onPress={() => turnOff($)}>
+            Turn off salt music
+          </Button>
+        </Box>
+        <Text dimColor>{`salt ${s.version}`}</Text>
+      </Box>
+    )
+  })
+}
