@@ -66,7 +66,7 @@ play intro, verse*2, intro    // without `play`, sections play in the order writ
 ```
 
 A section lasts as many whole bars as its longest line, silent bars at the end included. Shorter drum
-patterns repeat to fill it, each over the bars it was written in; melodic lines do not repeat, so write them out to the full length (with `then` or phrases).
+patterns repeat to fill it, each over the bars it was written in; melodic lines do not repeat, so write them out to the full length (with `then`, wrapped lines or phrases).
 
 ## Melody
 
@@ -90,7 +90,12 @@ A note is a length, an optional `.` (dotted, ×1.5), then a note name or `_` (re
   `hook+2` moves a phrase two steps up the key, written in degrees or in note names.
 - `|` is a bar line. Bars between two `|` are checked against the time signature.
 - Each instrument line starts at the top of the section, so lines play together.
-- `then ...` continues the previous instrument line on a new line.
+- `then ...` continues the previous instrument line on a new line. A long line can also wrap:
+  a line of notes indented further than the instrument's name carries on the line above it.
+  ```salt
+  acid octave 2 eA2 A2 A3 A2 C3 A2 G3 A2 | eA2 A2 E3 A2 C4 A2 G3 E3 |
+                eA2 A2 A3 A2 C3 A2 G3 A2 | eF2 F2 F3 F2 G2 G2 G3 G2 |
+  ```
 - `~` between two notes slides from one into the other: `qA4 ~ hA5`.
 - Dynamic marks read as labels: `mf: hook hook+2`.
 

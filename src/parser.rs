@@ -83,6 +83,9 @@ pub struct Parser<'a> {
     synth_counts: HashMap<String, usize>,
     /// The most recent instrument line in the current section (for `then`).
     last_voice: Option<String>,
+    /// Where the latest instrument line ended (token index) and the column its name starts at:
+    /// a line of notes right after it, indented further, carries it on like `then`.
+    wrap_from: Option<(usize, usize)>,
     /// Named phrases: token ranges of notes, or drum pattern strings.
     phrases: HashMap<String, Phrase>,
     /// A `~` was written: the next note is slid into.
@@ -154,6 +157,7 @@ impl<'a> Parser<'a> {
             defined_sections: Vec::new(),
             synth_counts: HashMap::new(),
             last_voice: None,
+            wrap_from: None,
             phrases: HashMap::new(),
             bar_length: 0.0,
             bar_number: 1,
@@ -863,6 +867,7 @@ impl<'a> Parser<'a> {
     /// `synth [@] notes...`: one melodic voice. Each synth line starts at the
     /// beginning of the section, so several synth lines play together.
     fn parse_synth_notes(&mut self, chunk: &mut Chunk) {
+        let indent = self.span_of(self.peek()).map_or(1, |(column, _)| column);
         let first = self.advance(); // 'synth' or an instrument name like 'bass'
         let line = first.line;
         let first_lexeme = first.lexeme;
@@ -917,6 +922,7 @@ impl<'a> Parser<'a> {
             self.error_at(line as u64, format!("Expected notes after '{}', like: {} q1 q3 h5", name, name));
         }
         chunk.add_end_section(line as u64);
+        self.wrap_from = Some((self.current, indent));
     }
 
     /// `then notes...`: continue the previous instrument line where it stopped.
@@ -927,17 +933,43 @@ impl<'a> Parser<'a> {
             self.skip_to_end_of_line();
             return;
         };
-        chunk.add_section(&voice, line as u64);
+        self.continue_voice(chunk, &voice, line, "Expected notes after 'then'");
+    }
+
+    /// The notes of a `then` line, or of a wrapped line, added to instrument line `voice`.
+    fn continue_voice(&mut self, chunk: &mut Chunk, voice: &str, line: usize, nothing: &str) {
+        chunk.add_section(voice, line as u64);
         let errors_before = self.error_reporter.count();
         if self.continue_notes_to_end_of_line(chunk) == 0 && self.error_reporter.count() == errors_before {
-            self.error_at(line as u64, "Expected notes after 'then'".to_string());
+            self.error_at(line as u64, nothing.to_string());
         }
         chunk.add_end_section(line as u64);
+        if let Some((_, indent)) = self.wrap_from {
+            self.wrap_from = Some((self.current, indent));
+        }
+    }
+
+    /// A line of notes straight after an instrument line (or its `then` and wrapped lines),
+    /// indented further than the instrument's name: it carries that line on.
+    fn wrapped_voice(&self) -> Option<String> {
+        let (after, indent) = self.wrap_from?;
+        let voice = self.last_voice.clone()?;
+        let between = self.tokens.get(after..self.current)?;
+        if !between.iter().all(|t| matches!(t.token_type, TokenType::NewLine | TokenType::Whitespace | TokenType::Tab)) {
+            return None;
+        }
+        let (column, _) = self.span_of(self.peek())?;
+        (column > indent && self.peek().line > self.tokens.get(after.checked_sub(1)?)?.line).then_some(voice)
     }
 
     /// A line of bare notes inside a section: they continue where the previous
     /// melody line left off.
     fn parse_melody_line(&mut self, chunk: &mut Chunk) {
+        if let Some(voice) = self.wrapped_voice() {
+            let line = self.peek().line;
+            self.continue_voice(chunk, &voice, line, "Expected notes");
+            return;
+        }
         if self.current_section.is_none() {
             let line = self.peek().line;
             self.error_at(line as u64, "Notes must be inside a section".to_string());
