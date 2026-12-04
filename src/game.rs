@@ -1311,7 +1311,10 @@ play calm, duel
             })
             .fold(f64::INFINITY, f64::min);
         eprintln!("fill: a minute of audio in {:.1} ms", seconds * 1000.0);
-        assert!(seconds < 2.0, "{:.3}s", seconds);
+        // About 0.13 s optimized. An unoptimized build on a shared CI runner can take 15 times
+        // that, which is still far faster than the minute it plays.
+        let limit = if cfg!(debug_assertions) { 10.0 } else { 2.0 };
+        assert!(seconds < limit, "{:.3}s", seconds);
     }
 
     #[cfg(unix)]
