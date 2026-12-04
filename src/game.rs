@@ -1298,12 +1298,18 @@ play calm, duel
         music.set_intensity(2.0, 0.5);
         music.play("school").unwrap();
         let mut buffer = vec![0.0f32; 512 * 2];
-        let clock = std::time::Instant::now();
-        let blocks = 8_000 * 60 / 512; // a minute of stereo audio
-        for _ in 0..blocks {
-            music.fill(&mut buffer, 2);
-        }
-        let seconds = clock.elapsed().as_secs_f64();
+        // A minute of stereo audio, three times; the fastest counts. Other tests render
+        // songs on every core meanwhile, and a busy moment says nothing about what fill costs.
+        let blocks = 8_000 * 60 / 512;
+        let seconds = (0..3)
+            .map(|_| {
+                let clock = std::time::Instant::now();
+                for _ in 0..blocks {
+                    music.fill(&mut buffer, 2);
+                }
+                clock.elapsed().as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min);
         eprintln!("fill: a minute of audio in {:.1} ms", seconds * 1000.0);
         assert!(seconds < 2.0, "{:.3}s", seconds);
     }
