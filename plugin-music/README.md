@@ -36,15 +36,43 @@ deep house, boom bap to cool jazz). A style you named, or **keep**, holds it.
 Changes morph instead of cutting. A new style, from `/music <words>`, a song brief or **Next**,
 is reached through two or three songs in the genres between, a section or two each: celtic to
 metal goes by way of folk and rock, with tempo, key, energy and instruments moving step by step.
-When Claude gets much busier, the layers come in one at a time, a layer every two bars. Each song has three moods that follow Claude:
+When Claude gets much busier, the layers come in one at a time, a layer every two bars.
 
-| Claude is...                         | The music                                   |
-| ------------------------------------ | ------------------------------------------- |
-| reading your message, reading files  | **focus**: calm                             |
-| editing files                        | **work**: a groove, busier as edits pile up |
-| running tests or a build             | **tension**: the relative minor             |
-| tests failed                         | tension, louder with each failure in a row  |
-| done                                 | a two-bar stinger, then quieter and quieter until your next message |
+Moods are **focus** (calm: chords, a pad, a sparse tune), **work** (a groove: bass, drums, a
+busier tune) and **tension** (the relative minor, a dark pulse), each with three layers that come
+in as the intensity rises. The row above the prompt says what is going on.
+
+| What happens                                   | The music                                                    |
+| ---------------------------------------------- | ------------------------------------------------------------ |
+| Claude reads your message or files            | focus                                                        |
+| Claude looks things up on the web              | focus                                                        |
+| Claude asks you a question                     | focus, quiet                                                 |
+| a permission prompt waits for your OK          | focus, quiet                                                 |
+| Claude tidies up the conversation (compacting) | focus, quiet                                                 |
+| Claude plans                                   | focus, a little fuller                                       |
+| Claude edits files                             | work, busier as edits pile up                                |
+| Claude installs packages                       | work, lightly                                                |
+| Claude pulls the latest code or formats code   | work, lightly                                                |
+| Claude hands work to helpers (subagents)       | work                                                         |
+| Claude builds                                  | work, everything in                                          |
+| Claude runs tests                              | tension, low                                                 |
+| tests pass                                     | back to work                                                 |
+| tests fail                                     | tension, louder with each failure in a row                   |
+| a build, a push, CI or a merge fails           | tension (a merge conflict, red CI or a failed release: full) |
+| Claude commits, pushes or opens a pull request | work, building up                                            |
+| Claude waits for CI                            | tension, low                                                 |
+| CI passes                                      | back to work                                                 |
+| Claude merges, or a release goes out           | work, everything in, and the done stinger                    |
+| Claude deploys                                 | tension while it runs, then work and the done stinger        |
+| a rebase hits a conflict, or a deploy fails    | tension, full                                                |
+| commands keep failing                          | tension, low                                                 |
+| Claude finishes                                | the done stinger and a new song about what was done, then quieter and quieter until your next message |
+| Claude finishes with something still broken    | no stinger: it waits on a tense note                         |
+| you stop Claude                                | no stinger, it winds down                                    |
+| an API error ends the turn                     | a short tense moment, then it winds down                     |
+
+While something is broken the music stays tense, through reading and editing too, until the same
+kind of work succeeds again.
 
 Moods change at the end of a section and parts fade in and out, so it moves slowly but surely.
 Sounds: salt's shippable set only: its own synthesizer (supersaws, analog and glass pads, plucks,

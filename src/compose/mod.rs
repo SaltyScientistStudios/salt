@@ -1203,7 +1203,10 @@ pub fn compose(brief: &Brief, seed: u64) -> Song {
             s.push_str(&format!("  {} {}volume {:.2} {}\n", d, layer, 0.6 * tdrums, drum(pattern, fill)));
         }
     }
-    s.push_str(&format!("  faststrings layer 1 volume 0.35 p {}\n", comp(&key, &tchords, 55, Comp::Arp, &[], rng.pick::<&[usize]>(genres_arps()))));
+    s.push_str(&format!(
+        "  faststrings layer 1 volume 0.35 p {}\n",
+        comp(&key, &tchords, 55, Comp::Arp, &[], rng.pick::<&[usize]>(genres_arps()))
+    ));
     let mut timp = Line::new();
     for c in &tchords {
         timp.note(&key, 8, &[40 + (c.root - 40).rem_euclid(12)]);

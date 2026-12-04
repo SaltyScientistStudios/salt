@@ -68,7 +68,9 @@ test('the music follows Claude, asks for a song brief, and winds down when Claud
   const player = fakePlayer()
   const store = new Map<string, unknown>([['enabled', true]])
   engine(on, player, store)
-  on('tool.call', (_, e) => (e.tool === 'Bash' ? { result: {}, isError: true } : { result: {} }))
+  // The first test run fails, the next one passes.
+  let runs = 0
+  on('tool.call', (_, e) => (e.tool === 'Bash' ? { result: {}, isError: ++runs === 1 } : { result: {} }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
 
@@ -89,6 +91,11 @@ test('the music follows Claude, asks for a song brief, and winds down when Claud
   await tick()
   expect(player.state.mood).toBe('tension')
   expect(player.state.reason).toBe('tests failing')
+
+  await $.tool.call({ tool: 'Bash', command: 'cargo test' })
+  await tick()
+  expect(player.state.mood).toBe('work')
+  expect(player.state.reason).toBe('tests passed')
 
   await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'Fixed.', durationMs: 1000, isAborted: false })
   await tick()
@@ -223,5 +230,177 @@ test('the row says what happened to the tests in words that read right', async (
   await $.tool.call({ tool: 'Bash', command: 'cargo test' })
   await tick()
   expect(await line()).toBe('♪ Paper Compiler · tests passed')
+  await band.unmount()
+})
+
+test('builds, pushes, CI, merges and releases each move the music their own way', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  let fail = false
+  on('tool.call', () => ({ result: {}, isError: fail }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+  const line = async () => (await band.find({ type: 'Text', text: /♪/ }))?.text?.replace('♪ Paper Compiler · ', '')
+  const run = async (command: string, failing = false) => {
+    fail = failing
+    await $.tool.call({ tool: 'Bash', command })
+    await tick()
+  }
+
+  // A broken build: tense, and it stays tense while Claude reads up on it.
+  await run('cargo build', true)
+  expect(await line()).toBe('the build failed')
+  expect([player.state.mood, player.state.intensity]).toEqual(['tension', 2])
+  await $.tool.call({ tool: 'Read', file_path: '/a.rs' })
+  await tick()
+  expect(await line()).toBe('Claude is reading')
+  expect(player.state.mood).toBe('tension')
+
+  // Fixed: the build works again and the music relaxes.
+  await run('cargo build')
+  expect(await line()).toBe('Claude is building')
+  await $.tool.call({ tool: 'Read', file_path: '/a.rs' })
+  await tick()
+  expect(player.state.mood).toBe('focus')
+
+  await run('git commit -m "fix" && git push')
+  expect(await line()).toBe('Claude is pushing the code')
+  expect([player.state.mood, player.state.intensity]).toEqual(['work', 3])
+
+  await run('gh pr checks 16 --watch')
+  expect(await line()).toBe('CI passed')
+
+  const stings = () => player.heard.filter(r => r.startsWith('/api/sting')).length
+  await run('gh pr merge 16 --merge')
+  expect(await line()).toBe('merged')
+  expect(stings()).toBe(1)
+
+  await run('cargo publish', true)
+  expect(await line()).toBe('the release failed')
+  expect([player.state.mood, player.state.intensity]).toEqual(['tension', 3])
+  expect(stings()).toBe(1)
+  await band.unmount()
+})
+
+test('a turn that ends on an error, or that you stop, says so and plays no stinger', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  on('tool.call', () => ({ result: {} }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+  const line = async () => (await band.find({ type: 'Text', text: /♪/ }))?.text?.replace('♪ Paper Compiler · ', '')
+
+  await $.turn.start({ text: 'fix the bug', turnId: 't1' })
+  await $.tool.call({ tool: 'Edit', file_path: '/a.rs', old_string: 'a', new_string: 'b' })
+  await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 1000, isAborted: false })
+  for (let i = 0; i < 6; i++) await tick()
+  expect(player.state.resting).toBe(true)
+  expect(await line()).toBe('Claude hit an error')
+  expect(player.heard.some(r => r.startsWith('/api/sting'))).toBe(false)
+
+  await $.turn.start({ text: 'try again', turnId: 't2' })
+  await $.tool.call({ tool: 'Edit', file_path: '/a.rs', old_string: 'b', new_string: 'c' })
+  await $.turn.complete({ turnId: 't2', reason: 'aborted', answer: '', durationMs: 1000, isAborted: true })
+  for (let i = 0; i < 6; i++) await tick()
+  expect(await line()).toBe('stopped')
+  expect(player.heard.some(r => r.startsWith('/api/sting'))).toBe(false)
+  await band.unmount()
+})
+
+test('a turn that ends with the tests still failing waits on a tense note, with no stinger', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  on('tool.call', (_, e) => ({ result: {}, isError: e.tool === 'Bash' }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  await $.turn.start({ text: 'fix the bug', turnId: 't1' })
+  await $.tool.call({ tool: 'Edit', file_path: '/a.rs', old_string: 'a', new_string: 'b' })
+  await $.tool.call({ tool: 'Bash', command: 'cargo test' })
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'Still failing.', durationMs: 1000, isAborted: false })
+  await tick()
+  await tick()
+  expect(player.heard.some(r => r.startsWith('/api/sting'))).toBe(false)
+  const last = player.heard.filter(r => r.startsWith('/api/mood')).pop() ?? ''
+  expect(last).toContain('name=tension')
+  expect(last).toContain('when=bar')
+  expect(player.state.resting).toBe(true)
+})
+
+test('the row draws in the terminal too, with buttons that work', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  on('tool.call', () => ({ result: {} }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await tick()
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false } } as never)
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  await tick()
+  expect((await band.find({ type: 'Text', text: /♪/ }))?.text).toBe('♪ Paper Compiler · Claude is pushing the code')
+  await band.press({ key: 'band-next' })
+  await tick()
+  expect(player.heard.some(r => r.startsWith('/api/next'))).toBe(true)
+  await band.unmount()
+})
+
+test('questions, permission prompts, research, helpers, deploys and compaction each have their own state', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  let fail = false
+  on('tool.call', () => ({ result: {}, isError: fail }))
+  // Only the risky command asks you.
+  on('tool.check', (_, e) => ({ decision: (e.input as { command?: string })?.command === 'rm -rf build' ? 'ask' : 'allow' }))
+  on('session.compact', (_, e) => ({ messages: e.messages }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+  const line = async () => (await band.find({ type: 'Text', text: /♪/ }))?.text?.replace('♪ Paper Compiler · ', '')
+  const call = async (input: Record<string, unknown>, failing = false) => {
+    fail = failing
+    await $.tool.call(input as never)
+    await tick()
+  }
+
+  await call({ tool: 'WebSearch', query: 'salt' })
+  expect(await line()).toBe('Claude is looking things up')
+  await call({ tool: 'Agent', prompt: 'look around', description: 'look' })
+  expect(await line()).toBe('Claude is handing work to helpers')
+  await call({ tool: 'AskUserQuestion', questions: [] })
+  expect(await line()).toBe('Claude is asking you a question')
+  expect([player.state.mood, player.state.intensity]).toEqual(['focus', 1])
+
+  await $.tool.check({ tool: 'Bash', input: { command: 'rm -rf build' }, approver: 'person' } as never)
+  await tick()
+  expect(await line()).toBe('waiting for your OK')
+
+  await call({ tool: 'Bash', command: 'git pull --rebase' })
+  expect(await line()).toBe('Claude is pulling the latest code')
+  await call({ tool: 'Bash', command: 'git rebase main' }, true)
+  expect(await line()).toBe('merge conflict')
+  await call({ tool: 'Bash', command: 'cargo fmt' })
+  expect(await line()).toBe('Claude is tidying the code')
+
+  await call({ tool: 'Bash', command: 'wrangler deploy' })
+  expect(await line()).toBe('deployed')
+  expect(player.heard.some(r => r.startsWith('/api/sting'))).toBe(true)
+
+  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
+  await tick()
+  expect(await line()).toBe('Claude is tidying up the conversation')
   await band.unmount()
 })

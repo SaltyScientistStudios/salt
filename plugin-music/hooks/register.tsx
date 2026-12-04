@@ -61,6 +61,8 @@ const GENRES = [
 // How long after Claude stops before the music winds down: a slash command or a queued message
 // ends a turn too, and work that carries on within this time keeps the music going.
 const SETTLE_MS = 4000
+// How long the tense moment after an API error lasts before the music winds down.
+const ERROR_MS = 8000
 
 const player = atom({ plugin: 'salt-music', key: 'player' } as const, null as PlayerState | null, { shape: 'player-2' })
 const link = atom({ plugin: 'salt-music', key: 'link' } as const, { status: 'off', message: '' } as Link, { shape: 'link-1' })
@@ -71,7 +73,11 @@ let sent = { mood: '', intensity: -1 }
 // This turn: edits, files touched, test runs failed in a row.
 let edits = 0
 let failures = 0
-let testsFailing = false
+// What is wrong right now (tests failing, a broken build, a merge conflict, red CI): the music
+// stays tense through reading and editing until it is fixed.
+let trouble = ''
+// Ordinary commands that failed in a row: one is often harmless (a grep that found nothing).
+let errorsInRow = 0
 let files: string[] = []
 let commands: string[] = []
 let prompt = ''
@@ -83,11 +89,87 @@ let briefing = false
 const heard: string[] = []
 const skipped: string[] = []
 
-const READING = new Set(['Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'ToolSearch', 'NotebookRead'])
+const READING = new Set(['Read', 'Grep', 'Glob', 'LS', 'ToolSearch', 'NotebookRead'])
+const RESEARCHING = new Set(['WebFetch', 'WebSearch'])
 const EDITING = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
-const PLANNING = new Set(['Agent', 'Task', 'TodoWrite', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion'])
-// Commands that build or check the work: the music tenses while they run.
-const CHECKING = /\b(test|tests|pytest|jest|vitest|mocha|rspec|cargo\s+(test|build|check|clippy|run)|go\s+(test|build|vet)|npm\s+(run\s+)?(test|build|lint|check)|pnpm\s+(run\s+)?(test|build|lint)|yarn\s+(test|build|lint)|bun\s+test|make|tsc|eslint|ruff|mypy|swift\s+(test|build)|xcodebuild|gradle|mvn|ctest)\b/
+const PLANNING = new Set(['TodoWrite', 'EnterPlanMode', 'ExitPlanMode'])
+const DELEGATING = new Set(['Agent', 'Task'])
+const ASKING = new Set(['AskUserQuestion'])
+// What a command is doing, first match wins (`git commit && git push` is a push).
+type Kind = 'deploy' | 'merge' | 'rebase' | 'release' | 'ci' | 'pr' | 'push' | 'commit' | 'pull' | 'test' | 'format' | 'build' | 'install' | 'other'
+const KINDS: [Kind, RegExp][] = [
+  ['deploy', /\b(kubectl\s+(apply|rollout)|terraform\s+apply|wrangler\s+(deploy|publish)|vercel(\s+deploy|\s+--prod)|netlify\s+deploy|fly\s+deploy|flyctl\s+deploy|firebase\s+deploy|helm\s+(install|upgrade)|serverless\s+deploy|sam\s+deploy|cdk\s+deploy)\b/],
+  ['merge', /\b(git\s+merge|gh\s+pr\s+merge)\b/],
+  ['rebase', /\bgit\s+(rebase|cherry-pick)\b/],
+  ['release', /\b(cargo\s+publish|(npm|pnpm|yarn)\s+publish|gh\s+release\s+create|twine\s+upload|gem\s+push|git\s+push\s+\S+\s+v\d|git\s+push\s+--tags)\b/],
+  ['ci', /\bgh\s+(run\s+(watch|view|list)|pr\s+checks)\b/],
+  ['pr', /\bgh\s+pr\s+create\b/],
+  ['push', /\bgit\s+push\b/],
+  ['commit', /\bgit\s+commit\b/],
+  ['pull', /\b(git\s+(pull|fetch|clone)|gh\s+repo\s+clone)\b/],
+  ['test', /\b(test|tests|pytest|jest|vitest|mocha|rspec|cargo\s+(test|clippy|nextest)|go\s+(test|vet)|(npm|pnpm|yarn)\s+(run\s+)?(test|lint|check)|bun\s+test|eslint|ruff|mypy|swift\s+test|ctest)\b/],
+  ['format', /\b(prettier|cargo\s+fmt|rustfmt|gofmt|black|isort|biome\s+format|swiftformat|clang-format|ruff\s+format)\b/],
+  ['build', /\b(cargo\s+(build|check|run)|go\s+build|(npm|pnpm|yarn)\s+(run\s+)?build|make|tsc|swift\s+build|xcodebuild|gradle|mvn)\b/],
+  ['install', /\b((npm|pnpm|yarn|bun)\s+(install|i|add)|pip3?\s+install|uv\s+(add|sync|pip)|cargo\s+(install|add|fetch)|brew\s+install|go\s+(get|mod\s+download)|bundle\s+install)\b/],
+]
+function kindOf(command: string): Kind {
+  return KINDS.find(([, re]) => re.test(command))?.[0] ?? 'other'
+}
+
+/**
+ * How each kind of work moves the music: the mood and intensity (1 to 3) while it runs, and
+ * after it, when it worked and when it failed. `sting` plays the done stinger. A failure sets
+ * `trouble`, which keeps the music tense until the same kind of work succeeds.
+ */
+type Move = { mood: string; level: number; say: string; sting?: boolean }
+const WORK: Record<Kind, { run: Move; ok?: Move; fail?: Move }> = {
+  test: {
+    run: { mood: 'tension', level: 1, say: 'running tests' },
+    ok: { mood: 'work', level: 2, say: 'tests passed' },
+    fail: { mood: 'tension', level: 2, say: 'tests failing' },
+  },
+  build: {
+    run: { mood: 'work', level: 3, say: 'building' },
+    fail: { mood: 'tension', level: 2, say: 'the build failed' },
+  },
+  install: { run: { mood: 'work', level: 1, say: 'installing packages' } },
+  commit: { run: { mood: 'work', level: 2, say: 'committing' } },
+  push: {
+    run: { mood: 'work', level: 3, say: 'pushing the code' },
+    fail: { mood: 'tension', level: 1, say: 'the push failed' },
+  },
+  pr: {
+    run: { mood: 'work', level: 3, say: 'opening a pull request' },
+    ok: { mood: 'work', level: 2, say: 'pull request opened' },
+  },
+  ci: {
+    run: { mood: 'tension', level: 1, say: 'waiting for CI' },
+    ok: { mood: 'work', level: 2, say: 'CI passed' },
+    fail: { mood: 'tension', level: 3, say: 'CI is failing' },
+  },
+  merge: {
+    run: { mood: 'work', level: 3, say: 'merging the code' },
+    ok: { mood: 'work', level: 3, say: 'merged', sting: true },
+    fail: { mood: 'tension', level: 3, say: 'merge conflict' },
+  },
+  release: {
+    run: { mood: 'tension', level: 2, say: 'releasing' },
+    ok: { mood: 'work', level: 3, say: 'released', sting: true },
+    fail: { mood: 'tension', level: 3, say: 'the release failed' },
+  },
+  rebase: {
+    run: { mood: 'work', level: 2, say: 'rebasing' },
+    fail: { mood: 'tension', level: 3, say: 'merge conflict' },
+  },
+  pull: { run: { mood: 'work', level: 1, say: 'pulling the latest code' } },
+  format: { run: { mood: 'work', level: 1, say: 'tidying the code' } },
+  deploy: {
+    run: { mood: 'tension', level: 2, say: 'deploying' },
+    ok: { mood: 'work', level: 3, say: 'deployed', sting: true },
+    fail: { mood: 'tension', level: 3, say: 'the deploy failed' },
+  },
+  other: { run: { mood: 'work', level: 2, say: 'running commands' } },
+}
 // A message about the music itself: ask for a brief right away, it may name a style.
 const ABOUT_MUSIC = /\b(music|song|songs|tune|tunes|playlist|genre|lo-?fi|jazz|ambient|chiptune|orchestral|synthwave|rock|metal|pop|hip-?hop|house|techno|classical|folk|country|blues|funk|reggae)\b/i
 
@@ -191,6 +273,10 @@ async function steer($: Api, mood: string, intensity: number, reason: string, wh
   await call($, '/api/mood', { name: mood, intensity: level, reason, play: 0, when })
 }
 
+function move($: Api, m: Move, when = 'end') {
+  return steer($, m.mood, m.level, m.say, when)
+}
+
 /** Asks a small model for a song that fits the work and the listener's taste, and sends it to the player. */
 async function brief($: Api, force: boolean, finished = ''): Promise<boolean> {
   const s = await read($, player)
@@ -205,7 +291,7 @@ async function brief($: Api, force: boolean, finished = ''): Promise<boolean> {
       edits ? `editing ${edits} times` : '',
       files.length ? `files: ${files.slice(-5).join(', ')}` : '',
       commands.length ? `commands: ${commands.slice(-3).join('; ')}` : '',
-      testsFailing ? 'tests are failing' : '',
+      trouble ? `trouble: ${trouble}` : '',
     ].filter(Boolean).join('; ')
     const ask = [
       finished
@@ -221,7 +307,7 @@ async function brief($: Api, force: boolean, finished = ''): Promise<boolean> {
       `Style: one of these genres, or a mix of them for the song's parts ("bossa nova verses with a classic rock chorus",`,
       `"cool jazz with a heavy metal bridge"): ${GENRES.join(', ')}.`,
       'Keep to their taste when given; if their message asks for a kind of music, follow it and put their words in "taste".',
-      'Otherwise fit the work: calmer for reading and planning, more energy for busy editing, darker when tests fail,',
+      'Otherwise fit the work: calmer for reading and planning, more energy for busy editing, darker when tests fail or something broke,',
       'and not the same as the songs just played. Leave keys, pad, lead and bass out unless they ask for a sound:',
       'each genre has its own instruments.',
       'The title: two or three words that nod to the work. No names of real songs, artists or games.',
@@ -346,6 +432,20 @@ function activity(what: string): string {
   const said: Record<string, string> = {
     'tests passed': 'tests passed',
     'tests failing': 'tests are failing',
+    'the build failed': 'the build failed',
+    'the push failed': 'the push failed',
+    'pull request opened': 'pull request opened',
+    'CI passed': 'CI passed',
+    'CI is failing': 'CI is failing',
+    merged: 'merged',
+    'merge conflict': 'merge conflict',
+    released: 'released',
+    deployed: 'deployed',
+    'the deploy failed': 'the deploy failed',
+    'waiting for your OK': 'waiting for your OK',
+    'the release failed': 'the release failed',
+    error: 'Claude hit an error',
+    stopped: 'stopped',
     done: 'done',
     waiting: 'waiting for you',
     'waiting for you': 'waiting for you',
@@ -509,7 +609,8 @@ export const register: Register = on => {
     if (!e.agentId) {
       edits = 0
       failures = 0
-      testsFailing = false
+      trouble = ''
+      errorsInRow = 0
       files = []
       commands = []
       if (e.text) prompt = e.text
@@ -523,39 +624,68 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // A permission prompt: the music holds back while the decision is yours.
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    if (verdict.decision === 'ask' && e.approver === 'person' && e.tool !== TOOL && (await enabled($).catch(() => false))) {
+      void move($, { mood: 'focus', level: 1, say: 'waiting for your OK' })
+    }
+    return verdict
+  })
+
+  on('session.compact', async ($, e, next) => {
+    if (!e.agentId && e.trigger !== 'precompute' && (await enabled($).catch(() => false))) void move($, { mood: 'focus', level: 1, say: 'tidying up the conversation' })
+    return next(e)
+  })
+
   on('tool.call', async ($, e, next) => {
     if (e.tool === TOOL || !(await enabled($).catch(() => false))) return next(e)
     epoch++
     // Work again after a wind-down (a slash command mid-turn ends a turn too): move the music back.
     if ((await read($, player))?.resting) sent = { mood: '', intensity: -1 }
-    let checking = false
-    if (READING.has(e.tool)) void steer($, testsFailing ? 'tension' : 'focus', 2, 'reading')
-    else if (PLANNING.has(e.tool)) void steer($, 'focus', 2, 'planning')
+    const tense = (fallback: Move): Move => (trouble ? { mood: 'tension', level: 1, say: fallback.say } : fallback)
+    let kind: Kind | null = null
+    if (READING.has(e.tool)) void move($, tense({ mood: 'focus', level: 2, say: 'reading' }))
+    else if (RESEARCHING.has(e.tool)) void move($, tense({ mood: 'focus', level: 2, say: 'looking things up' }))
+    else if (PLANNING.has(e.tool)) void move($, { mood: 'focus', level: 2, say: 'planning' })
+    else if (DELEGATING.has(e.tool)) void move($, tense({ mood: 'work', level: 2, say: 'handing work to helpers' }))
+    // A question for you: the music holds back while you think.
+    else if (ASKING.has(e.tool)) void move($, { mood: 'focus', level: 1, say: 'asking you a question' })
     else if (EDITING.has(e.tool)) {
       edits++
       const path = String((e as { file_path?: unknown }).file_path ?? '')
       const name = path.split('/').pop()
       if (name && !files.includes(name)) files.push(name)
-      void steer($, testsFailing ? 'tension' : 'work', testsFailing ? 1 : 1 + Math.min(2, Math.floor(edits / 3)), 'editing')
+      void move($, tense({ mood: 'work', level: 1 + Math.min(2, Math.floor(edits / 3)), say: 'editing' }))
     } else if (e.tool === 'Bash') {
       const command = e.command
       commands.push(command.split('\n')[0]!.slice(0, 60))
       if (commands.length > 5) commands.shift()
-      checking = CHECKING.test(command)
-      if (checking) void steer($, 'tension', 1 + Math.min(2, failures), 'running tests')
-      else void steer($, testsFailing ? 'tension' : 'work', testsFailing ? 1 : 2, 'running commands')
+      kind = kindOf(command)
+      const run = WORK[kind].run
+      // Tests that keep failing get tenser each run.
+      void move($, kind === 'test' ? { ...run, level: run.level + Math.min(2, failures) } : kind === 'other' ? tense(run) : run)
     }
     const ran = await next(e)
-    if (checking) {
-      const failed = ran.deny === undefined && ran.isError === true
-      if (failed) {
-        failures++
-        testsFailing = true
-        void steer($, 'tension', Math.min(3, 1 + failures), 'tests failing')
-      } else if (ran.deny === undefined) {
-        failures = 0
-        testsFailing = false
-        void steer($, 'work', 2, 'tests passed')
+    if (kind && ran.deny === undefined) {
+      const work = WORK[kind]
+      if (ran.isError === true) {
+        if (kind === 'test') failures++
+        if (work.fail) {
+          trouble = work.fail.say
+          void move($, kind === 'test' ? { ...work.fail, level: Math.min(3, 1 + failures) } : work.fail)
+        } else if (kind === 'other' && ++errorsInRow >= 2) {
+          void move($, { mood: 'tension', level: 1, say: 'running into errors' })
+        }
+      } else {
+        errorsInRow = 0
+        if (kind === 'test') failures = 0
+        // Fixed: the same kind of work that broke now works (or tests pass, which settles everything).
+        if (trouble && (kind === 'test' || trouble === work.fail?.say)) trouble = ''
+        if (work.ok) {
+          if (work.ok.sting) void call($, '/api/sting', { name: 'done' })
+          void move($, work.ok)
+        }
       }
     }
     return ran
@@ -571,16 +701,26 @@ export const register: Register = on => {
         if (epoch !== mine) return
         const s = await read($, player)
         if (!s || !s.playing) return
-        const finished = e.reason === 'answer' && (edits > 0 || e.durationMs > 120_000)
-        if (finished) await call($, '/api/sting', { name: 'done' })
         sent = { mood: '', intensity: -1 }
+        if (e.reason === 'error') {
+          // An API error ended the turn: a short dark moment, then wind down as usual.
+          await steer($, 'tension', 1, 'error', 'bar')
+          await $.clock.sleep(ERROR_MS)
+          if (epoch !== mine) return
+          await call($, '/api/rest', { reason: 'Claude hit an error' })
+          return
+        }
+        const finished = e.reason === 'answer' && (edits > 0 || e.durationMs > 120_000) && !trouble
+        if (finished) await call($, '/api/sting', { name: 'done' })
         // A song for the moment after, that reflects what was done; it comes in at the next section.
         if (finished && !s.keep) await brief($, true, e.answer)
-        await steer($, 'focus', 1, e.reason === 'answer' ? 'done' : 'waiting', 'bar')
+        // Done with something still broken: it waits on a tense note; stopped by you: it just rests.
+        const end = e.reason === 'aborted' ? 'stopped' : finished || (e.reason === 'answer' && !trouble) ? 'done' : 'waiting'
+        await steer($, trouble && e.reason === 'answer' ? 'tension' : 'focus', 1, end, 'bar')
         if (epoch !== mine) return
         // Then quieter and quieter until the next message.
         await call($, '/api/rest', { reason: 'waiting for you' })
-        await update($, doing, () => 'waiting for you')
+        await update($, doing, () => (end === 'stopped' ? 'stopped' : 'waiting for you'))
       })()
     }
     return done
@@ -606,7 +746,7 @@ export const register: Register = on => {
     }
     const what = await read($, doing)
     const line = s.playing
-      ? `♪ ${s.song.title} · ${s.resting ? 'winding down' : what ? activity(what) : s.song.style}`
+      ? `♪ ${s.song.title} · ${s.resting ? (what === 'error' || what === 'stopped' ? activity(what) : 'winding down') : what ? activity(what) : s.song.style}`
       : `♪ ${s.song.title} · paused`
 
     return (
