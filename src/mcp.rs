@@ -20,6 +20,9 @@ pub const INSTRUCTIONS: &str = "Salt is a small music language. First, call setu
 (Logic Pro or GarageBand libraries, Ableton Live and Decent Sampler instruments, the free libraries salt can download, their own samples) and ask which to use; download only with their OK. \
 For music a game plays live (salt::realtime::Player) use only instruments instrument_catalog marks [ships]; the rest is for music rendered to WAV. \
 Call salt_reference once to learn the syntax, and song_examples for a complete song in the genre you are writing. \
+When the user describes a song in words (a mood, a scene, a game, a reference), call plan_song with their words first: \
+it turns them into a brief (a block at the top of the song that check_song and analyze_song check the song against); \
+show the user the brief before writing notes. \
 Use play_song to hear a song: it keeps looping in the live player (a web page with a play button, URL in the result), \
 and calling play_song again with an edited song swaps it in at the next bar without stopping. \
 Prefer passing `path` to a .slt file (with `source` to write it) so the song lives in the user's project and they can edit it too. \
@@ -127,6 +130,13 @@ impl Server {
         match name {
             "salt_reference" => Ok(reference()),
             "song_examples" => examples(args),
+            "plan_song" => {
+                let words = args.get("words").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if words.is_empty() {
+                    return Err("Pass `words`: the user's description of the song, as they said it.".to_string());
+                }
+                Ok(crate::brief::plan(words))
+            }
             "find_instruments" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let extra: Vec<PathBuf> = args
@@ -153,7 +163,12 @@ impl Server {
             "check_song" => {
                 let (source, path) = song_input(args, false)?;
                 let compiled = driver::compile_with(&source, base_dir(&path), false, file_label(&path), use_samples(args));
-                Ok(describe(&compiled, None))
+                let mut text = describe(&compiled, None);
+                if let (true, Some(brief)) = (compiled.ok(), &compiled.brief) {
+                    text.push('\n');
+                    text.push_str(&crate::brief::report(brief, &compiled.song, &source, None));
+                }
+                Ok(text)
             }
             "analyze_song" => {
                 let (source, path) = song_input(args, false)?;
@@ -162,7 +177,11 @@ impl Server {
                     return Ok(describe(&compiled, None));
                 }
                 let rendered = compiled.song.render(music::DEFAULT_SAMPLE_RATE, false);
-                let mut report = crate::analysis::analyze(&compiled.song, Some(&rendered));
+                let mut report = match &compiled.brief {
+                    Some(brief) => format!("{}\n", crate::brief::report(brief, &compiled.song, &source, Some(&rendered))),
+                    None => String::new(),
+                };
+                report.push_str(&crate::analysis::analyze(&compiled.song, Some(&rendered)));
                 let levels = crate::analysis::part_levels(&compiled.song);
                 report.push('\n');
                 report.push_str(&crate::analysis::balance_report(&compiled.song, &levels));
@@ -1052,6 +1071,13 @@ fn tool_list() -> Value {
             "annotations": {"readOnlyHint": true}
         },
         {
+            "name": "plan_song",
+            "title": "Plan a song from the user's words",
+            "description": "Call this first when the user describes a song in words (\"something calm for a rainy village, like an old RPG\"). Returns how to turn their words into a brief: a block at the top of the .slt file that keeps their words, says what they asked for (tempo, key, form, climax, lead, parts, length, game or track) and marks what you chose. check_song and analyze_song then check the song against it. Also says what salt read from the words (tempo, length, instruments, a matching song_examples genre).",
+            "inputSchema": {"type": "object", "properties": {"words": {"type": "string", "description": "The user's description of the song, exactly as they said it."}}, "required": ["words"]},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
             "name": "find_instruments",
             "title": "Find sampled instruments",
             "description": "List sampled instruments on this machine that `instrument` / `drumkit` can load: Logic Pro .exs instruments, .sfz files, SoundFont presets (`file.sf2#Preset`, one per preset), Decent Sampler presets (.dspreset) and Ableton Live Sampler/Simpler presets (.adv, .adg) in the usual folders (and any `folders` given). Filter with `query`, e.g. piano, strings, kit.",
@@ -1064,7 +1090,7 @@ fn tool_list() -> Value {
         {
             "name": "check_song",
             "title": "Check a song",
-            "description": "Compile a song without playing it: returns errors (with line numbers and suggestions) or the arrangement and length.",
+            "description": "Compile a song without playing it: returns errors (with line numbers and suggestions) or the arrangement and length, and, when the song has a brief, which of its lines the song meets.",
             "inputSchema": {"type": "object", "properties": song_properties()},
             "annotations": {"readOnlyHint": true}
         },
@@ -1349,9 +1375,10 @@ play intro, groove*2, intro             // name*N repeats; without `play`, secti
    the built-in sounds listening tests found grating, and lists the user's own measured instruments from
    ~/.config/salt/catalog.json: add an entry there for every instrument you measure and like, and
    `"avoid"` on any the user dislikes, so analyze_song warns about it).
-2. Plan before writing: the form (intro, A, B, A', bridge or breakdown, climax, ending), the chord
-   progression of each section, and one short melodic motif the whole song develops.
-3. Write it, then check_song until there are no errors and no Arrangement notes.
+2. Plan before writing. When the user describes the song in words, plan_song turns them into a brief
+   (below); show it to them first. Then plan the form (intro, A, B, A', bridge or breakdown, climax,
+   ending), the chord progression of each section, and one short melodic motif the whole song develops.
+3. Write it, then check_song until there are no errors, no Arrangement notes and no `!` in BRIEF.
 4. analyze_song: compare its chord line with the progression you meant; fix every semitone clash and
    sour melody note it lists unless you meant it; make sure the loudest section comes late; give the
    melody rests; let the main figure return in several sections; fix any tuning it reports.
@@ -1363,6 +1390,28 @@ play intro, groove*2, intro             // name*N repeats; without `play`, secti
    than about 6 dB over the song's typical level, and a quieter ending after it.
 6. show_notes on any bar that looks wrong: it spells out every note, so degree mistakes show up.
 7. Repeat 4-6 until the analysis is clean, then render_song or play_song.
+
+## Briefs: what the song is meant to be
+A brief at the top of the file keeps the user's words and what they asked for. The music ignores it;
+check_song and analyze_song check the song against it (BRIEF: `ok` met, `!` missed, `?` judge it
+yourself). End a line with `// chosen` when you decided it rather than the user. All lines optional:
+```
+brief "a calm loop for a rainy village, a bit like an old RPG"
+  mood calm, wistful
+  for game                 // or: for track (game: every sound must ship)
+  tempo 72-84              // or one number
+  key dorian               // a mode, or a root and mode: D dorian
+  time 3/4
+  length 1:30-2:30         // or one target, met within a tenth
+  form intro a b a         // the sections in the order they play
+  climax b                 // the loudest section (measured)
+  quiet intro              // quieter than most of the song (measured)
+  lead flute               // carries the tune in most sections (measured)
+  parts flute harp bass    // must play; avoid lists ones that must not
+  layers 2                 // the highest intensity layer
+  character "a bar of rain-like plucks before each return of the tune"   // chosen
+end_brief
+```
 
 ## Expression: dynamics, swells, envelopes, feel
 - Dynamic marks go in note lines and last until the next one (each line starts at mf):
@@ -1685,6 +1734,7 @@ mod tests {
             vec![
                 "salt_reference",
                 "song_examples",
+                "plan_song",
                 "find_instruments",
                 "check_song",
                 "analyze_song",
@@ -1913,5 +1963,14 @@ mod tests {
         for t in ["analyze_song", "show_notes", "check_tuning", "instrument_catalog"] {
             assert!(names.contains(&t), "{:?}", names);
         }
+
+        // A brief: plan_song drafts one, check_song and analyze_song check the song against it.
+        let plan = call(&mut server, "plan_song", json!({"words": "a slow 70 bpm lofi loop for a game menu"}));
+        assert!(plan.contains("tempo 70") && plan.contains("song_examples lofi") && plan.contains("brief \"a slow"), "{}", plan);
+        let briefed = format!("brief \"something gentle\"\n  tempo 90\n  lead flute\n  climax a // chosen\nend_brief\n{}", song);
+        let checked = call(&mut server, "check_song", json!({"source": briefed, "samples": false}));
+        assert!(checked.contains("BRIEF \"something gentle\"") && checked.contains("!  tempo"), "{}", checked);
+        let report = call(&mut server, "analyze_song", json!({"source": briefed, "samples": false}));
+        assert!(report.starts_with("BRIEF") && report.contains("ok climax") && report.contains("ARC"), "{}", report);
     }
 }
