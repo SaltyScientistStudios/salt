@@ -581,8 +581,9 @@ mod tests {
         assert!(!player.reload_if_changed(), "not read again until it changes");
 
         // A FIFO in its place is not opened for reading (that would wait for a writer).
+        // Unix only: Windows has no FIFOs (Git's msys mkfifo makes none at this path).
         std::fs::remove_file(&path).unwrap();
-        if std::process::Command::new("mkfifo").arg(&path).status().is_ok_and(|s| s.success()) {
+        if cfg!(unix) && std::process::Command::new("mkfifo").arg(&path).status().is_ok_and(|s| s.success()) {
             assert!(!player.reload_if_changed());
             assert!(player.info.lock().unwrap().errors[0].contains("Cannot read the song"));
             std::fs::remove_file(&path).unwrap();
