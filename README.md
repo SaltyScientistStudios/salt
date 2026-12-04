@@ -198,7 +198,8 @@ salt collects nothing: no accounts, analytics, telemetry or crash reports.
   port), reachable from this computer only, and refuses requests from other websites.
 - **Internet:** only when you ask for the free sample libraries. salt asks first, then downloads
   them over https from freepats.zenvoid.org, ftp.osuosl.org and github.com into
-  `~/Music/salt-samples`. Nothing else goes over the network.
+  `~/Music/salt-samples`, and checks each against the version salt was tested with (a SHA-256
+  for each file, a fixed commit for each git library). Nothing else goes over the network.
 
 The full [privacy policy](PRIVACY.md). Questions: contact@salty-scientist-studios.com or
 [an issue](https://github.com/SaltyScientistStudios/salt/issues).

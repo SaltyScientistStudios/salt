@@ -370,7 +370,11 @@ fn handle(stream: TcpStream, player: &LivePlayer, port: u16) -> std::io::Result<
     match (method.as_str(), path) {
         ("GET", "/") => respond(&mut out, "200 OK", "text/html; charset=utf-8", PAGE),
         ("GET", "/api/state") => {
-            RECORDER.seen();
+            // Only the page's own polls (with X-Salt, which another site's page cannot send)
+            // say the page is open, so record_melody knows someone can press record.
+            if x_salt {
+                RECORDER.seen();
+            }
             respond(&mut out, "200 OK", "application/json", &state_json(player))
         }
         ("POST", "/api/record/start") => {
@@ -659,7 +663,7 @@ const fmt = t => { const m = Math.floor(t / 60), s = t - m * 60; return m + ":" 
 
 async function call(path, body) {
   const get = body === undefined && path === "/api/state";
-  const r = await fetch(path, get ? {} : { method: "POST", body, headers: { "X-Salt": "1" } });
+  const r = await fetch(path, get ? { headers: { "X-Salt": "1" } } : { method: "POST", body, headers: { "X-Salt": "1" } });
   render(await r.json());
 }
 
@@ -852,6 +856,8 @@ mod tests {
         assert!(!allowed("GET", "/api/state", host, Some("https://evil.example"), None, false, 7878));
         assert!(allowed("GET", "/", host, None, Some("cross-site"), false, 7878));
         assert!(!allowed("POST", "/api/play", host, None, Some("cross-site"), true, 7878));
+        // The page polls with X-Salt: only those polls count as the page being open.
+        assert!(PAGE.contains(r#"get ? { headers: { "X-Salt": "1" } }"#));
     }
 
     #[test]

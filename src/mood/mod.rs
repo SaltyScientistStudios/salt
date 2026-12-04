@@ -610,15 +610,19 @@ struct Caller {
     x_salt: bool,
     /// Whether a `Referer` came with it (browsers send one; the plugin does not).
     referer: bool,
+    /// Whether the User-Agent is a browser's (`Mozilla/...`). A page cannot change it, so an
+    /// older browser that sends no Origin, Sec-Fetch-Site or Referer still shows itself.
+    browser_agent: bool,
 }
 
 impl Caller {
     /// Whether this request may keep the player alive: the page and the plugin say so with
-    /// `X-Salt`, and a client that is not a browser (no Origin, Sec-Fetch-Site or Referer, like
-    /// the salt-music plugin before 1.5.1) asking for `/api/` counts too. A page on another site
-    /// polling the player cannot keep it alive: its requests are refused, or carry those headers.
+    /// `X-Salt`, and a client that is not a browser (no Origin, Sec-Fetch-Site or Referer, and
+    /// no browser User-Agent, like the salt-music plugin before 1.5.1) asking for `/api/` counts
+    /// too. A page on another site polling the player cannot keep it alive: its requests are
+    /// refused, or show they come from a browser, however old.
     fn keeps_alive(&self, path: &str) -> bool {
-        let browser = self.origin.is_some() || self.site.is_some() || self.referer;
+        let browser = self.origin.is_some() || self.site.is_some() || self.referer || self.browser_agent;
         self.x_salt || (!browser && path.starts_with("/api/"))
     }
 }
@@ -662,6 +666,7 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result
             "sec-fetch-site" => from.site = Some(value.to_string()),
             "x-salt" => from.x_salt = value == "1",
             "referer" => from.referer = true,
+            "user-agent" => from.browser_agent = value.starts_with("mozilla/"),
             "content-length" => length = value.parse().unwrap_or(0),
             _ => {}
         }
@@ -1011,7 +1016,30 @@ mod tests {
     use super::*;
 
     fn from(host: &str, origin: Option<&str>, site: Option<&str>, x_salt: bool) -> Caller {
-        Caller { host: Some(host.into()), origin: origin.map(String::from), site: site.map(String::from), x_salt, referer: false }
+        Caller {
+            host: Some(host.into()),
+            origin: origin.map(String::from),
+            site: site.map(String::from),
+            x_salt,
+            referer: false,
+            browser_agent: false,
+        }
+    }
+
+    #[test]
+    fn only_the_page_the_plugin_and_old_plugins_keep_the_player_alive() {
+        let ours = "127.0.0.1:7879";
+        assert!(from(ours, None, Some("same-origin"), true).keeps_alive("/api/state"));
+        assert!(from(ours, None, None, true).keeps_alive("/api/state"));
+        // The 1.5.0 plugin: no X-Salt on its polls, and nothing that says browser.
+        assert!(from(ours, None, None, false).keeps_alive("/api/state"));
+        // An older browser on another site, with no Origin, Sec-Fetch-Site or Referer: its
+        // User-Agent still gives it away.
+        let old_browser = Caller { browser_agent: true, ..from(ours, None, None, false) };
+        assert!(!old_browser.keeps_alive("/api/state"));
+        let with_referer = Caller { referer: true, ..from(ours, None, None, false) };
+        assert!(!with_referer.keeps_alive("/api/state"));
+        assert!(!from(ours, None, None, false).keeps_alive("/"));
     }
 
     #[test]
