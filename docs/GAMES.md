@@ -77,6 +77,21 @@ salt-lang game music/school.slt
 Type a section name to switch at the next bar, `i 2` to set the intensity, `sting fanfare`,
 `now duel` for an immediate crossfade, `end victory` to switch when the section ends.
 
+### Songs from the composer
+
+`salt::compose` writes songs in this shape (sections `focus`, `work` and `tension`, `layer N`
+parts and a `done` stinger) in about a hundred genres, or a mix of them by part, from shippable
+sounds only. Use one as a starting point (`compose_song` in the MCP, or `salt-lang mood --style
+"celtic" --print --seed 3 > music/tavern.slt`), or write songs while the game runs:
+
+```rust
+use salt::compose::{compose, Brief};
+
+let brief = Brief { style: Some("bossa nova verses with a rock chorus".into()), ..Brief::default() };
+let song = compose(&brief, seed); // the same brief and seed write the same song
+// song.source is salt; song.title, song.summary and song.genres say what it is.
+```
+
 ## The player
 
 ```rust

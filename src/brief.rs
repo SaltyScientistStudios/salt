@@ -648,7 +648,35 @@ pub fn found_in(words: &str) -> Vec<String> {
     for g in genres {
         found.push(format!("genre: song_examples {} is a complete example to learn from (not to copy)", g));
     }
+    if let Some(line) = composer_genres(words) {
+        found.push(line);
+    }
     found
+}
+
+/// The composer's genres in the words, part by part: "bossa nova (latin, 120-150 bpm) for the
+/// verses; classic rock (rock, ...) for the chorus and bridge".
+fn composer_genres(words: &str) -> Option<String> {
+    use crate::compose::{genres, words::read};
+    let mix = read(words)?;
+    let about = |g: &genres::Genre| {
+        let (lo, hi) = g.tempo.unwrap_or(genres::family(g.family).tempo);
+        format!("{} ({}, {}-{} bpm)", g.name, g.family, lo, hi)
+    };
+    let text = if mix.is_single() {
+        format!("genre {}", about(mix.focus))
+    } else {
+        let (f, w, t) = (mix.focus, mix.work, mix.tension);
+        let parts = if f.name == w.name {
+            format!("{} for the verses and chorus; {} for the bridge", about(f), about(t))
+        } else if w.name == t.name {
+            format!("{} for the verses; {} for the chorus and bridge", about(f), about(w))
+        } else {
+            format!("{} for the verses; {} for the chorus; {} for the bridge", about(f), about(w), about(t))
+        };
+        format!("genres {}", parts)
+    };
+    Some(format!("{}: compose_song writes a starting point in it (its own grooves, harmony and sounds)", text))
 }
 
 /// The guide `plan_song` gives: how to read the user's words into a brief, what salt found
@@ -822,6 +850,11 @@ play a, b
         assert!(found.iter().any(|f| f.starts_with("for game")), "{:?}", found);
         assert!(found.iter().any(|f| f.starts_with("parts piano kick")), "{:?}", found);
         assert!(found.iter().any(|f| f.contains("song_examples lofi")), "{:?}", found);
+        let found = found_in("bossa nova verses with a rock chorus for a menu");
+        assert!(found.iter().any(|f| f.starts_with("genres bossa nova (latin") && f.contains("classic rock (rock")), "{:?}", found);
+        let found = found_in("thrash metal at 180 bpm");
+        assert!(found.iter().any(|f| f.starts_with("genre thrash metal (metal")), "{:?}", found);
+        assert!(found_in("a tune for the afternoon").iter().all(|f| !f.starts_with("genre")));
         let guide = plan("a \"quiet\" waltz");
         assert!(guide.contains("brief \"a 'quiet' waltz\""), "{}", guide);
         assert!(guide.contains("time 3/4"), "{}", guide);

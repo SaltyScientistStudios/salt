@@ -27,7 +27,37 @@ const POLL_MS = 3000
 // A song brief from the model at most this often (a new song also comes every few minutes
 // without one: the player varies the last brief).
 const BRIEF_EVERY_MS = 5 * 60_000
-const STYLES = ['lofi', 'jazz', 'ambient', 'acoustic', 'orchestral', 'chiptune', 'synthwave', 'rock']
+// salt's genres (src/compose/genres.rs), family by family; a test checks the list is whole.
+const GENRES = [
+  // rock
+  'classic rock', 'hard rock', 'garage rock', 'punk', 'post-punk', 'indie rock', 'alternative rock',
+  'grunge', 'shoegaze', 'psychedelic rock', 'progressive rock',
+  // metal
+  'heavy metal', 'power metal', 'thrash metal', 'death metal', 'black metal', 'doom metal', 'nu metal',
+  'metalcore',
+  // pop
+  'pop', 'bubblegum pop', 'j-pop', 'k-pop', 'electropop', 'synth-pop', 'dream pop', 'hyperpop',
+  // hiphop
+  'lo-fi hip-hop', 'boom bap', 'g-funk', 'trap', 'drill', 'grime', 'r&b', 'neo-soul',
+  // electronic
+  'house', 'deep house', 'uk garage', 'techno', 'trance', 'hardstyle', 'drum and bass', 'dubstep',
+  'breakbeat', 'electro', 'synthwave', 'chiptune', 'idm', 'downtempo', 'ambient',
+  // jazz
+  'cool jazz', 'swing', 'bebop', 'free jazz', 'fusion', 'smooth jazz', 'blues', 'delta blues',
+  // soul
+  'soul', 'motown', 'doo-wop', 'gospel', 'funk', 'disco',
+  // country
+  'country', 'outlaw country', 'bluegrass', 'americana', 'folk', 'indie folk', 'singer-songwriter',
+  'celtic',
+  // classical
+  'baroque', 'classical', 'romantic', 'opera', 'film score', 'minimalism', 'contemporary classical',
+  // latin
+  'salsa', 'bossa nova', 'samba', 'tango', 'bachata', 'merengue', 'cumbia', 'reggaeton',
+  // caribbean
+  'reggae', 'dub', 'ska', 'dancehall', 'afrobeats', 'highlife', 'amapiano',
+  // world
+  'flamenco', 'fado', 'filmi', 'qawwali',
+]
 // How long after Claude stops before the music winds down: a slash command or a queued message
 // ends a turn too, and work that carries on within this time keeps the music going.
 const SETTLE_MS = 4000
@@ -274,9 +304,12 @@ async function brief($: Api, force: boolean, finished = ''): Promise<boolean> {
       `What Claude is doing: ${work || 'reading and thinking'}.`,
       heard.length ? `Songs just played: ${heard.join('; ')}.` : '',
       skipped.length ? `Songs they skipped (avoid that kind): ${skipped.join('; ')}.` : '',
-      `Style is one of: ${STYLES.join(', ')}: pick the nearest to the genre they want (metal and punk are rock, house and pop synthwave, bossa nova jazz, folk acoustic). Keep to their taste when given; if their message asks for a kind of`,
-      'music, follow it and put their words in "taste". Otherwise fit the work: calmer for reading and planning,',
-      'more energy for busy editing, darker when tests fail or something broke, and not the same as the songs just played.',
+      `Style: one of these genres, or a mix of them for the song's parts ("bossa nova verses with a classic rock chorus",`,
+      `"cool jazz with a heavy metal bridge"): ${GENRES.join(', ')}.`,
+      'Keep to their taste when given; if their message asks for a kind of music, follow it and put their words in "taste".',
+      'Otherwise fit the work: calmer for reading and planning, more energy for busy editing, darker when tests fail or something broke,',
+      'and not the same as the songs just played. Leave keys, pad, lead and bass out unless they ask for a sound:',
+      'each genre has its own instruments.',
       'The title: two or three words that nod to the work. No names of real songs, artists or games.',
     ].filter(Boolean).join('\n')
     const r = await $.model.complete({
@@ -288,13 +321,13 @@ async function brief($: Api, force: boolean, finished = ''): Promise<boolean> {
         type: 'object',
         properties: {
           title: { type: 'string' },
-          style: { type: 'string', enum: STYLES },
+          style: { type: 'string', description: 'a genre from the list, or a mix of them by part' },
           energy: { type: 'number', description: '0 calm .. 1 busy' },
           brightness: { type: 'number', description: '0 dark .. 1 bright' },
           tempo: { type: 'integer', description: 'bpm, 60..140' },
           keys: {
             type: 'string',
-            enum: ['rhodes', 'piano', 'grand', 'harp', 'guitar', 'vibes', 'marimba', 'square', 'supersaw', 'synthpluck', 'dgtr', 'rockgtr', 'organ'],
+            enum: ['rhodes', 'piano', 'harp', 'guitar', 'vibes', 'marimba', 'square', 'supersaw', 'synthpluck', 'dgtr', 'rockgtr', 'organ'],
             description: 'dgtr: distortion guitar; synth sounds: supersaw, synthpluck',
           },
           pad: { type: 'string', enum: ['warmpad', 'strings', 'choir', 'analogpad', 'glasspad', 'supersaw', 'organ'] },
@@ -313,6 +346,8 @@ async function brief($: Api, force: boolean, finished = ''): Promise<boolean> {
     const b = JSON.parse(r.text) as Record<string, unknown>
     if (typeof b.taste === 'string' && b.taste.trim()) await $.store.set('style', b.taste.trim().slice(0, 80))
     delete b.taste
+    // A taste the listener named holds: variations stay in it instead of drifting to a neighbouring genre.
+    if ((await $.store.get('style')) as string | undefined) b.hold = true
     return (await call($, '/api/song', force ? { force: 1 } : {}, b)) !== undefined
   } catch {
     // No brief this time: the player keeps varying the last one.
@@ -373,8 +408,8 @@ async function setTaste($: Api, words: string) {
   await play($)
   const s = await read($, player)
   if (s?.keep) await keep($, false)
-  // Without a model answer the player still maps the words to one of its styles.
-  if (!(await brief($, true))) await call($, '/api/song', { force: 1 }, { style: words })
+  // Without a model answer the player still reads the genres in the words.
+  if (!(await brief($, true))) await call($, '/api/song', { force: 1 }, { style: words, hold: true })
 }
 
 /** Switches the feature off: the music stops, the band goes, the hooks go quiet. */
@@ -793,7 +828,7 @@ export const register: Register = on => {
           </Box>
         ) : null}
         <Text dimColor>
-          {taste ? `Your taste: ${taste}. /music <words> changes it.` : 'Say what you like: /music lofi and chill, /music jazz.'}
+          {taste ? `Your taste: ${taste}. /music <words> changes it.` : 'Say what you like: /music lofi and chill, /music bossa nova verses with a rock chorus.'}
         </Text>
 
         <Box flexDirection="row" gap={1}>

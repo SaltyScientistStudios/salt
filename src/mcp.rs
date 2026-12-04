@@ -23,6 +23,8 @@ Call salt_reference once to learn the syntax, and song_examples for a complete s
 When the user describes a song in words (a mood, a scene, a game, a reference), call plan_song with their words first: \
 it turns them into a brief (a block at the top of the song that check_song and analyze_song check the song against); \
 show the user the brief before writing notes. \
+compose_song writes a whole song in a genre or a mix of genres by part (about a hundred, from thrash metal to bossa nova): \
+a starting point to edit, or music right away. \
 Use play_song to hear a song: it keeps looping in the live player (a web page with a play button, URL in the result), \
 and calling play_song again with an edited song swaps it in at the next bar without stopping. \
 Prefer passing `path` to a .slt file (with `source` to write it) so the song lives in the user's project and they can edit it too. \
@@ -245,6 +247,7 @@ impl Server {
             "export_song" => export_song(args),
             "export_midi" => export_midi(args),
             "import_midi" => import_midi(args),
+            "compose_song" => compose_song(args),
             "listen_audio" => listen_audio(args),
             "record_melody" => self.record_melody(args),
             _ => Err(format!("Unknown tool: {}", name)),
@@ -834,27 +837,65 @@ fn import_midi(args: &Value) -> Result<String, String> {
     let bytes = std::fs::read(&midi).map_err(|e| format!("Cannot read {}: {}", midi.display(), e))?;
     let title = midi.file_stem().map_or("song".to_string(), |s| s.to_string_lossy().to_string());
     let imported = crate::midi::to_salt(&bytes, &title)?;
-    let wrote = match args.get("path").and_then(|v| v.as_str()) {
-        Some(p) => {
-            let p = absolute(&expand_home(p));
-            if p.extension().and_then(|e| e.to_str()) != Some("slt") {
-                return Err(format!("`path` must be a .slt file, not {}", p.display()));
-            }
-            if p.exists() {
-                return Err(format!("{} exists already; name a new .slt file as `path`", p.display()));
-            }
-            if let Some(dir) = p.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
-            }
-            std::fs::write(&p, &imported.salt).map_err(|e| format!("Cannot write {}: {}", p.display(), e))?;
-            format!("Wrote {}. ", p.display())
-        }
-        None => String::new(),
-    };
+    let wrote = write_new_song(args, &imported.salt)?;
     Ok(format!(
         "{}{}\n\nThe song starts with General MIDI sounds from MuseScore_General (built-in sounds where it is missing); \
 swap in better instruments, name the parts and phrases, and check it with check_song.\n\n{}",
         wrote, imported.report, imported.salt
+    ))
+}
+
+/// Writes a song to the new .slt file `path` names, if it names one: "Wrote `path`. ".
+fn write_new_song(args: &Value, source: &str) -> Result<String, String> {
+    let Some(p) = args.get("path").and_then(|v| v.as_str()) else {
+        return Ok(String::new());
+    };
+    let p = absolute(&expand_home(p));
+    if p.extension().and_then(|e| e.to_str()) != Some("slt") {
+        return Err(format!("`path` must be a .slt file, not {}", p.display()));
+    }
+    if p.exists() {
+        return Err(format!("{} exists already; name a new .slt file as `path`", p.display()));
+    }
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+    }
+    std::fs::write(&p, source).map_err(|e| format!("Cannot write {}: {}", p.display(), e))?;
+    Ok(format!("Wrote {}. ", p.display()))
+}
+
+/// salt's composer writes a song in the genres the words name (`crate::compose`).
+fn compose_song(args: &Value) -> Result<String, String> {
+    let words = args.get("words").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if words.is_empty() {
+        return Err(format!(
+            "Pass `words`: a genre, or a mix by part (\"bossa nova verses with a rock chorus\"). The genres: {}.",
+            crate::compose::genre_names().join(", ")
+        ));
+    }
+    let named = crate::compose::words::read(words);
+    let mut brief = json!({"style": words});
+    for k in ["title", "key", "tempo", "energy", "brightness", "keys", "pad", "lead", "bass"] {
+        if let Some(v) = args.get(k) {
+            brief[k] = v.clone();
+        }
+    }
+    let brief = crate::compose::Brief::from_json(&brief);
+    let seed = args
+        .get("seed")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1));
+    let song = crate::compose::compose(&brief, seed);
+    let wrote = write_new_song(args, &song.source)?;
+    let [focus, work, tension] = &song.genres;
+    let unknown = if named.is_none() { format!("No genre in \"{}\", so it is {}. ", words, song.style) } else { String::new() };
+    Ok(format!(
+        "{}{}\"{}\": {} ({}), seed {}.\nGenres: focus {}, work {}, tension {}.\n\
+Sections: focus (calm), work (a groove), tension (the relative minor), each 8 bars with `layer N` parts that come in as the \
+intensity rises, and a two-bar `done` stinger. Play it with play_song, or with game_music to switch sections and set the intensity. \
+It is a starting point: give it a theme that returns, change the instruments, write the tunes your way. The same words and seed \
+write the same song; another seed, another one.\n\n{}",
+        wrote, unknown, song.title, song.style, song.summary, seed, focus, work, tension, song.source
     ))
 }
 
@@ -1073,9 +1114,25 @@ fn tool_list() -> Value {
         {
             "name": "plan_song",
             "title": "Plan a song from the user's words",
-            "description": "Call this first when the user describes a song in words (\"something calm for a rainy village, like an old RPG\"). Returns how to turn their words into a brief: a block at the top of the .slt file that keeps their words, says what they asked for (tempo, key, form, climax, lead, parts, length, game or track) and marks what you chose. check_song and analyze_song then check the song against it. Also says what salt read from the words (tempo, length, instruments, a matching song_examples genre).",
+            "description": "Call this first when the user describes a song in words (\"something calm for a rainy village, like an old RPG\"). Returns how to turn their words into a brief: a block at the top of the .slt file that keeps their words, says what they asked for (tempo, key, form, climax, lead, parts, length, game or track) and marks what you chose. check_song and analyze_song then check the song against it. Also says what salt read from the words (tempo, length, instruments, a matching song_examples genre, and the genres compose_song knows, part by part).",
             "inputSchema": {"type": "object", "properties": {"words": {"type": "string", "description": "The user's description of the song, exactly as they said it."}}, "required": ["words"]},
             "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "compose_song",
+            "title": "Compose a song in a genre",
+            "description": "salt's composer writes a whole song in a genre, or a mix of genres by part (\"bossa nova verses with a rock chorus\", \"cool jazz with a heavy metal bridge\"): its own grooves, harmony, bass lines, shippable instruments and effect chains. About a hundred genres in twelve families (rock, metal, pop, hip-hop and R&B, electronic, jazz and blues, soul and funk, country and folk, classical, Latin, Caribbean and African, and flamenco, fado, filmi, qawwali). The song has focus, work and tension sections with `layer N` parts and a `done` stinger, so it plays as game music too. A starting point to edit, or quick music when the user wants something now; for a song written to their brief, plan_song first.",
+            "inputSchema": {"type": "object", "properties": {
+                "words": {"type": "string", "description": "The genres, in words: \"thrash metal\", \"lo-fi hip-hop\", \"salsa verses, a k-pop chorus and a death metal breakdown\"."},
+                "key": {"type": "string", "description": "Optional key, e.g. \"D minor\"."},
+                "tempo": {"type": "number", "description": "Optional bpm; by default one that suits the genre."},
+                "energy": {"type": "number", "description": "0 calm .. 1 busy; kept within what the genre allows."},
+                "brightness": {"type": "number", "description": "0 dark .. 1 bright."},
+                "title": {"type": "string"},
+                "seed": {"type": "integer", "description": "The same words and seed write the same song."},
+                "path": {"type": "string", "description": "Optional absolute path of a new .slt file to write the song to (never an existing one)."}
+            }, "required": ["words"]},
+            "annotations": {"readOnlyHint": false}
         },
         {
             "name": "find_instruments",
@@ -1735,6 +1792,7 @@ mod tests {
                 "salt_reference",
                 "song_examples",
                 "plan_song",
+                "compose_song",
                 "find_instruments",
                 "check_song",
                 "analyze_song",
@@ -1972,5 +2030,17 @@ mod tests {
         assert!(checked.contains("BRIEF \"something gentle\"") && checked.contains("!  tempo"), "{}", checked);
         let report = call(&mut server, "analyze_song", json!({"source": briefed, "samples": false}));
         assert!(report.starts_with("BRIEF") && report.contains("ok climax") && report.contains("ARC"), "{}", report);
+
+        // The composer: genres by part, the same song for the same seed, and a song that checks.
+        let plan = call(&mut server, "plan_song", json!({"words": "bossa nova verses with a rock chorus"}));
+        assert!(plan.contains("genres bossa nova (latin") && plan.contains("compose_song"), "{}", plan);
+        let words = json!({"words": "bossa nova verses with a rock chorus", "seed": 7});
+        let composed = call(&mut server, "compose_song", words.clone());
+        assert!(composed.contains("Genres: focus bossa nova, work classic rock, tension classic rock"), "{}", composed);
+        assert_eq!(composed, call(&mut server, "compose_song", words));
+        let source = &composed[composed.find("\n\n").unwrap() + 2..];
+        let checked = call(&mut server, "check_song", json!({"source": source, "samples": false}));
+        assert!(!checked.contains("error"), "{}", checked);
+        assert!(call(&mut server, "compose_song", json!({})).contains("thrash metal"));
     }
 }
