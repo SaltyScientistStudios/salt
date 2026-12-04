@@ -196,3 +196,30 @@ test('the row above the prompt shows the song and pauses it', async ($, on) => {
   expect(player.state.playing).toBe(false)
   await band.unmount()
 })
+
+test('the row says what happened to the tests in words that read right', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  let fail = true
+  on('tool.call', () => ({ result: {}, isError: fail }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+  const line = async () => (await band.find({ type: 'Text', text: /♪/ }))?.text
+
+  await $.tool.call({ tool: 'Edit', file_path: '/a.rs', old_string: 'a', new_string: 'b' })
+  await tick()
+  expect(await line()).toBe('♪ Paper Compiler · Claude is editing')
+
+  await $.tool.call({ tool: 'Bash', command: 'cargo test' })
+  await tick()
+  expect(await line()).toBe('♪ Paper Compiler · tests are failing')
+
+  fail = false
+  await $.tool.call({ tool: 'Bash', command: 'cargo test' })
+  await tick()
+  expect(await line()).toBe('♪ Paper Compiler · tests passed')
+  await band.unmount()
+})

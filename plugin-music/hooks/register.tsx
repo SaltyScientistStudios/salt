@@ -306,6 +306,18 @@ async function volume($: Api, value: number) {
   await call($, '/api/volume', { value: v })
 }
 
+/** What Claude is up to, as the band and pane say it: "Claude is editing", but "tests passed". */
+function activity(what: string): string {
+  const said: Record<string, string> = {
+    'tests passed': 'tests passed',
+    'tests failing': 'tests are failing',
+    done: 'done',
+    waiting: 'waiting for you',
+    'waiting for you': 'waiting for you',
+  }
+  return said[what] ?? `Claude is ${what}`
+}
+
 function summary(s: PlayerState | null, l: Link): string {
   if (l.status === 'error') return `salt music: ${l.message}`
   if (!s) return 'salt music: off.'
@@ -559,7 +571,7 @@ export const register: Register = on => {
     }
     const what = await read($, doing)
     const line = s.playing
-      ? `♪ ${s.song.title} · ${s.resting ? 'winding down' : what ? `Claude is ${what}`.replace('Claude is done', 'done').replace('Claude is waiting for you', 'waiting for you') : s.song.style}`
+      ? `♪ ${s.song.title} · ${s.resting ? 'winding down' : what ? activity(what) : s.song.style}`
       : `♪ ${s.song.title} · paused`
 
     return (
@@ -602,7 +614,7 @@ export const register: Register = on => {
       : s.resting
         ? 'winding down until your next message'
         : what
-          ? `Claude is ${what}`
+          ? activity(what)
           : s.mood
 
     return (
