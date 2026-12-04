@@ -452,7 +452,7 @@ export const register: Register = on => {
       message = `salt music could not do that: ${String(error)}`
     }
     const text = message || summary(await read($, player), await read($, link))
-    return { result: { text }, content: [{ type: 'text', text }] }
+    return { result: text, content: [{ type: 'text', text }] }
   })
 
   // ---- following Claude ----
