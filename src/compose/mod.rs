@@ -53,7 +53,8 @@ impl Brief {
             title: s("title").map(|t| t.chars().filter(|c| !c.is_control()).take(60).collect()),
             style: s("style").map(|x| x.chars().take(200).collect::<String>().to_lowercase()),
             key: s("key"),
-            tempo: f("tempo").map(|t| t.round().clamp(40.0, 240.0) as u32),
+            // Kept as asked: the song moves it into its genre's range, and says so.
+            tempo: f("tempo").map(|t| t.round().clamp(0.0, 100_000.0) as u32),
             energy: f("energy").map(|x| x.clamp(0.0, 1.0)),
             brightness: f("brightness").map(|x| x.clamp(0.0, 1.0)),
             keys: s("keys").map(|x| x.to_lowercase()),
@@ -64,6 +65,36 @@ impl Brief {
             hold: v.get("hold").and_then(|x| x.as_bool()).unwrap_or(false),
         }
     }
+
+    /// Whether the brief can be written as asked: an error for a key that is not one,
+    /// else what the song will change (a tempo outside its genre's range).
+    pub fn check(&self) -> Result<Vec<String>, String> {
+        if let Some(key) = &self.key {
+            parse_key(key)?;
+        }
+        Ok(self.tempo.and_then(|t| asked_tempo(t, focus_genre(self)).1).into_iter().collect())
+    }
+}
+
+/// The genre a brief's song is focused on (lo-fi hip-hop when it names none).
+fn focus_genre(brief: &Brief) -> &'static Genre {
+    let default = genres::genre("lo-fi hip-hop").unwrap_or(&genres::GENRES[0]);
+    brief.style.as_deref().and_then(words::read).map_or(default, |m| m.focus)
+}
+
+/// A tempo asked for, in `g`'s range: it may leave the range by a quarter (a song on
+/// the way between two genres blends their tempos). With a note when it moved.
+fn asked_tempo(t: u32, g: &Genre) -> (u32, Option<String>) {
+    let range = g.tempo.unwrap_or(genres::family(g.family).tempo);
+    let (low, high) = ((range.0 * 3 / 4).max(40), range.1 * 5 / 4);
+    let tempo = t.clamp(low, high);
+    let note = (tempo != t).then(|| {
+        format!(
+            "{} bpm is outside what {} plays ({} to {} bpm, or a little past), so the song is {} bpm.",
+            t, g.name, range.0, range.1, tempo
+        )
+    });
+    (tempo, note)
 }
 
 /// What was written.
@@ -92,6 +123,9 @@ pub struct Song {
     /// The focus mood's lead and pad, which a transition carries into its first songs.
     pub lead: String,
     pub pad: String,
+    /// What was not written as the brief asked, and why: a tempo outside the genre's
+    /// range, a key that is not one.
+    pub notes: Vec<String>,
 }
 
 /// The genre a song's words name, or None.
@@ -447,35 +481,78 @@ const NAMES_SHARP: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#"
 const NAMES_FLAT: [&str; 12] = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
 
 fn parse_tonic(name: &str) -> Option<i32> {
-    let mut chars = name.trim().chars();
-    let letter = chars.next()?.to_ascii_uppercase();
-    let base: i32 = match letter {
-        'C' => 0,
-        'D' => 2,
-        'E' => 4,
-        'F' => 5,
-        'G' => 7,
-        'A' => 9,
-        'B' => 11,
+    parse_key(name).ok().map(|k| k.0)
+}
+
+/// A mode named in words: `minor`, `m`, `dorian`, `harmonic minor`... Some(None) for no
+/// words (the genre picks), None for words that are not a mode.
+fn mode_in(words: &str) -> Option<Option<Mode>> {
+    Some(Some(match words {
+        "" => return Some(None),
+        "m" | "min" | "minor" | "aeolian" | "naturalminor" | "harmonicminor" | "melodicminor" | "minorpentatonic" | "blues" => Mode::Minor,
+        "maj" | "major" | "ionian" | "pentatonic" | "majorpentatonic" => Mode::Major,
+        "dorian" => Mode::Dorian,
+        "mixolydian" => Mode::Mixolydian,
+        "phrygian" => Mode::Phrygian,
+        "lydian" => Mode::Lydian,
         _ => return None,
+    }))
+}
+
+/// A brief's key: the tonic (a pitch class, C = 0) and the mode it names, if any.
+/// "A minor", "Am", "Eb", "F# dorian", "B flat major", "E blues".
+pub fn parse_key(name: &str) -> Result<(i32, Option<Mode>), String> {
+    let bad = || {
+        format!(
+            "`key` is a note and, if you like, a mode: \"A minor\", \"Eb\", \"F# dorian\" (modes: major, minor, dorian, mixolydian, phrygian, lydian), not \"{}\"",
+            name
+        )
     };
-    // A sign right after the letter (`F#`, `Bb`, `Fs`, `F♯`), or a word after a space
-    // (`F sharp`, `B flat`). `b` or `s` followed by more letters is a word (`E blues`).
-    let rest: String = chars.collect::<String>().to_lowercase();
-    let mut after = rest.chars();
-    let sign = after.next();
-    let alone = after.next().is_none_or(|c| !c.is_alphabetic());
-    let word = rest.trim_start();
-    let shift = match sign {
-        Some('#' | '♯') => 1,
-        Some('♭') => -1,
-        Some('b') if alone => -1,
-        Some('s') if alone => 1,
-        _ if word.starts_with("sharp") => 1,
-        _ if word.starts_with("flat") => -1,
-        _ => 0,
+    let text = name.trim().to_lowercase();
+    let mut chars = text.chars();
+    let base: i32 = match chars.next() {
+        Some('c') => 0,
+        Some('d') => 2,
+        Some('e') => 4,
+        Some('f') => 5,
+        Some('g') => 7,
+        Some('a') => 9,
+        Some('b') => 11,
+        _ => return Err(bad()),
     };
-    Some((base + shift).rem_euclid(12))
+    let rest = chars.as_str();
+    let mut words: Vec<String> =
+        rest.split(|c: char| c.is_whitespace() || c == '_' || c == '-').filter(|w| !w.is_empty()).map(String::from).collect();
+    let mut shift = 0;
+    // A sign right after the letter (`F#`, `Bb`, `Fs`, `F♯`, `Ebm`), or a word after it
+    // (`F sharp`, `B flat`). `b` or `s` before more letters is a word (`E blues`).
+    if let Some(first) = words.first_mut().filter(|w| rest.starts_with(w.as_str())) {
+        let mut letters = first.chars();
+        let sign = match letters.next() {
+            Some('#' | '♯') => 1,
+            Some('♭') => -1,
+            Some('b') if mode_in(letters.as_str()).is_some() => -1,
+            Some('s') if mode_in(letters.as_str()).is_some() => 1,
+            _ => 0,
+        };
+        if sign != 0 {
+            shift = sign;
+            *first = letters.as_str().to_string();
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    if shift == 0 {
+        match words.first().map(String::as_str) {
+            Some("sharp") => shift = 1,
+            Some("flat") => shift = -1,
+            _ => {}
+        }
+        if shift != 0 {
+            words.remove(0);
+        }
+    }
+    let mode = mode_in(&words.concat()).ok_or_else(bad)?;
+    Ok(((base + shift).rem_euclid(12), mode))
 }
 
 struct Key {
@@ -884,8 +961,15 @@ fn make_voice(rng: &mut Rng, g: &'static Genre, brief: &Brief, energy: f64, brig
     let avoid = &brief.avoid;
     let harmonies = g.harmony.unwrap_or(fam.harmony);
     let want_bright = rng.unit() < bright;
+    // A mode the brief's key names: the genre's harmony in it, or else one moved into it.
+    let mode = brief.key.as_deref().and_then(|k| parse_key(k).ok()).and_then(|k| k.1);
+    let in_mode: Vec<Harmony> = harmonies.iter().copied().filter(|h| mode.is_none_or(|m| h.mode == m)).collect();
+    let harmonies: &[Harmony] = if in_mode.is_empty() { harmonies } else { &in_mode };
     let fitting: Vec<&Harmony> = harmonies.iter().filter(|h| h.bright == want_bright).collect();
-    let harmony = if fitting.is_empty() { *rng.pick(harmonies) } else { **rng.pick(&fitting) };
+    let mut harmony = if fitting.is_empty() { *rng.pick(harmonies) } else { **rng.pick(&fitting) };
+    if let Some(m) = mode.filter(|m| *m != harmony.mode) {
+        harmony = Harmony { mode: m, raised_v: harmony.raised_v && m == Mode::Minor, ..harmony };
+    }
     let degrees = progression(rng, &harmony);
     let leads = g.leads;
     let keys = choose(rng, &brief.keys, g.keys.unwrap_or(fam.keys), avoid);
@@ -957,12 +1041,24 @@ pub fn compose(brief: &Brief, seed: u64) -> Song {
     let range = primary.tempo.unwrap_or(pfam.tempo);
     // A tempo asked for may leave the genre's range by a quarter (a song on the way between two
     // genres blends their tempos); one chosen here stays near it.
+    let mut notes = Vec::new();
     let tempo = match brief.tempo {
-        Some(t) => t.clamp((range.0 * 3 / 4).max(40), range.1 * 5 / 4),
+        Some(t) => {
+            let (tempo, note) = asked_tempo(t, primary);
+            notes.extend(note);
+            tempo
+        }
         None => (range.0 + ((range.1 - range.0) as f64 * (0.25 + 0.5 * energy)).round() as u32)
             .clamp(range.0.saturating_sub(10).max(40), range.1 + 10),
     };
-    let tonic = brief.key.as_deref().and_then(parse_tonic).unwrap_or_else(|| *rng.pick(&[0, 2, 3, 5, 7, 8, 9, 10, 4]));
+    let asked = brief.key.as_deref().map(parse_key);
+    if let Some(Err(e)) = &asked {
+        notes.push(format!("{}: the key is the composer's choice.", e));
+    }
+    let tonic = match asked {
+        Some(Ok((tonic, _))) => tonic,
+        _ => *rng.pick(&[0, 2, 3, 5, 7, 8, 9, 10, 4]),
+    };
     let key = Key { flats: [1, 3, 5, 8, 10].contains(&tonic) };
 
     // One voice per genre; moods in the same genre share it (and its progression).
@@ -1308,6 +1404,7 @@ pub fn compose(brief: &Brief, seed: u64) -> Song {
         tonic: key.pc_name(tonic).to_string(),
         lead: vf.lead_focus.clone(),
         pad: vf.pad.clone(),
+        notes,
     }
 }
 
@@ -1342,10 +1439,9 @@ pub fn contrast(last: &Song, keep_style: bool, seed: u64) -> Brief {
 pub fn drift(brief: &Brief, last: &Song, seed: u64) -> Brief {
     let mut rng = Rng::new(seed);
     let nudge = |x: f64, rng: &mut Rng| (x + (rng.unit() - 0.5) * 0.24).clamp(0.05, 0.95);
+    // The key and tempo the brief asked for stay (None: each song picks its own).
     let mut next = Brief {
         title: None,
-        key: None,
-        tempo: None,
         energy: Some(nudge(last.energy, &mut rng)),
         brightness: Some(nudge(last.brightness, &mut rng)),
         avoid: Vec::new(),

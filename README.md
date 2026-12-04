@@ -76,10 +76,11 @@ seven genres (lo-fi, rock, orchestral, chiptune, trap, funk, jazz); and the whol
 - **macOS only:** reading Logic Pro's and GarageBand's sample libraries and Logic's recorded rooms
   (`room "Prince Hall"`), and decoding ALAC CAF, AAC and MP3 through AudioToolbox, with `afconvert`
   as the fallback. On Linux and Windows, convert those to WAV or FLAC.
-- **For `salt-lang setup download`:** `git` (VSCO 2, Salamander, Sonatina), `curl` and a `tar` that
-  can unpack `.7z` archives (the shippable set). That is bsdtar (libarchive), the `tar` of macOS;
-  GNU tar, the usual `tar` on Linux, cannot unpack `.7z`, so put libarchive's `bsdtar` first on your
-  PATH as `tar`, or unpack those two archives yourself.
+- **For `salt-lang setup download`:** `git` (VSCO 2, Salamander, Sonatina), `curl`, and for the
+  `.7z` archives of the shippable set, libarchive's `bsdtar` (the `tar` of macOS) or 7-Zip. GNU tar,
+  the usual `tar` on Linux, cannot unpack `.7z`; salt then uses `bsdtar` or `7z` from the PATH, so
+  install one (Debian and Ubuntu: `sudo apt install libarchive-tools` or `7zip`; Fedora:
+  `sudo dnf install bsdtar` or `p7zip`).
 
 
 ## Install

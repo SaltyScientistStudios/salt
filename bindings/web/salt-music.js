@@ -74,6 +74,15 @@ export class SaltMusic {
    */
   async loadSong(name, source) {
     const generation = this.startLoading(name);
+    try {
+      return await this.renderSong(name, generation, source);
+    } catch (error) {
+      this.failLoading(name, generation);
+      throw error;
+    }
+  }
+
+  async renderSong(name, generation, source) {
     const { ok, report, stems } = await this.request({ game: true, source, sampleRate: clampRate(this.context.sampleRate) });
     if (!ok) throw new Error((report.errors || []).join("\n\n"));
     let next = 0;
@@ -95,6 +104,15 @@ export class SaltMusic {
    */
   async loadRendered(name, url) {
     const generation = this.startLoading(name);
+    try {
+      return await this.fetchRendered(name, generation, url);
+    } catch (error) {
+      this.failLoading(name, generation);
+      throw error;
+    }
+  }
+
+  async fetchRendered(name, generation, url) {
     const base = new URL(String(url).endsWith("/") ? String(url) : `${url}/`, globalThis.location?.href);
     const response = await fetch(new URL("song.json", base));
     if (!response.ok) throw new Error(`Cannot read ${new URL("song.json", base)} (${response.status})`);
@@ -129,7 +147,8 @@ export class SaltMusic {
 
   /** Forget a song (it fades out if it is playing). */
   unloadSong(name) {
-    if (this.current?.song === name || this.pending?.song === name) this.stop(0.3);
+    if (this.current?.song === name) this.stop(0.3);
+    this.forget(name);
     this.songs.delete(name);
     this.loading.delete(name);
   }
@@ -162,6 +181,8 @@ export class SaltMusic {
   then(section) {
     this.queue.push(this.resolve(section));
     this.flow = "loop";
+    // A switch still to come would set the flow back when it starts.
+    if (this.pending) this.pending.flow = "loop";
   }
 
   /** Play `section` once on top of the music, starting at `when` (default the next beat). */
@@ -265,6 +286,7 @@ export class SaltMusic {
         c.ended = true;
         let next = this.queue.shift();
         let index = null;
+        if (!next && !this.songs.has(c.song)) continue; // unloaded: it rings out and nothing follows
         if (!next && this.flow === "song") {
           const order = this.songs.get(c.song).info.order;
           index = ((c.orderIndex ?? -1) + 1) % Math.max(1, order.length);
@@ -402,6 +424,10 @@ export class SaltMusic {
       for (const key of ["body", "bar", "beat"]) {
         if (!(s[key] > 0)) throw new Error(`section '${s.name}' in song.json needs a positive "${key}" length`);
       }
+      // As GameMusic: a shorter section would have the scheduler start copies without end.
+      if (!(s.body / rate >= 0.01 && s.bar / rate >= 0.001 && s.beat / rate >= 0.001)) {
+        throw new Error(`section '${s.name}' in song.json is too short (body at least 10 ms, bar and beat at least 1 ms)`);
+      }
       const level = s.level ?? 1;
       if (!(level >= 0)) throw new Error(`section '${s.name}' in song.json needs a level of 0 or more`);
       const stems = (s.stems || []).map((stem) => ({ layer: Math.min(9, Math.max(0, stem.layer | 0)), file: stem.file }));
@@ -423,6 +449,20 @@ export class SaltMusic {
     const generation = ++this.generation;
     this.loading.set(name, generation);
     return generation;
+  }
+
+  /** A load that failed: an older version (if any) stays playable; with none, what waits for it is dropped. */
+  failLoading(name, generation) {
+    if (this.loading.get(name) !== generation) return;
+    this.loading.delete(name);
+    if (!this.songs.has(name)) this.forget(name);
+  }
+
+  /** Drop every switch, queued section and stinger of song `name`. */
+  forget(name) {
+    if (this.pending?.song === name) this.pending = null;
+    this.queue = this.queue.filter(([song]) => song !== name);
+    this.stingers = this.stingers.filter(([song]) => song !== name);
   }
 
   finishLoading(name, generation, song) {

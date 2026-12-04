@@ -574,6 +574,10 @@ pub struct MusicEngine {
     /// How far notes and hits drift from the grid and from their marked loudness,
     /// as a player would: 0 is exact, 1 is a loose live feel.
     pub humanize: f64,
+    /// The key each top-level section is written in, when the song declares one
+    /// (`key` or `scale`): the one in force where the section starts, or the first
+    /// one written inside it. Scores and MIDI files take their key signatures from it.
+    pub declared_keys: HashMap<String, Scale>,
 }
 
 /// A drum hit's sound: a recorded hit (16-bit, at its own rate) or one already at the
@@ -802,15 +806,15 @@ impl SectionTiming {
     }
 }
 
-struct GroupLayout<'a> {
-    members: Vec<&'a Section>,
-    bpm: f64,
-    beats_per_bar: f64,
+pub(crate) struct GroupLayout<'a> {
+    pub(crate) members: Vec<&'a Section>,
+    pub(crate) bpm: f64,
+    pub(crate) beats_per_bar: f64,
     swing: f64,
     humanize: f64,
-    bar_seconds: f64,
-    bars: usize,
-    loops: usize,
+    pub(crate) bar_seconds: f64,
+    pub(crate) bars: usize,
+    pub(crate) loops: usize,
 }
 
 impl MusicEngine {
@@ -834,6 +838,7 @@ impl MusicEngine {
             sidechain: 0.0,
             swing: 0.5,
             humanize: 0.0,
+            declared_keys: HashMap::new(),
         }
     }
 
@@ -1023,11 +1028,7 @@ impl MusicEngine {
     /// The sections that will be played, in order. Without a `play`
     /// statement every section plays once, in the order it was written.
     pub fn arrangement(&self) -> Vec<String> {
-        let base: Vec<String> = if !self.play_order.is_empty() {
-            self.play_order.clone()
-        } else {
-            self.section_order.iter().filter(|name| self.sections.get(*name).is_some_and(|s| s.parent.is_none())).cloned().collect()
-        };
+        let base = self.arrangement_once();
         let mut out = Vec::new();
         for _ in 0..self.loop_amount.max(1) {
             out.extend(base.iter().cloned());
@@ -1035,16 +1036,49 @@ impl MusicEngine {
         out
     }
 
+    /// One pass of the arrangement (without the song's `loop`).
+    pub(crate) fn arrangement_once(&self) -> Vec<String> {
+        if !self.play_order.is_empty() {
+            self.play_order.clone()
+        } else {
+            self.section_order.iter().filter(|name| self.sections.get(*name).is_some_and(|s| s.parent.is_none())).cloned().collect()
+        }
+    }
+
     fn layout(&self, name: &str) -> Option<GroupLayout<'_>> {
-        let parent = self.sections.get(name)?;
-        let mut members = vec![parent];
+        let children: Vec<&Section> =
+            self.section_order.iter().filter_map(|c| self.sections.get(c)).filter(|c| c.parent.as_deref() == Some(name)).collect();
+        self.layout_with(name, &children)
+    }
+
+    /// The layout of each of `names`, each worked out once, with one pass over the
+    /// song to find every section's lines (for work that visits the whole arrangement).
+    pub(crate) fn layouts<'a, 'b>(&'a self, names: &'b [String]) -> HashMap<&'b str, GroupLayout<'a>> {
+        let mut children: HashMap<&str, Vec<&Section>> = HashMap::new();
         for child_name in &self.section_order {
             if let Some(child) = self.sections.get(child_name) {
-                if child.parent.as_deref() == Some(name) {
-                    members.push(child);
+                if let Some(parent) = child.parent.as_deref() {
+                    children.entry(parent).or_default().push(child);
                 }
             }
         }
+        let mut layouts = HashMap::new();
+        for name in names {
+            if !layouts.contains_key(name.as_str()) {
+                let lines = children.get(name.as_str()).map_or(&[][..], |c| c.as_slice());
+                if let Some(layout) = self.layout_with(name, lines) {
+                    layouts.insert(name.as_str(), layout);
+                }
+            }
+        }
+        layouts
+    }
+
+    /// A section's layout, given its instrument lines in the order they were written.
+    fn layout_with<'a>(&'a self, name: &str, children: &[&'a Section]) -> Option<GroupLayout<'a>> {
+        let parent = self.sections.get(name)?;
+        let mut members = vec![parent];
+        members.extend_from_slice(children);
 
         let bpm = if parent.bpm > 0.0 { parent.bpm } else { 120.0 };
         let beats_per_bar = quarters_per_bar(parent.time_signature);
@@ -1080,7 +1114,11 @@ impl MusicEngine {
 
     /// Length of the arrangement in seconds (without release tails).
     pub fn duration_seconds(&self) -> f64 {
-        self.arrangement().iter().filter_map(|name| self.layout(name)).map(|l| l.bar_seconds * l.bars as f64 * l.loops as f64).sum()
+        // Each section's length once, summed in play order (as the arrangement plays).
+        let once = self.arrangement_once();
+        let layouts = self.layouts(&once);
+        let seconds = |name: &String| layouts.get(name.as_str()).map(|l| l.bar_seconds * l.bars as f64 * l.loops as f64);
+        (0..self.loop_amount.max(1)).flat_map(|_| once.iter()).filter_map(seconds).sum()
     }
 
     // ---- rendering --------------------------------------------------------
@@ -1190,8 +1228,9 @@ impl MusicEngine {
         let mut t = 0.0;
 
         let arrangement = options.sections.clone().unwrap_or_else(|| self.arrangement());
-        for name in arrangement {
-            let layout = match self.layout(&name) {
+        let layouts = self.layouts(&arrangement);
+        for name in &arrangement {
+            let layout = match layouts.get(name.as_str()) {
                 Some(l) => l,
                 None => continue,
             };
@@ -1740,7 +1779,7 @@ pub(crate) fn drum_pattern_bars(section: &Section) -> usize {
         .instrument_events
         .values()
         .flatten()
-        .map(|&(beat, division)| (((beat - 1.0) / division.max(1.0)).floor() as usize) + 1)
+        .map(|&(beat, division)| (((beat - 1.0) / division.max(1.0)).floor() as usize).saturating_add(1))
         .chain(written)
         .max()
         .unwrap_or(1)
@@ -1754,7 +1793,7 @@ pub(crate) fn drum_hit_bars(section: &Section, instrument: &str) -> Vec<usize> {
     let line_of = |k: usize| lines.and_then(|l| l.get(k)).copied().unwrap_or(0);
     let mut per_line: HashMap<u64, usize> = HashMap::new();
     for (k, &(beat, division)) in events.iter().enumerate() {
-        let bar = ((beat - 1.0) / division.max(1.0)).floor() as usize + 1;
+        let bar = (((beat - 1.0) / division.max(1.0)).floor() as usize).saturating_add(1);
         let entry = per_line.entry(line_of(k)).or_insert(1);
         *entry = (*entry).max(bar);
     }

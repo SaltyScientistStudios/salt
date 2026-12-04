@@ -115,6 +115,8 @@ struct Wish {
     next_name: Option<String>,
     /// The style new songs keep to; the last brief, for variations.
     brief: Brief,
+    /// What the last brief asked that the songs do otherwise (a tempo outside the genre).
+    brief_notes: Vec<String>,
     last_song_at: Instant,
     songs_made: u32,
     /// Fingerprints of recent songs, so a variation never repeats one.
@@ -154,9 +156,22 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
     let path = args.first().filter(|a| !a.starts_with('-')).map(PathBuf::from);
-    let number = |name: &str| option(args, name).map(|v| v.parse::<f64>().map_err(|_| format!("{} needs a number, not '{}'", name, v)));
+    let number = |name: &str| {
+        option(args, name)
+            .map(|v| v.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(|| format!("{} needs a number, not '{}'", name, v)))
+    };
     let parsed = (|| -> Result<_, String> {
-        let port = number("--port").transpose()?.map(|p| p as u16).unwrap_or(DEFAULT_PORT);
+        let port = match option(args, "--port") {
+            Some(p) => p
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| format!("--port needs a port number from 1 to 65535, not '{}'", p))?,
+            None => DEFAULT_PORT,
+        };
+        if let Some(s) = option(args, "--seed").filter(|s| s.parse::<u64>().is_err()) {
+            return Err(format!("--seed needs a whole number, not '{}'", s));
+        }
         Ok((
             port,
             number("--intensity").transpose()?,
@@ -319,6 +334,7 @@ pub fn run(args: &[String]) -> i32 {
             next: None,
             next_name: None,
             brief,
+            brief_notes: Vec::new(),
             last_song_at: now,
             songs_made: 1,
             recent: Vec::new(),
@@ -376,6 +392,12 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// Whether `song` is the one being written to play next. By its name in the player,
+/// which is new for every song: two briefs can give songs the same title.
+fn is_next(next_name: Option<&str>, song: &Loaded) -> bool {
+    next_name == Some(song.name.as_str())
 }
 
 fn loaded(number: u32, song: &Song) -> Loaded {
@@ -474,6 +496,7 @@ fn made(wish: &Wish) -> Song {
             fingerprint: String::new(),
             title: String::new(),
             summary: String::new(),
+            notes: Vec::new(),
         }
     })
 }
@@ -560,9 +583,9 @@ fn new_song_at(shared: &Arc<Shared>, brief: Brief, when: When, step: bool) {
         let ok = shared.music.load_song(&next.name, &song.source, None).is_ok()
             && shared.music.wait_until_ready(&next.name, Duration::from_secs(300));
         let mut wish = shared.wish();
-        if wish.next.as_deref() != Some(next.title.as_str()) || !ok {
+        if !is_next(wish.next_name.as_deref(), &next) || !ok {
             // A newer brief replaced this one, or it failed: forget it.
-            if wish.next.as_deref() == Some(next.title.as_str()) {
+            if is_next(wish.next_name.as_deref(), &next) {
                 wish.next = None;
                 wish.next_name = None;
             }
@@ -739,6 +762,13 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result
         ("POST", "/api/song") => match serde_json::from_slice::<serde_json::Value>(&body) {
             Ok(v) if v.is_object() => {
                 let brief = Brief::from_json(&v);
+                // A key that is not one is refused; a tempo outside the genre is moved, and said.
+                let notes = brief.check();
+                if let Err(e) = notes {
+                    respond(&mut out, "400 Bad Request", "text/plain", &e)?;
+                    return Ok(Reply::Done);
+                }
+                shared.wish().brief_notes = notes.unwrap_or_default();
                 if !shared.wish().keep || get("force").as_deref() == Some("1") {
                     walk_to(shared, brief, When::SectionEnd, STEPS);
                 } else {
@@ -855,17 +885,17 @@ fn default_save_dir() -> PathBuf {
 
 /// Write the playing song to the save folder as `<title>.slt`, never over another file.
 fn save(shared: &Shared) -> Result<(), String> {
-    let (title, source) = {
+    let (name, title, source) = {
         let wish = shared.wish();
         if wish.song.saved.is_some() {
             return Ok(());
         }
-        (wish.song.title.clone(), wish.song.source.clone())
+        (wish.song.name.clone(), wish.song.title.clone(), wish.song.source.clone())
     };
     let path = save_song(&shared.save_dir, &title, &source)?;
     eprintln!("Saved {}", path.display());
     let mut wish = shared.wish();
-    if wish.song.title == title {
+    if wish.song.name == name {
         wish.song.saved = Some(path);
     }
     Ok(())
@@ -919,6 +949,7 @@ fn state_json(shared: &Shared) -> String {
         "song": {"number": wish.song.number, "title": wish.song.title, "style": wish.song.style, "summary": wish.song.summary},
         "saved": wish.song.saved.as_ref().map(|p| p.display().to_string()),
         "next": wish.next,
+        "notes": wish.brief_notes,
         "style": wish.brief.style.clone().unwrap_or_else(|| wish.song.style.clone()),
         "version": env!("CARGO_PKG_VERSION"),
         // How a client knows it reached salt's mood player and not something else on the port.
@@ -1014,6 +1045,26 @@ setInterval(poll, 1000); poll();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_numbers_on_the_command_line_are_refused() {
+        // Each stops at the arguments, before a port is bound or a song made.
+        for args in [["--port", "0"], ["--port", "-1"], ["--port", "70000"], ["--seed", "abc"], ["--volume", "NaN"], ["--intensity", "inf"]]
+        {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(run(&args), 64, "{:?}", args);
+        }
+    }
+
+    #[test]
+    fn a_song_on_the_way_is_known_by_its_name_not_its_title() {
+        let song = compose::compose(&Brief::default(), 7);
+        let (first, second) = (loaded(1, &song), loaded(2, &song));
+        assert_eq!(first.title, second.title);
+        // The first render finishing must not take the place of the second, asked later.
+        assert!(!is_next(Some(second.name.as_str()), &first));
+        assert!(is_next(Some(second.name.as_str()), &second));
+    }
 
     fn from(host: &str, origin: Option<&str>, site: Option<&str>, x_salt: bool) -> Caller {
         Caller {

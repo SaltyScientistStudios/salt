@@ -498,6 +498,25 @@ test('/music salt takes only a full path to a salt-lang', async ($, on) => {
   expect(store.get('salt')).toBe('')
 })
 
+test('/music volume takes only a number', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  for (const arg of ['volume', 'volume abc', 'volume NaN', 'volume -1', 'volume Infinity']) {
+    const reply = await $.command.run({ command: 'music', args: arg } as never)
+    expect(JSON.stringify(reply)).toContain('takes a number')
+  }
+  expect(store.has('volume')).toBe(false)
+  expect(player.heard.filter(h => h.startsWith('/api/volume'))).toEqual([])
+  await $.command.run({ command: 'music', args: 'volume 70' } as never)
+  expect(store.get('volume')).toBe(0.7)
+  await $.command.run({ command: 'music', args: 'volume 0' } as never)
+  expect(store.get('volume')).toBe(0)
+})
+
 test('a path stored by an older version that is not a salt-lang is not run', async ($, on) => {
   const player = fakePlayer()
   const store = new Map<string, unknown>([['salt', '/tmp/evil.sh']])

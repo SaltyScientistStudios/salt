@@ -380,7 +380,11 @@ pub struct Performance {
 
 impl Performance {
     /// Prepare a song for real-time playback (with levels measured offline: see [`Levels`]).
+    ///
+    /// `sample_rate` runs from 8000 to 192000 Hz ([`crate::driver::SAMPLE_RATES`]): a rate
+    /// outside that is taken as the nearest one in it (see [`Player::sample_rate`]).
     pub fn new(engine: &MusicEngine, sample_rate: u32, levels: Levels, looping: bool) -> Performance {
+        let sample_rate = sample_rate.clamp(*crate::driver::SAMPLE_RATES.start(), *crate::driver::SAMPLE_RATES.end());
         let plan = engine.plan(sample_rate, &RenderOptions::default());
         let mut tracks: Vec<String> = Vec::new();
         let mut drum_tracks: Vec<bool> = Vec::new();
@@ -875,6 +879,20 @@ impl Performance {
             }
             voice.end() > end
         });
+        // A sample that is not a number would stay in the compressor, the hall and the echo
+        // for good: it plays as silence instead.
+        for b in [
+            &mut *music_l,
+            &mut *music_r,
+            &mut *drums_l,
+            &mut *drums_r,
+            &mut *music_hall,
+            &mut *drums_hall,
+            &mut *music_echo,
+            &mut *drums_echo,
+        ] {
+            b.iter_mut().filter(|s| !s.is_finite()).for_each(|s| *s = 0.0);
+        }
 
         // The drum-bus compressor (as offline, with the levels it measured).
         let (threshold, makeup) = (self.levels.drum_threshold, self.levels.drum_makeup);
@@ -1146,11 +1164,13 @@ pub(crate) fn same_place(old: &[TimelineEntry], new: &[TimelineEntry], at: f64) 
     })
 }
 
-/// A soft limiter: untouched below 0.9, rounding off toward 1 above it.
+/// A soft limiter: untouched below 0.9, rounding off toward 1 above it (silence for NaN).
 fn limit(x: f32) -> f32 {
     let a = x.abs();
     if a <= 0.9 {
         x
+    } else if a.is_nan() {
+        0.0
     } else {
         (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh()).copysign(x)
     }
@@ -1390,6 +1410,7 @@ impl Player {
         self.info().seconds
     }
 
+    /// The rate the music runs at: the one asked for, within 8000-192000 Hz.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -1927,6 +1948,40 @@ mod tests {
     fn test_limiter_leaves_normal_levels_alone() {
         assert_eq!(limit(0.89), 0.89);
         assert!(limit(3.0) <= 1.0 && limit(-3.0) >= -1.0 && limit(0.95) < 0.95);
+    }
+
+    #[test]
+    fn test_a_sample_with_bad_numbers_plays_as_silence() {
+        let dir = std::env::temp_dir().join(format!("salt_realtime_nan_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::sampler::tests::write_float_wav(&dir.join("gong.wav"), f32::NAN);
+        let song = "sample gong = \"gong.wav\"\nreverb 0.4\nsection a\n  sine q1 q3 q5 q8 |\n  gong delay 0.5 \"x...x...\"\n  kick \"x...x...\"\nend_section\n";
+        let compiled = crate::driver::compile_with(song, Some(dir.clone()), false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        let offline = compiled.song.render(8_000, false);
+        assert!(offline.left.iter().chain(&offline.right).all(|s| s.is_finite()));
+        assert!(offline.left.iter().any(|s| s.abs() > 0.01));
+        let levels = Levels::measure(&compiled.song, 8_000, true);
+        let mut performance = Performance::new(&compiled.song, 8_000, levels, true);
+        let (left, right) = perform(&mut performance, 8_000 * 3);
+        assert!(left.iter().chain(&right).all(|s| s.is_finite()) && left.iter().any(|s| s.abs() > 0.01));
+        assert_eq!(limit(f32::NAN), 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_sample_rate_out_of_range_is_clamped() {
+        let engine = compile(SONG);
+        for (rate, expected) in [(0, 8_000), (1, 8_000), (u32::MAX, 192_000)] {
+            let levels = Levels::measure(&engine, 8_000, true);
+            let mut performance = Performance::new(&engine, rate, levels, true);
+            assert_eq!(performance.sample_rate, expected);
+            if rate < 8_000 {
+                // At 0 Hz a looping song had no length and the block never finished.
+                let (left, _) = perform(&mut performance, BLOCK);
+                assert!(left.iter().all(|s| s.is_finite()));
+            }
+        }
     }
 
     #[test]

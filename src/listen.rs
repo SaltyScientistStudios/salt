@@ -343,12 +343,8 @@ pub struct Listening {
 /// follow its lead line. `from` and `to` (seconds) listen to part of it.
 pub fn listen_file(path: &Path, from: Option<f64>, to: Option<f64>) -> Result<Listening, String> {
     let (left, right, rate) = crate::sampler::read_audio_stereo(path)?;
+    let (start, end) = span(left.len(), rate, from, to)?;
     let cut = |mut x: Vec<f32>| -> Result<Vec<f32>, String> {
-        let start = (from.unwrap_or(0.0).max(0.0) * rate as f64) as usize;
-        let end = to.map_or(x.len(), |t| ((t.max(0.0) * rate as f64) as usize).min(x.len()));
-        if start >= end {
-            return Err(format!("Nothing to listen to between {:?} and {:?} seconds", from, to));
-        }
         x.truncate(end);
         x.drain(..start);
         Ok(x)
@@ -367,17 +363,41 @@ pub fn listen_stereo(left: &[f32], right: &[f32], rate: u32) -> Result<Listening
 
 fn read_part(path: &Path, from: Option<f64>, to: Option<f64>) -> Result<(Vec<f32>, u32), String> {
     let (audio, rate) = crate::sampler::read_audio(path, 0, None)?;
-    let start = (from.unwrap_or(0.0).max(0.0) * rate as f64) as usize;
-    let end = to.map_or(audio.len(), |t| ((t * rate as f64) as usize).min(audio.len()));
-    if start >= end {
-        return Err(format!("Nothing to listen to between {:?} and {:?} seconds", from, to));
-    }
+    let (start, end) = span(audio.len(), rate, from, to)?;
     Ok((audio[start..end].to_vec(), rate))
+}
+
+/// The samples from `from` to `to` seconds of a recording `len` samples long, or why
+/// there is nothing there.
+fn span(len: usize, rate: u32, from: Option<f64>, to: Option<f64>) -> Result<(usize, usize), String> {
+    for (name, value) in [("from", from), ("to", to)] {
+        if let Some(v) = value.filter(|v| !v.is_finite() || *v < 0.0) {
+            return Err(format!("`{}` is a time in seconds from 0, not {}", name, v));
+        }
+    }
+    if len == 0 || rate == 0 {
+        return Err("The recording is empty: it holds no audio".into());
+    }
+    let seconds = len as f64 / rate as f64;
+    let start = ((from.unwrap_or(0.0) * rate as f64) as usize).min(len);
+    let end = to.map_or(len, |t| ((t * rate as f64) as usize).min(len));
+    if start >= end {
+        return Err(format!(
+            "Nothing to listen to from {:.2} s to {:.2} s: the recording is {:.2} s long",
+            from.unwrap_or(0.0),
+            to.unwrap_or(seconds),
+            seconds
+        ));
+    }
+    Ok((start, end))
 }
 
 /// Measure a song: mono `audio` at `rate` (without its lead line: see [`listen_stereo`]).
 pub fn listen(audio: &[f32], rate: u32) -> Result<Listening, String> {
     usable(rate, None, 0.0)?;
+    if audio.iter().all(|v| v.abs() < 1e-6) {
+        return Err("Silence: there is nothing to hear in the recording".into());
+    }
     let (x, sr) = decimate(audio, rate);
     let seconds = x.len() as f64 / sr;
     if seconds < 4.0 {
@@ -455,11 +475,25 @@ pub fn listen(audio: &[f32], rate: u32) -> Result<Listening, String> {
 
     // Tempo: the strongest repetition in the onsets between 60 and 200 bpm (weighted
     // toward 110, where most songs are), then a fine fit of a steady beat grid.
+    // The onsets' repetition at a lag in frames, between whole frames by interpolation
+    // (a whole-frame lag is up to 2 bpm off, and differs with the rate).
+    // Lags up to four beats at 60 bpm.
+    let lag_sums: Vec<f64> = (0..=fps.ceil() as usize * 4 + 2)
+        .map(|lag| (0..onset.len().saturating_sub(lag)).map(|i| (onset[i] * onset[i + lag]) as f64).sum())
+        .collect();
+    let repetition = |lag: f64| -> f64 {
+        let (whole, part) = (lag.floor() as usize, lag.fract());
+        match (lag_sums.get(whole), lag_sums.get(whole + 1)) {
+            (Some(a), Some(b)) => a * (1.0 - part) + b * part,
+            _ => 0.0,
+        }
+    };
     let mut candidates: Vec<(f64, f64)> = (600..=2000)
         .map(|tenths| {
             let bpm = tenths as f64 / 10.0;
-            let lag = (60.0 / bpm * fps).round() as usize;
-            let sum: f64 = (0..onset.len().saturating_sub(lag)).map(|i| (onset[i] * onset[i + lag]) as f64).sum();
+            let lag = 60.0 / bpm * fps;
+            // The beat repeats over two and four beats too; an off-beat lag does not.
+            let sum = repetition(lag) + 0.5 * repetition(2.0 * lag) + 0.25 * repetition(4.0 * lag);
             let weight = (-0.5 * (bpm / 110.0).log2().powi(2) / 0.8).exp();
             (bpm, sum * weight)
         })
@@ -477,8 +511,8 @@ pub fn listen(audio: &[f32], rate: u32) -> Result<Listening, String> {
         sum
     };
     let (mut bpm, mut phase, mut best) = (rough, 0.0, f32::MIN);
-    let mut b = rough - 1.5;
-    while b <= rough + 1.5 {
+    let mut b = rough * 0.97;
+    while b <= rough * 1.03 {
         let beat = 60.0 / b;
         let mut p = 0.0;
         while p < beat {
@@ -1197,7 +1231,10 @@ fn yin(x: &[f32], start: usize, window: usize, min_lag: usize, max_lag: usize) -
     let lag = chosen.unwrap_or_else(|| (min_lag..=max_lag).min_by(|a, b| cmnd[*a].total_cmp(&cmnd[*b])).unwrap_or(min_lag));
     let (a, b, c) = (cmnd[lag - 1], cmnd[lag], cmnd[lag + 1]);
     let denom = a - 2.0 * b + c;
-    let refined = lag as f64 + if denom.abs() > 1e-12 { 0.5 * (a - c) / denom } else { 0.0 };
+    // A parabola through a minimum moves it less than a lag either way; anywhere else (a
+    // lag at the edge of the range) it could throw the pitch anywhere, even past zero.
+    let shift = if b <= a && b <= c && denom > 1e-12 { (0.5 * (a - c) / denom).clamp(-1.0, 1.0) } else { 0.0 };
+    let refined = lag as f64 + shift;
     (refined, cmnd[lag])
 }
 
@@ -1241,6 +1278,21 @@ fn usable(rate: u32, bpm: Option<f64>, bar_one: f64) -> Result<(), String> {
     Ok(())
 }
 
+/// The one pitch a recording holds (fractional MIDI, 60 Hz to 1.1 kHz): the median of
+/// its loud voiced frames, when most of them agree. None for drums, noise and chords.
+pub(crate) fn steady_pitch(audio: &[f32], rate: u32) -> Option<f64> {
+    let (pitch, level, _) = voice_frames(audio, rate);
+    let loudest = level.iter().copied().fold(0.0, f64::max);
+    let mut heard: Vec<f64> = pitch.iter().zip(&level).filter(|(_, l)| **l >= loudest * 0.1).filter_map(|(p, _)| *p).collect();
+    if heard.len() < 5 {
+        return None;
+    }
+    heard.sort_by(f64::total_cmp);
+    let middle = heard[heard.len() / 2];
+    let agree = heard.iter().filter(|p| (*p - middle).abs() < 0.5).count();
+    (agree * 2 >= heard.len()).then_some(middle)
+}
+
 /// The pitch (fractional MIDI, by YIN) and loudness of one voice, frame by frame.
 fn voice_frames(audio: &[f32], rate: u32) -> (Vec<Option<f64>>, Vec<f64>, f64) {
     let (x, sr) = decimate(audio, rate);
@@ -1255,7 +1307,7 @@ fn voice_frames(audio: &[f32], rate: u32) -> (Vec<Option<f64>>, Vec<f64>, f64) {
         let rms = (x[start..start + WINDOW].iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / WINDOW as f64).sqrt();
         let (lag, aperiodic) = yin(&x, start, WINDOW, min_lag.max(2), max_lag);
         level.push(rms);
-        pitch.push((aperiodic < 0.3).then(|| 69.0 + 12.0 * (sr / lag / 440.0).log2()));
+        pitch.push(Some(69.0 + 12.0 * (sr / lag / 440.0).log2()).filter(|p| aperiodic < 0.3 && p.is_finite()));
         start += HOP;
     }
     (pitch, level, fps)
@@ -1318,6 +1370,7 @@ fn notes_from_frames(
         }
     }
     let offset = sy.atan2(sx) / (2.0 * std::f64::consts::PI);
+    let offset = if offset.is_finite() { offset } else { 0.0 };
 
     // Notes: runs of steady pitch, split where the pitch moves or the voice starts again.
     struct Run {
@@ -1392,6 +1445,8 @@ fn notes_from_frames(
         .into_iter()
         .filter(|r| r.last + 1 - r.first >= min_frames && !r.pitches.is_empty())
         .map(|r| (r.first as f64 / fps, (r.last + 1) as f64 / fps, median(&r.pitches).round() as i32, r.restart))
+        // Only notes salt can write (C0 to C9).
+        .filter(|n| (12..=120).contains(&n.2))
         .collect();
     // Two runs of one pitch with no gap between are one note, unless the voice started
     // it again ("da da da").
@@ -2474,6 +2529,21 @@ mod tests {
     }
 
     #[test]
+    fn hears_a_songs_tempo_at_any_rate() {
+        // Funk at 104 was heard as 83.2 at 22,050 Hz and 86.7 at 8,000 (whole-frame lags,
+        // and a syncopated line repeating every five sixteenths).
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/songs/funk_slick_shoes.slt");
+        let compiled = driver::compile_with(&std::fs::read_to_string(path).unwrap(), None, false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        let options = crate::music::RenderOptions { sections: Some(vec!["groove".into(), "horns".into()]), ..Default::default() };
+        for rate in [8_000, 22_050] {
+            let rendered = compiled.song.render_with(rate, &options);
+            let heard = listen(&rendered.mono(), rate).unwrap();
+            assert!((heard.bpm - 104.0).abs() < 0.3, "{} Hz: bpm {}", rate, heard.bpm);
+        }
+    }
+
+    #[test]
     fn hears_tempo_key_chords_and_drums() {
         let (audio, rate) = render(
             "bpm 96\nkey A minor\n\
@@ -2674,5 +2744,39 @@ mod tests {
         assert!(melody_on_grid(&quiet, 22_050, 120.0, 1e12).unwrap_err().contains("Bar 1"));
         let (lead, bass) = lead_and_bass(&quiet, &quiet, 22_050, Some((f64::INFINITY, 0.0)));
         assert!(lead.is_err() && bass.is_err());
+        // Silence is silence, not "too short".
+        assert!(listen(&vec![0.0f32; 44_100 * 6], 44_100).unwrap_err().contains("Silence"));
+    }
+
+    #[test]
+    fn a_time_range_says_what_is_wrong_in_words() {
+        assert!(span(0, 44_100, None, None).unwrap_err().contains("empty"));
+        let backwards = span(44_100 * 10, 44_100, Some(5.0), Some(2.0)).unwrap_err();
+        assert!(backwards.contains("from 5.00 s to 2.00 s") && !backwards.contains("Some"), "{}", backwards);
+        assert!(span(44_100, 44_100, Some(f64::NAN), None).unwrap_err().contains("`from`"));
+        assert!(span(44_100, 44_100, None, Some(-1.0)).unwrap_err().contains("`to`"));
+        assert_eq!(span(44_100 * 10, 44_100, Some(1.0), None), Ok((44_100, 441_000)));
+    }
+
+    #[test]
+    fn a_pitch_is_never_thrown_past_the_lag_range() {
+        // Tones below, inside and above what YIN looks for: the lag it answers stays next
+        // to the range it searched, so the pitch is a finite note (a lag thrown to zero or
+        // below made every note of a melody NaN, written as C-1).
+        let sr = 22_050.0;
+        let (min_lag, max_lag) = ((sr / 1100.0f64).floor() as usize, (sr / 60.0f64).ceil() as usize);
+        for hz in [20.0, 31.0, 45.0, 59.0, 61.0, 220.0, 1050.0, 1200.0, 1500.0, 2500.0, 4000.0] {
+            for phase in [0.0, 0.3, 1.1] {
+                let x: Vec<f32> = (0..4096).map(|i| (2.0 * std::f64::consts::PI * hz * i as f64 / sr + phase).sin() as f32).collect();
+                let (lag, _) = yin(&x, 100, 512, min_lag.max(2), max_lag);
+                assert!(lag.is_finite() && lag >= min_lag as f64 - 1.0 && lag <= max_lag as f64 + 1.0, "{} Hz: lag {}", hz, lag);
+            }
+        }
+        // A frame with no usable pitch does not poison the tuning of the rest.
+        let mut pitch = vec![Some(60.0); 40];
+        pitch.extend(vec![Some(f64::NAN); 3]);
+        pitch.extend(vec![Some(64.0); 40]);
+        let (notes, offset) = notes_from_frames(pitch, &[0.5; 83], 86.0, SOLO).unwrap();
+        assert!(offset.is_finite() && notes.iter().all(|n| (12..=120).contains(&n.2)), "{:?} {}", notes, offset);
     }
 }

@@ -401,3 +401,70 @@ fn a_key_in_words_keeps_its_sharp_or_flat() {
         assert_eq!(super::parse_tonic(words), Some(pc), "{}", words);
     }
 }
+
+#[test]
+fn the_mode_in_the_key_is_kept() {
+    for (style, key, mode) in [
+        ("lofi", "A minor", "minor"),
+        ("lofi", "D minor", "minor"),
+        ("cool jazz", "C major", "major"),
+        ("bossa nova", "D dorian", "dorian"),
+        ("rock", "G mixolydian", "mixolydian"),
+        ("lofi", "Am", "minor"),
+    ] {
+        for seed in 0..6u64 {
+            let brief = Brief::from_json(&serde_json::json!({"style": style, "key": key}));
+            let song = compose(&brief, seed);
+            let tonic = key.split(' ').next().unwrap().trim_end_matches('m');
+            assert!(song.source.contains(&format!("\nkey {} {}\n", tonic, mode)), "{} in {}: {}", style, key, song.summary);
+            assert!(song.notes.is_empty(), "{:?}", song.notes);
+            compiles(&song);
+        }
+    }
+    // With no mode, the genre picks one, as before.
+    let song = compose(&Brief { style: Some("lofi".into()), key: Some("Eb".into()), ..Brief::default() }, 1);
+    assert!(song.source.contains("\nkey Eb "), "{}", song.summary);
+}
+
+#[test]
+fn a_key_that_is_not_one_is_refused_and_a_tempo_moved_is_said() {
+    for bad in ["H minor", "C sharpish", "minor", "C major7"] {
+        let brief = Brief { key: Some(bad.into()), ..Brief::default() };
+        let e = brief.check().unwrap_err();
+        assert!(e.contains(bad) && e.contains("dorian"), "{}", e);
+        // Written anyway (a mood player keeps playing), saying the key was not used.
+        assert!(compose(&brief, 1).notes.iter().any(|n| n.contains(bad)));
+    }
+    for good in ["F sharp minor", "Bb", "Ebm", "e♭ major", "B blues", "c# dorian"] {
+        assert!(parse_key(good).is_ok(), "{}", good);
+    }
+    assert_eq!(parse_key("Ebm"), Ok((3, Some(Mode::Minor))));
+    let fast = Brief::from_json(&serde_json::json!({"style": "lofi", "tempo": 5000}));
+    let notes = fast.check().unwrap();
+    let song = compose(&fast, 1);
+    assert_eq!(song.notes, notes);
+    assert!(notes.len() == 1 && notes[0].starts_with("5000 bpm") && notes[0].contains(&format!("is {} bpm", song.tempo)), "{:?}", notes);
+    let slow = Brief::from_json(&serde_json::json!({"style": "bossa nova", "tempo": -1}));
+    assert!(slow.check().unwrap()[0].starts_with("0 bpm"), "{:?}", slow.check());
+    let fine = Brief::from_json(&serde_json::json!({"style": "lofi", "tempo": 80}));
+    assert!(fine.check().unwrap().is_empty() && compose(&fine, 1).tempo == 80);
+}
+
+#[test]
+fn variations_keep_the_key_and_tempo_asked_for() {
+    let mut brief = Brief::from_json(&serde_json::json!({"style": "bossa nova", "key": "D minor", "tempo": 120}));
+    let mut song = compose(&brief, 1);
+    for i in 0..30u64 {
+        assert_eq!(song.tonic, "D", "variation {}: {}", i, song.summary);
+        assert!(song.summary.contains("D minor"), "variation {}: {}", i, song.summary);
+        // A neighbouring genre may move the tempo into its own range, and says so.
+        assert!(song.tempo == 120 || !song.notes.is_empty(), "variation {}: {} bpm", i, song.tempo);
+        brief = drift(&brief, &song, i + 7);
+        song = compose(&brief, i + 100);
+    }
+    // A brief with no key or tempo still lets each song choose.
+    let free = Brief { style: Some("bossa nova".into()), ..Brief::default() };
+    let first = compose(&free, 1);
+    let tonics: std::collections::BTreeSet<String> = (0..20u64).map(|i| compose(&drift(&free, &first, i), i).tonic).collect();
+    assert!(tonics.len() > 3, "{:?}", tonics);
+}

@@ -157,6 +157,10 @@ fn main() {
             println!("{}", salt::brief::plan(&args[1..].join(" ")));
             0
         }
+        Some("plan") => {
+            eprintln!("usage: salt-lang plan <words about the song>, e.g. salt-lang plan a calm village waltz in D major");
+            64
+        }
         Some(file) if !file.starts_with('-') && args.len() == 1 => cmd_play(Path::new(file), false),
         _ => {
             eprintln!("{}", USAGE);
@@ -222,6 +226,10 @@ fn cmd_analyze(path: &Path) -> i32 {
 
 /// Listen to a recording: print what salt heard, and write (or print) a salt sketch.
 fn cmd_listen(path: &Path, rest: &[String]) -> i32 {
+    if let Some(e) = ["-o", "--instrument"].iter().find_map(|name| needs_value(rest, name)) {
+        eprintln!("error: {}", e);
+        return 64;
+    }
     // The sketch is salt text: never write it over the recording (or anything not a song).
     if let Some(out) = option(rest, "-o") {
         if Path::new(&out).extension().and_then(|e| e.to_str()) != Some("slt") {
@@ -229,12 +237,19 @@ fn cmd_listen(path: &Path, rest: &[String]) -> i32 {
             return 64;
         }
     }
-    let seconds = |name: &str| option(rest, name).and_then(|v| v.parse::<f64>().ok());
-    let (from, to) = (seconds("--from"), seconds("--to"));
+    let numbers: Result<Vec<Option<f64>>, String> = ["--from", "--to", "--bpm"].iter().map(|name| number_option(rest, name)).collect();
+    let (from, to, bpm) = match numbers.as_deref() {
+        Ok(&[from, to, bpm]) => (from, to, bpm),
+        Ok(_) => (None, None, None),
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 64;
+        }
+    };
     let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "recording".to_string());
     let heard = if rest.iter().any(|a| a == "--melody") {
         let instrument = option(rest, "--instrument").unwrap_or_else(|| "ship_piano".to_string());
-        salt::listen::melody_file(path, seconds("--bpm"), from, to).map(|m| (m.report(), m.to_salt(&title, &instrument)))
+        salt::listen::melody_file(path, bpm, from, to).map(|m| (m.report(), m.to_salt(&title, &instrument)))
     } else {
         let lines = rest.iter().any(|a| a == "--lines");
         salt::listen::listen_file(path, from, to).map(|l| (l.report(), if lines { l.lines_to_salt(&title) } else { l.to_salt(&title) }))
@@ -266,6 +281,10 @@ fn cmd_listen(path: &Path, rest: &[String]) -> i32 {
 }
 
 fn cmd_score(path: &Path, rest: &[String]) -> i32 {
+    if let Some(e) = needs_value(rest, "-o") {
+        eprintln!("error: {}", e);
+        return 64;
+    }
     let Some(compiled) = load(path, false) else { return 65 };
     let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "song".to_string());
     let out = option(rest, "-o").map(PathBuf::from).unwrap_or_else(|| path.with_extension("musicxml"));
@@ -302,6 +321,21 @@ fn cmd_score(path: &Path, rest: &[String]) -> i32 {
 
 /// Read a MIDI file into a salt song, written next to it (or to `-o`).
 fn cmd_import(path: &Path, rest: &[String]) -> i32 {
+    if let Some(e) = needs_value(rest, "-o") {
+        eprintln!("error: {}", e);
+        return 64;
+    }
+    // The song is salt text: never write it over the MIDI file (or anything not a song).
+    if let Some(out) = option(rest, "-o") {
+        if Path::new(&out).extension().and_then(|e| e.to_str()) != Some("slt") {
+            eprintln!("error: the import is a song: name it with .slt (not {})", out);
+            return 64;
+        }
+        if fs::canonicalize(&out).is_ok_and(|o| fs::canonicalize(path).is_ok_and(|p| p == o)) {
+            eprintln!("error: {} is the file being read: name another file with -o", out);
+            return 64;
+        }
+    }
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -728,6 +762,22 @@ fn option(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// What is wrong when an option is given with nothing after it (`-o` at the end).
+fn needs_value(args: &[String], name: &str) -> Option<String> {
+    (args.iter().any(|a| a == name) && option(args, name).is_none()).then(|| format!("{} needs a value after it", name))
+}
+
+/// A number option: None when it is not given, an error when its value is not a number.
+fn number_option(args: &[String], name: &str) -> Result<Option<f64>, String> {
+    if !args.iter().any(|a| a == name) {
+        return Ok(None);
+    }
+    match option(args, name) {
+        Some(v) => v.parse::<f64>().ok().filter(|x| x.is_finite()).map(Some).ok_or_else(|| format!("{} needs a number, not '{}'", name, v)),
+        None => Err(format!("{} needs a number after it", name)),
+    }
+}
+
 /// Read and compile a song file, printing problems. None if it has errors.
 fn load(path: &Path, echo: bool) -> Option<driver::Compiled> {
     let source = match fs::read_to_string(path) {
@@ -821,7 +871,33 @@ fn cmd_instruments(args: &[String]) -> i32 {
         sampler::find_instruments(&[], &query)
     };
     if found.is_empty() {
-        println!("No .exs, .sfz or .sf2 instruments found (searched ~/Music/salt-samples, Logic's folders, ~/Music/Samples, ~/Samples, ~/Documents/soundfonts, ~/Library/Audio/Sounds/Banks).");
+        let kinds = ".exs, .sfz, .sf2/.sf3, .dspreset or Ableton (.adv, .adg)";
+        if given.is_dir() {
+            println!("No {} instruments in {}.", kinds, given.display());
+            return 0;
+        }
+        let looks_like_a_path = query.contains('/') || query.contains('\\') || Path::new(&query).extension().is_some();
+        if !query.is_empty() && looks_like_a_path && !given.exists() {
+            eprintln!("error: {} does not exist", query);
+            return 66;
+        }
+        use salt::setup;
+        let mut searched = vec![setup::samples_root()];
+        searched.extend(setup::logic_folders());
+        searched.extend(setup::own_folders());
+        searched.extend(setup::ableton_folders());
+        searched.extend(setup::decent_sampler_folders());
+        let searched: Vec<String> = searched.iter().filter(|p| p.is_dir()).map(|p| p.display().to_string()).collect();
+        let place = if searched.is_empty() {
+            format!("none of the usual folders exist (the free libraries go in {})", setup::samples_root().display())
+        } else {
+            format!("searched {}, in the sample sources `salt-lang setup` chose", searched.join(", "))
+        };
+        if query.is_empty() {
+            println!("No {} instruments found ({}).", kinds, place);
+        } else {
+            println!("No instrument matches '{}' ({}).", query, place);
+        }
         return 0;
     }
     let mut failures = 0;

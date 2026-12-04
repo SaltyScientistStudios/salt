@@ -7,6 +7,7 @@
 //! bar lines, chords, and a second voice where a part overlaps itself. Drums are left out.
 
 use crate::music::MusicEngine;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 /// Divisions of a quarter note: sixteenths, 32nds and triplets come out whole.
@@ -101,12 +102,13 @@ fn pitch_xml(midi: i32, flats: bool) -> String {
 /// The song's sections as they play, with every pitched part's notes.
 fn played(engine: &MusicEngine) -> Vec<Played> {
     let mut out = Vec::new();
-    for name in engine.arrangement() {
+    let keys = crate::analysis::written_keys(engine);
+    for (index, name) in engine.arrangement().into_iter().enumerate() {
         let Some(timing) = engine.section_timing(&name) else { continue };
         let Some(section) = engine.sections.get(&name) else { continue };
         let bar = (timing.beats_per_bar * DIVISIONS as f64).round() as i64;
         let (num, den) = section.time_signature;
-        let fifths = crate::analysis::section_key(engine, &name).map_or(0, |(t, m)| fifths_of(t, m));
+        let fifths = keys.get(index).copied().flatten().map_or(0, |(t, m)| fifths_of(t, m));
         let mut parts: Vec<(String, Vec<Event>)> = Vec::new();
         for member in engine.section_members(&name) {
             if member.notes.is_empty() {
@@ -184,6 +186,8 @@ pub fn musicxml(engine: &MusicEngine, title: &str) -> String {
         for section in &sections {
             let events: Vec<&Event> = section.parts.iter().filter(|p| &p.0 == name).flat_map(|p| p.1.iter()).collect();
             let flats = section.fifths < 0;
+            // The voice each note tied over a bar line was in, so it goes on in it.
+            let mut tied_voice: HashMap<usize, usize> = HashMap::new();
             for b in 0..section.bars {
                 let bar_start = b as i64 * section.bar;
                 let bar_end = bar_start + section.bar;
@@ -222,28 +226,59 @@ pub fn musicxml(engine: &MusicEngine, title: &str) -> String {
                     previous = Some(header);
                 }
                 // This bar's slices of the part's notes (cut at the bar lines).
-                let mut slices: Vec<(i64, i64, i32, bool, bool)> = Vec::new(); // start, end, midi, tied from before, tied on
-                for e in &events {
+                // start, end, midi, tied from before, tied on, which event
+                let mut slices: Vec<(i64, i64, i32, bool, bool, usize)> = Vec::new();
+                for (i, e) in events.iter().enumerate() {
                     let (s, t) = (e.start, e.start + e.length);
                     if t <= bar_start || s >= bar_end {
                         continue;
                     }
-                    slices.push((s.max(bar_start) - bar_start, t.min(bar_end) - bar_start, e.midi, s < bar_start, t > bar_end));
+                    slices.push((s.max(bar_start) - bar_start, t.min(bar_end) - bar_start, e.midi, s < bar_start, t > bar_end, i));
                 }
                 slices.sort_by_key(|x| (x.0, x.1, x.2));
-                // Chords: slices with the same start and end. Voices: chords that do not overlap.
-                let mut chords: Vec<(i64, i64, Vec<(i32, bool, bool)>)> = Vec::new();
-                for (s, t, m, from, on) in slices {
-                    match chords.iter_mut().find(|c| c.0 == s && c.1 == t) {
-                        Some(c) => c.2.push((m, from, on)),
-                        None => chords.push((s, t, vec![(m, from, on)])),
+                // Chords: slices with the same start, end and voice they go on in. Voices:
+                // chords that do not overlap, a tied note first in the voice it began in.
+                let mut chords: Vec<(i64, i64, Option<usize>, Vec<(i32, bool, bool)>, Vec<usize>)> = Vec::new();
+                for (s, t, m, from, on, i) in slices {
+                    let wanted = if from { tied_voice.get(&i).copied() } else { None };
+                    match chords.iter_mut().find(|c| c.0 == s && c.1 == t && c.2 == wanted) {
+                        Some(c) => {
+                            c.3.push((m, from, on));
+                            c.4.push(i);
+                        }
+                        None => chords.push((s, t, wanted, vec![(m, from, on)], vec![i])),
                     }
                 }
-                let mut voices: Vec<Vec<(i64, i64, Vec<(i32, bool, bool)>)>> = Vec::new();
-                for chord in chords {
+                let mut voices: Vec<Vec<(i64, i64, Option<usize>, Vec<(i32, bool, bool)>, Vec<usize>)>> = Vec::new();
+                let (tied, free): (Vec<_>, Vec<_>) = chords.into_iter().partition(|c| c.2.is_some());
+                let mut rest = Vec::new();
+                for chord in tied {
+                    let v = chord.2.unwrap_or(0);
+                    while voices.len() <= v {
+                        voices.push(Vec::new());
+                    }
+                    if voices[v].last().is_none_or(|l| l.1 <= chord.0) {
+                        voices[v].push(chord);
+                    } else {
+                        rest.push(chord);
+                    }
+                }
+                rest.extend(free);
+                rest.sort_by_key(|c| (c.0, c.1));
+                for chord in rest {
                     match voices.iter_mut().find(|v| v.last().is_none_or(|l| l.1 <= chord.0)) {
                         Some(v) => v.push(chord),
                         None => voices.push(vec![chord]),
+                    }
+                }
+                tied_voice.clear();
+                for (v, voice) in voices.iter().enumerate() {
+                    for chord in voice {
+                        for (k, (_, _, on)) in chord.3.iter().enumerate() {
+                            if *on {
+                                tied_voice.insert(chord.4[k], v);
+                            }
+                        }
                     }
                 }
                 if voices.is_empty() {
@@ -254,7 +289,7 @@ pub fn musicxml(engine: &MusicEngine, title: &str) -> String {
                         let _ = writeln!(out, "      <backup><duration>{}</duration></backup>", section.bar);
                     }
                     let mut at = 0;
-                    for (s, t, notes) in voice {
+                    for (s, t, _, notes, _) in voice {
                         if *s > at {
                             for (d, kind, dot) in pieces(s - at) {
                                 let _ = writeln!(
@@ -351,6 +386,43 @@ mod tests {
                 .map(|n| n.split("<duration>").nth(1).and_then(|d| d.split('<').next()).and_then(|d| d.parse::<i64>().ok()).unwrap_or(0))
                 .sum();
             assert_eq!(total, 4 * DIVISIONS, "{}", measure);
+        }
+    }
+
+    #[test]
+    fn test_the_declared_key_is_the_key_signature() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/songs/rock_gravel_road.slt");
+        let compiled = crate::driver::compile_with(&std::fs::read_to_string(path).unwrap(), None, false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        let xml = musicxml(&compiled.song, "Rock");
+        // E minor (1 sharp), then F# minor (3 sharps) where the song moves up: never the
+        // 6 sharps the outro's notes were guessed as.
+        let keys: std::collections::BTreeSet<&str> = xml.split("<fifths>").skip(1).filter_map(|k| k.split('<').next()).collect();
+        assert_eq!(keys.into_iter().collect::<Vec<_>>(), vec!["1", "3"], "the key signatures");
+        // A short section with no key of its own keeps the one before it.
+        let source = "scale Bb_major\nsection a\n  flute octave 4 w1 | w5 |\nend_section\nsection b\n  flute octave 4 w5 & 7 |\nend_section\nplay a, b\n";
+        let compiled = crate::driver::compile_with(source, None, false, None, false);
+        let xml = musicxml(&compiled.song, "Bb");
+        assert_eq!(xml.matches("<fifths>-2</fifths>").count(), 1, "{}", xml);
+        assert!(!xml.contains("<fifths>-1</fifths>") && !xml.contains("<fifths>1</fifths>"));
+    }
+
+    #[test]
+    fn test_a_tied_note_stays_in_its_voice() {
+        let source = "time_signature 3/4\nsection a\n  piano h.E3 ~ | h.E3\n  piano eC5 hC5 eD5 ~ | h.D5\nend_section\nplay a\n";
+        let compiled = crate::driver::compile_with(source, None, false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        let xml = musicxml(&compiled.song, "Ties");
+        let voice_of = |step: &str, octave: &str, tie: &str| -> Vec<String> {
+            xml.lines()
+                .filter(|l| l.contains(&format!("<step>{}</step><octave>{}</octave>", step, octave)) && l.contains(tie))
+                .filter_map(|l| l.split("<voice>").nth(1).and_then(|v| v.split('<').next()).map(String::from))
+                .collect()
+        };
+        for (step, octave) in [("E", "3"), ("D", "5")] {
+            let starts = voice_of(step, octave, "<tie type=\"start\"/>");
+            let stops = voice_of(step, octave, "<tie type=\"stop\"/>");
+            assert!(!starts.is_empty() && starts == stops, "{}{}: tie starts in voices {:?}, stops in {:?}", step, octave, starts, stops);
         }
     }
 

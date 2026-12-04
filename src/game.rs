@@ -146,10 +146,9 @@ impl StemCursor {
             return 0;
         }
         while pos >= self.chunk_start + self.chunk.len() {
-            let Ok(mut queue) = self.feed.queue.try_lock() else {
-                *underruns += 1;
-                return 0;
-            };
+            // The reader holds this lock only to hand over a chunk (never while it reads the
+            // disk): waiting for it is short, and a missed `try_lock` would drop a sample.
+            let mut queue = self.feed.queue.lock().unwrap_or_else(PoisonError::into_inner);
             match queue.chunks.pop_front() {
                 Some(next) => {
                     queue.queued -= next.len();
@@ -364,7 +363,8 @@ impl Instance {
                 (Stem::Stream(_), Some(cursor)) => cursor.sample(pos, underruns),
                 (Stem::Stream(_), None) => 0,
             };
-            sum += value as f32 * if all_layers { 1.0 } else { layer_gains[*layer as usize] };
+            // (A layer above 9, from a song built in code, plays with layer 9.)
+            sum += value as f32 * if all_layers { 1.0 } else { layer_gains[(*layer as usize).min(9)] };
         }
         sum
     }
@@ -410,6 +410,11 @@ struct State {
     streams: Arc<StreamRegistry>,
     streamer_running: bool,
     underruns: Arc<AtomicU64>,
+    /// Why a song's latest version could not be rendered (until it is loaded again).
+    failed: HashMap<String, String>,
+    /// Songs unloaded or replaced while some of their sections still sound: kept here
+    /// so the audio thread never frees them, and let go by a later call from the game.
+    retired: Vec<Arc<SongData>>,
 }
 
 /// The game-side music player. Cheap to clone: clones share one player, so one
@@ -422,10 +427,17 @@ pub struct GameMusic {
 
 /// Samples of fade when switching at a bar line without a fade given.
 const DEFAULT_SWITCH_FADE: f64 = 0.08;
+/// Seconds the level takes to come back when music is asked for during a stop's fade.
+const RESUME_SECONDS: f32 = 0.02;
+/// Sections still ringing out at most at once (more fade out quickly, oldest first).
+const MAX_TAILS: usize = 64;
 
 impl GameMusic {
-    /// A player producing audio at `sample_rate` (the game's mixer rate).
+    /// A player producing audio at `sample_rate` (the game's mixer rate), from 8000
+    /// to 192000 Hz ([`crate::driver::SAMPLE_RATES`]): a rate outside that range is
+    /// taken as the nearest one in it (see [`GameMusic::sample_rate`]).
     pub fn new(sample_rate: u32) -> GameMusic {
+        let sample_rate = sample_rate.clamp(*driver::SAMPLE_RATES.start(), *driver::SAMPLE_RATES.end());
         GameMusic {
             state: Arc::new(Mutex::new(State {
                 sample_rate,
@@ -453,11 +465,14 @@ impl GameMusic {
                 streams: Arc::new(StreamRegistry::default()),
                 streamer_running: false,
                 underruns: Arc::new(AtomicU64::new(0)),
+                failed: HashMap::new(),
+                retired: Vec::new(),
             })),
             ready: Arc::new(Condvar::new()),
         }
     }
 
+    /// The rate the music is produced at (the one asked for, within 8000-192000 Hz).
     pub fn sample_rate(&self) -> u32 {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).sample_rate
     }
@@ -496,6 +511,21 @@ impl GameMusic {
         }
         let engine = compiled.song;
         let info = song_info(name, &engine, compiled.warnings);
+        // The samples are let go with `engine` once the sections are rendered.
+        self.render_in_background(name, info.clone(), move |sample_rate| render_song(&engine, sample_rate));
+        Ok(info)
+    }
+
+    /// Mark `name` as loading (with `info`) and run `render` on a thread; the song can
+    /// play once it returns. A panic in it fails the load (see [`GameMusic::load_error`]).
+    /// Load `name` (as a copy of `like`'s sections) with a render that fails with `why`.
+    #[cfg(test)]
+    pub(crate) fn load_failing(&self, name: &str, like: &str, why: &'static str) {
+        let info = SongInfo { name: name.to_string(), ..self.song_info(like).unwrap() };
+        self.render_in_background(name, info, move |_| panic!("{}", why));
+    }
+
+    fn render_in_background(&self, name: &str, info: SongInfo, render: impl FnOnce(u32) -> SongData + Send + 'static) {
         let sample_rate;
         let generation;
         {
@@ -503,29 +533,46 @@ impl GameMusic {
             state.generation += 1;
             generation = state.generation;
             state.loading.insert(name.to_string(), generation);
-            state.infos.insert(name.to_string(), info.clone());
+            state.infos.insert(name.to_string(), info);
+            state.failed.remove(name);
             sample_rate = state.sample_rate;
         }
         let state = self.state.clone();
         let ready = self.ready.clone();
         let name = name.to_string();
         std::thread::spawn(move || {
-            // A panic (a damaged sample file, say) leaves the song unloaded instead of loading forever.
-            let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_song(&engine, sample_rate))).ok();
+            // A panic (a damaged sample file, say) leaves the song unloaded instead of loading
+            // forever, and says why (see `GameMusic::load_error`).
+            let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(sample_rate)));
             // Only the rendered sections are needed from here: let the samples go.
-            drop(engine);
             crate::sampler::release_unused();
-            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let state = &mut *guard;
+            let mut old = None;
             // A newer version of this song may have been loaded meanwhile.
             if state.loading.get(&name) == Some(&generation) {
                 state.loading.remove(&name);
-                if let Some(data) = data {
-                    state.songs.insert(name, Arc::new(data));
+                match data {
+                    Ok(data) => old = state.songs.insert(name, Arc::new(data)),
+                    Err(panic) => {
+                        let why = panic
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "an internal error".to_string());
+                        state.failed.insert(name.clone(), format!("Song '{}' could not be rendered: {}", name, why));
+                        // Nothing of it will play: forget what was waiting for it.
+                        if !state.songs.contains_key(&name) {
+                            state.forget_waiting(&name);
+                        }
+                    }
                 }
             }
+            let old = old.map(|old| state.retire(old));
+            drop(guard);
+            drop(old);
             ready.notify_all();
         });
-        Ok(info)
     }
 
     /// Load a song exported with `salt-lang export` (or [`export_song`]) into
@@ -592,6 +639,11 @@ impl GameMusic {
                     return Err(bad(&format!("a positive \"{}\" length", key)));
                 }
             }
+            // A section far shorter than any bar would start again on almost every sample.
+            let seconds = |key: &str| s[key].as_f64().unwrap_or(0.0) / rate as f64;
+            if seconds("body") < 0.01 || seconds("bar") < 0.001 || seconds("beat") < 0.001 {
+                return Err(bad("a \"body\" of at least 10 ms, and a \"bar\" and \"beat\" of at least 1 ms (in samples)"));
+            }
             let bpm = positive(&s["bpm"], 120.0).ok_or_else(|| bad("a positive bpm"))?;
             let bars = match &s["bars"] {
                 serde_json::Value::Null => 1,
@@ -611,7 +663,10 @@ impl GameMusic {
                 }
                 let file = dir.join(file);
                 let loaded = if stream {
-                    let (data_offset, frames, _) = crate::sampler::wav_pcm16_mono(&file)?;
+                    let (data_offset, frames, file_rate) = crate::sampler::wav_pcm16_mono(&file)?;
+                    if file_rate != rate {
+                        return Err(format!("{} is at {} Hz but song.json says {} Hz", file.display(), file_rate, rate));
+                    }
                     let frames = frames as usize;
                     let mut head_bytes = vec![0u8; head.min(frames) * 2];
                     let mut f = std::fs::File::open(&file).map_err(|e| format!("Cannot read {}: {}", file.display(), e))?;
@@ -621,7 +676,7 @@ impl GameMusic {
                     let head = head_bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                     Stem::Stream(Arc::new(StreamSource { path: file, data_offset, frames, head }))
                 } else {
-                    Stem::Memory(Arc::new(read_wav_i16(&file, rate, target)?))
+                    Stem::Memory(Arc::new(read_wav_i16(&file, target)?))
                 };
                 layers.push(layer);
                 stems.push((layer, loaded));
@@ -640,10 +695,16 @@ impl GameMusic {
             sections.insert(section_name, Arc::new(rendered));
         }
         let info = SongInfo { name: name.to_string(), sections: infos, order: order.clone(), warnings: Vec::new() };
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
         state.loading.remove(name);
+        state.failed.remove(name);
         state.infos.insert(name.to_string(), info.clone());
-        state.songs.insert(name.to_string(), Arc::new(SongData { sections, order, gain }));
+        let old = state.songs.insert(name.to_string(), Arc::new(SongData { sections, order, gain })).and_then(|old| state.retire(old));
+        let swept = state.sweep();
+        drop(guard);
+        // The audio of a version replaced is freed here, not while the audio thread waits.
+        drop((old, swept));
         self.ready.notify_all();
         Ok(info)
     }
@@ -652,14 +713,11 @@ impl GameMusic {
     /// Load it again to play it again.
     pub fn unload_song(&self, song: &str) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.songs.remove(song);
+        let removed = state.songs.remove(song);
         state.infos.remove(song);
         state.loading.remove(song);
-        if state.pending.as_ref().is_some_and(|p| p.song == song) {
-            state.pending = None;
-        }
-        state.pending_stingers.retain(|(s, _, _)| s != song);
-        state.queue.retain(|(s, _)| s != song);
+        state.failed.remove(song);
+        state.forget_waiting(song);
         let fade = (0.05 * state.sample_rate as f64) as usize;
         if state.current.as_ref().is_some_and(|c| c.song == song) {
             let mut current = state.current.take().unwrap();
@@ -667,10 +725,17 @@ impl GameMusic {
             current.fade_out(fade);
             state.tails.push(current);
         }
-        let state = &mut *state;
+        let mut guard = state;
+        let state = &mut *guard;
         for instance in state.tails.iter_mut().chain(state.stingers.iter_mut()).filter(|i| i.song == song) {
             instance.fade_out(fade);
         }
+        // Its audio is freed here (or by a later call, once it has faded out), never while
+        // the audio thread waits for the lock or by the audio thread itself.
+        let removed = removed.and_then(|old| state.retire(old));
+        let swept = state.sweep();
+        drop(guard);
+        drop((removed, swept));
     }
 
     /// Whether a song has finished rendering and can play without delay.
@@ -679,14 +744,23 @@ impl GameMusic {
         state.songs.contains_key(song) && !state.loading.contains_key(song)
     }
 
-    /// Wait (up to `timeout`) for a song to finish rendering.
+    /// Why the latest version of a song could not be rendered (a damaged sample file,
+    /// say), or None. While it is set, a song that has no earlier version loaded cannot
+    /// play: [`GameMusic::play`] says why. Loading the song again clears it.
+    pub fn load_error(&self, song: &str) -> Option<String> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).failed.get(song).cloned()
+    }
+
+    /// Wait (up to `timeout`) for a song to finish rendering. False if it did not
+    /// (still rendering, or it failed: see [`GameMusic::load_error`]).
     pub fn wait_until_ready(&self, song: &str, timeout: Duration) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_state, result) = self
+        let ready = |s: &State| s.songs.contains_key(song) && !s.loading.contains_key(song);
+        let (state, _) = self
             .ready
-            .wait_timeout_while(state, timeout, |s| !(s.songs.contains_key(song) && !s.loading.contains_key(song)))
+            .wait_timeout_while(state, timeout, |s| !ready(s) && !(s.failed.contains_key(song) && !s.loading.contains_key(song)))
             .unwrap_or_else(PoisonError::into_inner);
-        !result.timed_out()
+        ready(&state)
     }
 
     /// What a loaded song contains: its sections, their intensity layers and
@@ -700,15 +774,15 @@ impl GameMusic {
     pub fn play(&self, song: &str) -> Result<(), String> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let info = state.infos.get(song).ok_or_else(|| format!("No song called '{}' is loaded", song))?;
+        if let Some(why) = state.unplayable(song) {
+            return Err(why);
+        }
         let first = info.order.first().cloned().ok_or_else(|| format!("Song '{}' has no sections", song))?;
         let when = if state.current.is_some() { When::NextBar } else { When::Now };
         let fade = (DEFAULT_SWITCH_FADE * state.sample_rate as f64) as usize;
         state.queue.clear();
         state.pending = Some(Pending { song: song.to_string(), section: first, when, fade, flow: Flow::Song });
-        if state.master_step < 0.0 {
-            state.master = 1.0;
-            state.master_step = 0.0;
-        }
+        state.wake();
         Ok(())
     }
 
@@ -729,10 +803,7 @@ impl GameMusic {
         let fade = (seconds * state.sample_rate as f64) as usize;
         state.queue.clear();
         state.pending = Some(Pending { song, section, when, fade, flow: Flow::Loop });
-        if state.master_step < 0.0 {
-            state.master = 1.0;
-            state.master_step = 0.0;
-        }
+        state.wake();
         Ok(())
     }
 
@@ -796,7 +867,16 @@ impl GameMusic {
     /// requested song waits for its first audio (or to finish rendering), this
     /// already names it.
     pub fn status(&self) -> Status {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Songs unloaded while they still rang out are freed here, on the game's thread.
+        let swept = state.sweep();
+        let status = Self::status_of(&state);
+        drop(state);
+        drop(swept);
+        status
+    }
+
+    fn status_of(state: &State) -> Status {
         match &state.current {
             Some(i) => Status {
                 song: Some(i.song.clone()),
@@ -852,11 +932,61 @@ impl State {
             }
         };
         let info = self.infos.get(&song).ok_or_else(|| format!("No song called '{}' is loaded", song))?;
+        if let Some(why) = self.unplayable(&song) {
+            return Err(why);
+        }
         if !info.sections.iter().any(|s| s.name == section) {
             let names: Vec<&str> = info.sections.iter().map(|s| s.name.as_str()).collect();
             return Err(format!("Song '{}' has no section '{}'. Sections: {}", song, section, names.join(", ")));
         }
         Ok((song, section))
+    }
+
+    /// Why a song cannot play: its rendering failed and no earlier version is loaded.
+    fn unplayable(&self, song: &str) -> Option<String> {
+        let failed = self.failed.get(song)?;
+        (!self.songs.contains_key(song) && !self.loading.contains_key(song)).then(|| failed.clone())
+    }
+
+    /// Forget every switch, queued section and stinger waiting for `song`.
+    fn forget_waiting(&mut self, song: &str) {
+        if self.pending.as_ref().is_some_and(|p| p.song == song) {
+            self.pending = None;
+        }
+        self.pending_stingers.retain(|(s, _, _)| s != song);
+        self.queue.retain(|(s, _)| s != song);
+    }
+
+    /// Music asked for after a stop that is still fading: the level comes back up
+    /// (quickly, without a click).
+    fn wake(&mut self) {
+        if self.master_step < 0.0 {
+            self.master_step = 1.0 / (RESUME_SECONDS * self.sample_rate as f32).max(1.0);
+        }
+    }
+
+    /// Whether any playing copy uses a section of `song`.
+    fn sounding(&self, song: &SongData) -> bool {
+        let instances = self.current.iter().chain(self.tails.iter()).chain(self.stingers.iter());
+        instances.into_iter().any(|i| song.sections.values().any(|s| Arc::ptr_eq(s, &i.section)))
+    }
+
+    /// A song version taken out of `songs`: back to the caller to free (after the lock
+    /// is let go) unless some of it still sounds, when it waits in `retired`.
+    fn retire(&mut self, song: Arc<SongData>) -> Option<Arc<SongData>> {
+        if self.sounding(&song) {
+            self.retired.push(song);
+            None
+        } else {
+            Some(song)
+        }
+    }
+
+    /// Retired songs that no longer sound, for the caller to free after the lock is let go.
+    fn sweep(&mut self) -> Vec<Arc<SongData>> {
+        let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retired).into_iter().partition(|s| !self.sounding(s));
+        self.retired = kept;
+        done
     }
 
     fn section(&self, song: &str, section: &str) -> Option<Arc<RenderedSection>> {
@@ -873,11 +1003,25 @@ impl State {
             }
             old.ended = true;
             self.tails.push(old);
+            self.limit_tails();
         }
         let fade_in = if crossfade { fade } else { 0 };
         let level = self.songs.get(song).map_or(1.0, |s| s.gain) * rendered.level;
         self.current = Some(Instance::new(song, rendered, order_index, fade_in, level, &self.streams, self.sample_rate));
         true
+    }
+
+    /// Keep the sections ringing out to [`MAX_TAILS`]: the oldest beyond it fade out
+    /// over 10 ms (only sections far shorter than their own ring get here).
+    fn limit_tails(&mut self) {
+        let fading = self.tails.iter().filter(|t| t.fade_step < 0.0).count();
+        let excess = (self.tails.len() - fading).saturating_sub(MAX_TAILS);
+        if excess > 0 {
+            let fade = (0.01 * self.sample_rate as f64) as usize;
+            for tail in self.tails.iter_mut().filter(|t| t.fade_step >= 0.0).take(excess) {
+                tail.fade_out(fade);
+            }
+        }
     }
 
     /// Whether the current section is at a point where a `when` switch may happen.
@@ -907,10 +1051,11 @@ impl State {
         if !self.pending_stingers.is_empty() {
             let mut i = 0;
             while i < self.pending_stingers.len() {
-                let (song, section, when) = self.pending_stingers[i].clone();
-                let ready = self.section(&song, &section).filter(|_| self.at_switch_point(when));
+                // Looked at in place: this runs every sample while a stinger waits.
+                let (song, section, when) = &self.pending_stingers[i];
+                let ready = if self.at_switch_point(*when) { self.section(song, section) } else { None };
                 if let Some(ready) = ready {
-                    self.pending_stingers.remove(i);
+                    let (song, _, _) = self.pending_stingers.remove(i);
                     let level = self.songs.get(&song).map_or(1.0, |s| s.gain) * ready.level;
                     let instance = Instance::new(&song, ready, None, 0, level, &self.streams, self.sample_rate);
                     self.stingers.push(instance);
@@ -984,7 +1129,10 @@ impl State {
         self.stingers.retain(|i| !i.finished());
         if self.master_step != 0.0 {
             self.master = (self.master + self.master_step).clamp(0.0, 1.0);
-            if self.master <= 0.0 {
+            if self.master_step > 0.0 && self.master >= 1.0 {
+                // Back at full level after a stop was taken back.
+                self.master_step = 0.0;
+            } else if self.master <= 0.0 {
                 self.current = None;
                 self.tails.clear();
                 self.stingers.clear();
@@ -998,9 +1146,17 @@ impl State {
 }
 
 /// A WAV file as 16-bit samples at `target` Hz.
-fn read_wav_i16(file: &Path, rate: u32, target: u32) -> Result<Vec<i16>, String> {
+/// The file's own rate counts (song.json's is for the timing); it must be mono, as exported.
+fn read_wav_i16(file: &Path, target: u32) -> Result<Vec<i16>, String> {
     let mut reader = hound::WavReader::open(file).map_err(|e| format!("Cannot read {}: {}", file.display(), e))?;
     let spec = reader.spec();
+    if spec.channels != 1 {
+        return Err(format!("{} has {} channels; exported stems are mono", file.display(), spec.channels));
+    }
+    let rate = spec.sample_rate;
+    if rate == 0 {
+        return Err(format!("{} has no sample rate", file.display()));
+    }
     Ok(match (spec.sample_format, spec.bits_per_sample) {
         (hound::SampleFormat::Int, 16) if rate == target => reader.samples::<i16>().filter_map(Result::ok).collect(),
         (format, bits) => {
@@ -1027,6 +1183,8 @@ fn soft_clip(x: f32) -> f32 {
     let a = x.abs();
     if a <= 0.9 {
         x
+    } else if a.is_nan() {
+        0.0
     } else {
         x.signum() * (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh())
     }
@@ -1067,8 +1225,18 @@ pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     let (manifest, stems) = export_data(engine, sample_rate);
     let mut written = Vec::new();
-    let files = manifest["sections"].as_array().into_iter().flatten().flat_map(|s| s["stems"].as_array().into_iter().flatten());
-    for (stem, audio) in files.zip(&stems) {
+    let files = || manifest["sections"].as_array().into_iter().flatten().flat_map(|s| s["stems"].as_array().into_iter().flatten());
+    // Write over an earlier export, never over WAV files salt did not write: a folder
+    // with stems in it is salt's only if its song.json is.
+    if !salt_wrote_manifest(&dir.join("song.json")) {
+        if let Some(theirs) = files().map(|stem| dir.join(stem["file"].as_str().unwrap_or_default())).find(|p| p.exists()) {
+            return Err(format!(
+                "{} exists and salt did not write it (the folder has no song.json from salt); choose another folder",
+                theirs.display()
+            ));
+        }
+    }
+    for (stem, audio) in files().zip(&stems) {
         let path = dir.join(stem["file"].as_str().unwrap_or_default());
         // 16-bit at the section's full scale; "level" in the manifest sets the song's balance.
         let spec = hound::WavSpec { channels: 1, sample_rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
@@ -1086,6 +1254,13 @@ pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result
     crate::music::save_file(&path, true, |file| std::io::Write::write_all(file, text.as_bytes()))?;
     written.push(path);
     Ok(written)
+}
+
+/// Whether `path` is a song.json that salt's [`export_song`] wrote: a regular file of
+/// at most 1 MB naming the format.
+pub(crate) fn salt_wrote_manifest(path: &Path) -> bool {
+    crate::sampler::read_file(path, 1 << 20)
+        .is_ok_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v["format"] == "salt-rendered-song"))
 }
 
 /// A song as a game plays it: the song.json manifest and every stem's audio (16-bit mono),
@@ -1475,5 +1650,113 @@ play calm, duel
         // The next beat is bar 2's downbeat at 1.75 s (not 2.0 s, a quarter-note grid from the start).
         assert!((1.7 + first as f64 / 8_000.0 - 1.75).abs() < 0.002, "{}", first);
         assert_eq!(music.status().beat, 2, "2.2 s is the second eighth of bar 2");
+    }
+
+    #[test]
+    fn test_a_render_that_fails_says_why() {
+        let music = player();
+        let info = music.song_info("school").unwrap();
+        // A song with no earlier version: it cannot play, and every way of asking says why.
+        let fresh = SongInfo { name: "fresh".into(), ..info.clone() };
+        music.play("school").unwrap();
+        run(&music, 0.1);
+        music.render_in_background("fresh", fresh, |_| panic!("a damaged sample file"));
+        music.go_to("fresh/duel", When::NextBar, 0.0).unwrap();
+        let start = std::time::Instant::now();
+        assert!(!music.wait_until_ready("fresh", Duration::from_secs(20)));
+        assert!(start.elapsed() < Duration::from_secs(10), "the wait ends when the render fails");
+        assert!(music.load_error("fresh").unwrap().contains("a damaged sample file"));
+        assert!(music.play("fresh").unwrap_err().contains("a damaged sample file"));
+        assert!(music.go_to("fresh/calm", When::Now, 0.0).unwrap_err().contains("a damaged sample file"));
+        run(&music, 2.5);
+        assert_eq!(music.status().song.as_deref(), Some("school"), "the switch waiting for it was dropped");
+        // A version that fails to replace a loaded one leaves that one playing.
+        music.render_in_background("school", info, |_| panic!("out of samples"));
+        assert!(music.wait_until_ready("school", Duration::from_secs(20)));
+        assert!(music.load_error("school").unwrap().contains("out of samples"));
+        music.play("school").unwrap();
+        // Loading again clears the error.
+        music.load_song_with("school", SONG, None, false).unwrap();
+        assert!(music.load_error("school").is_none());
+    }
+
+    #[test]
+    fn test_a_rate_out_of_range_is_clamped() {
+        assert_eq!(GameMusic::new(0).sample_rate(), 8_000);
+        assert_eq!(GameMusic::new(u32::MAX).sample_rate(), 192_000);
+        assert_eq!(GameMusic::new(44_100).sample_rate(), 44_100);
+    }
+
+    #[test]
+    fn test_music_after_a_stop_comes_back_without_a_jump() {
+        let music = player();
+        music.go_to("school/calm", When::Now, 0.01).unwrap();
+        run(&music, 0.5);
+        music.stop(1.0);
+        run(&music, 0.5);
+        let level = |m: &GameMusic| m.state.lock().unwrap().master;
+        let halfway = level(&music);
+        assert!((0.4..0.6).contains(&halfway), "{}", halfway);
+        music.go_to("school/duel", When::Now, 0.01).unwrap();
+        run(&music, 0.001);
+        assert!(level(&music) < halfway + 0.1, "the level rises from where the stop left it, not at once");
+        run(&music, 0.1);
+        assert_eq!(level(&music), 1.0);
+        assert!(music.status().playing);
+    }
+
+    /// An export of one section (`body` samples long) whose stem rings for `ring` samples.
+    fn export_dir(tag: &str, body: u64, ring: usize, stem_rate: u32, channels: u16) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("salt_game_{}_{}", tag, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = hound::WavSpec { channels, sample_rate: stem_rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(dir.join("a.wav"), spec).unwrap();
+        for i in 0..ring * channels as usize {
+            w.write_sample(((i as f32 * 0.05).sin() * 8_000.0) as i16).unwrap();
+        }
+        w.finalize().unwrap();
+        let manifest = serde_json::json!({
+            "sample_rate": 8_000,
+            "order": ["a"],
+            "sections": [{ "name": "a", "body": body, "bar": body, "beat": body, "stems": [{ "layer": 0, "file": "a.wav" }] }],
+        });
+        std::fs::write(dir.join("song.json"), manifest.to_string()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_exports_that_cannot_play_are_refused() {
+        // A section shorter than 10 ms would start again on almost every sample.
+        let dir = export_dir("short", 79, 800, 8_000, 1);
+        let error = GameMusic::new(8_000).load_rendered("s", &dir).unwrap_err();
+        assert!(error.contains("at least 10 ms"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Stems are mono, at their own rate when loaded into memory, at the song's when streamed.
+        let dir = export_dir("stereo", 800, 800, 8_000, 2);
+        assert!(GameMusic::new(8_000).load_rendered("s", &dir).unwrap_err().contains("channels"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = export_dir("rate", 800, 1600, 16_000, 1);
+        let music = GameMusic::new(8_000);
+        music.load_rendered("s", &dir).unwrap();
+        assert_eq!(music.state.lock().unwrap().songs["s"].sections["a"].length, 800, "resampled from 16 kHz");
+        let error = GameMusic::new(8_000).load_streamed("s", &dir).unwrap_err();
+        assert!(error.contains("16000 Hz but song.json says 8000"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sections_far_shorter_than_their_ring_keep_few_tails() {
+        // 10 ms sections that ring for 1 s: a hundred copies a second would ring at once.
+        let dir = export_dir("tails", 80, 8_000, 8_000, 1);
+        let music = GameMusic::new(8_000);
+        music.load_rendered("s", &dir).unwrap();
+        music.play("s").unwrap();
+        for _ in 0..50 {
+            run(&music, 0.02);
+            let tails = music.state.lock().unwrap().tails.len();
+            assert!(tails <= MAX_TAILS + 8, "{} tails", tails);
+        }
+        assert!(run(&music, 0.1).iter().all(|s| s.is_finite()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

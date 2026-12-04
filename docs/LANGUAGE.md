@@ -434,8 +434,11 @@ terminal the output is coloured (set `NO_COLOR` to turn that off).
 
 ## Limits
 
-Songs are at most 30 minutes; `loop` and `name*N` repeat at most 1000 times; every statement sits
-on its own line.
+Songs are at most 30 minutes. `loop N` and `play name*N` repeat at most 1000 times, and a song
+plays at most 10,000 sections in all (its play list times its `loop`). A phrase (`riff*N`) or drum
+pattern (`"x..."*N`) repeats at most 64 times. A beat range (`kick @ 1:16`) spans at most 4096
+beats, a hit is at most a million beats in, and the drum lines of a song add up to at most a million
+steps and hits. Every statement sits on its own line.
 
 ## Other statements
 

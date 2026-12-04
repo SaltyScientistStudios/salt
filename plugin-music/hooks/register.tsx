@@ -631,9 +631,15 @@ export const register: Register = on => {
         await volume($, (s?.volume ?? 0.7) + (word === 'louder' ? 0.1 : -0.1))
         break
       }
-      case 'volume':
-        await volume($, Number(arg) / (Number(arg) > 2 ? 100 : 1))
+      case 'volume': {
+        // A number: 0 to 1.5, or a percent (70). Nothing, or a word, changes nothing.
+        const value = Number(arg)
+        if (!arg.trim() || !Number.isFinite(value) || value < 0) {
+          return { text: 'salt music: /music volume takes a number from 0 to 1.5, or a percent like 70.' }
+        }
+        await volume($, value / (value > 2 ? 100 : 1))
         break
+      }
       case 'salt':
         if (arg && !saltPath(arg)) {
           return {

@@ -742,11 +742,22 @@ pub fn found_in(words: &str) -> Vec<String> {
     } else if ["track", "single", "album", "ending", "listen"].iter().any(|w| has(w)) {
         found.push("for track".to_string());
     }
-    for (time, words) in [("3/4", ["waltz", "3/4"]), ("6/8", ["jig", "6/8"]), ("4/4", ["march", "4/4"])] {
-        if words.iter().any(|w| has(w)) {
-            found.push(format!("time {}", time));
+    // Any N/M salt can play (`7/8`, `5/4`), and the meters a dance names.
+    let mut times: Vec<String> = Vec::new();
+    for t in &tokens {
+        let Some((n, m)) = t.split_once('/') else { continue };
+        let (Ok(n), Ok(m)) = (n.parse::<u32>(), m.parse::<u32>()) else { continue };
+        if (1..=32).contains(&n) && [1, 2, 4, 8, 16, 32].contains(&m) && !times.contains(t) {
+            times.push(t.clone());
         }
     }
+    for (time, dance) in [("3/4", "waltz"), ("6/8", "jig"), ("4/4", "march")] {
+        if has(dance) && !times.iter().any(|t| t == time) {
+            times.push(time.to_string());
+        }
+    }
+    found.extend(times.iter().map(|t| format!("time {}", t)));
+    found.extend(keys_in(&lower).into_iter().map(|k| format!("key {}", k)));
     let sounds: Vec<&String> =
         tokens.iter().filter(|t| crate::music::Wave::parse(t).is_some() || crate::music::drum_name(t).is_some()).collect();
     if !sounds.is_empty() {
@@ -768,6 +779,43 @@ pub fn found_in(words: &str) -> Vec<String> {
         found.push(line);
     }
     found
+}
+
+/// Keys named in the words: "in A minor", "F sharp major", "Eb dorian", as salt
+/// writes them ("A minor", "F# major", "Eb dorian"). A lone "a" is a key only after
+/// "in" or before "key" ("a minor change" is not one).
+fn keys_in(lower: &str) -> Vec<String> {
+    let words: Vec<&str> =
+        lower.split(|c: char| !(c.is_alphanumeric() || c == '#' || c == '♯' || c == '♭')).filter(|w| !w.is_empty()).collect();
+    const MODES: [&str; 8] = ["major", "minor", "dorian", "mixolydian", "phrygian", "lydian", "aeolian", "ionian"];
+    let mut keys: Vec<String> = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        let mut chars = word.chars();
+        let Some(letter) = chars.next().filter(|c| ('a'..='g').contains(c)) else { continue };
+        let mut sign = match chars.as_str() {
+            "" => "",
+            "#" | "♯" => "#",
+            "b" | "♭" => "b",
+            _ => continue,
+        };
+        let mut next = i + 1;
+        if sign.is_empty() {
+            match words.get(next).copied() {
+                Some("sharp") => (sign, next) = ("#", next + 1),
+                Some("flat") => (sign, next) = ("b", next + 1),
+                _ => {}
+            }
+        }
+        let Some(mode) = words.get(next).copied().filter(|m| MODES.contains(m)) else { continue };
+        if *word == "a" && !(i > 0 && words[i - 1] == "in") && words.get(next + 1) != Some(&"key") {
+            continue;
+        }
+        let key = format!("{}{} {}", letter.to_ascii_uppercase(), sign, mode);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 /// The composer's genres in the words, part by part: "bossa nova (latin, 120-150 bpm) for the
@@ -1074,5 +1122,18 @@ play a, b
         let guide = plan("a \"quiet\" waltz");
         assert!(guide.contains("brief \"a 'quiet' waltz\""), "{}", guide);
         assert!(guide.contains("time 3/4"), "{}", guide);
+    }
+
+    #[test]
+    fn planning_reads_any_meter_and_the_key() {
+        let found = |w: &str| found_in(w);
+        assert!(found("a prog piece in 7/8, then 5/4").starts_with(&["time 7/8".to_string(), "time 5/4".to_string()]));
+        assert!(!found("a 7/3 thing, or 40/4").iter().any(|f| f.starts_with("time")), "{:?}", found("a 7/3 thing, or 40/4"));
+        assert_eq!(found("a waltz in 3/4").iter().filter(|f| f.starts_with("time")).count(), 1);
+        let keys = |w: &str| found(w).into_iter().filter(|f| f.starts_with("key")).collect::<Vec<_>>();
+        assert_eq!(keys("a sad tune in A minor"), ["key A minor"]);
+        assert_eq!(keys("F sharp major, then Bb dorian and eb minor"), ["key F# major", "key Bb dorian", "key Eb minor"]);
+        assert_eq!(keys("a minor key ballad"), ["key A minor"]);
+        assert!(keys("make a minor change to the bridge").is_empty());
     }
 }

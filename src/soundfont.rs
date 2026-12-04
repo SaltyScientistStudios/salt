@@ -235,6 +235,13 @@ impl Gens {
     }
 }
 
+/// The most zones one preset may have: real ones have tens to a few thousand (a large
+/// General MIDI font's piano has a few hundred), while a damaged or hostile file of a
+/// few hundred kilobytes can multiply its preset and instrument zones into millions.
+const MAX_ZONES: usize = 16_384;
+/// The most (preset zone, instrument zone) pairs looked at while loading one preset.
+const MAX_ZONES_CONSIDERED: usize = 1 << 20;
+
 /// Zones of bags `from..to`: the generators of each, with any global zone (the
 /// first one, without the terminal generator) applied underneath.
 fn zones_of(bags: &[usize], gens: &[(u16, [u8; 2])], from: usize, to: usize, terminal: u16) -> Vec<Gens> {
@@ -271,27 +278,46 @@ pub fn load(path: &Path, velocities: &[u8], keys: Option<&[i32]>) -> Result<Vec<
     let first_bag = font.presets[index].1;
     let last_bag = font.presets.get(index + 1).map_or(font.preset_end_bag, |p| p.1);
     let mut zones = Vec::new();
+    // Each instrument's zones, worked out once however many preset zones use it, and
+    // whether it has a stereo pair's left half (then its right halves are left out).
+    let mut instruments: std::collections::HashMap<usize, (Vec<Gens>, bool)> = std::collections::HashMap::new();
+    // Preset zones times instrument zones: a small file can multiply out to millions.
+    let mut considered = 0usize;
+    let too_many = || {
+        format!(
+            "preset '{}' of '{}' has more zones than salt plays (at most {}); the file may be damaged",
+            font.presets[index].0.name,
+            file.display(),
+            MAX_ZONES
+        )
+    };
     for preset_zone in zones_of(&font.pbag, &font.pgen, first_bag, last_bag, generator::INSTRUMENT) {
         let Some(inst) = preset_zone.index(generator::INSTRUMENT) else { continue };
         let Some((_, inst_first)) = font.inst.get(inst) else { continue };
         let inst_last = font.inst.get(inst + 1).map_or(font.ibag.len().saturating_sub(1), |i| i.1);
         let p_keys = preset_zone.range(generator::KEY_RANGE).unwrap_or((0, 127));
         let p_vels = preset_zone.range(generator::VEL_RANGE).unwrap_or((0, 127));
-        // Preset-level tuning and attenuation add to the instrument's.
-        let p_cents = preset_zone.signed(generator::COARSE_TUNE).unwrap_or(0) * 100 + preset_zone.signed(generator::FINE_TUNE).unwrap_or(0);
+        // Preset-level tuning and attenuation add to the instrument's (tuning within the
+        // SoundFont's ranges: ±120 semitones, ±99 cents).
+        let p_cents = preset_zone.signed(generator::COARSE_TUNE).unwrap_or(0).clamp(-120, 120) * 100
+            + preset_zone.signed(generator::FINE_TUNE).unwrap_or(0).clamp(-99, 99);
         let p_atten = preset_zone.signed(generator::ATTENUATION).unwrap_or(0);
-        let inst_zones = zones_of(&font.ibag, &font.igen, *inst_first, inst_last, generator::SAMPLE);
-        for z in &inst_zones {
+        let (inst_zones, has_left) = instruments.entry(inst).or_insert_with(|| {
+            let inst_zones = zones_of(&font.ibag, &font.igen, *inst_first, inst_last, generator::SAMPLE);
+            let has_left =
+                inst_zones.iter().any(|o| o.index(generator::SAMPLE).and_then(|i| font.samples.get(i)).is_some_and(|o| o.kind & 4 != 0));
+            (inst_zones, has_left)
+        });
+        for z in inst_zones.iter() {
+            considered += 1;
+            if considered > MAX_ZONES_CONSIDERED {
+                return Err(too_many());
+            }
             let Some(sample_index) = z.index(generator::SAMPLE) else { continue };
             let Some(s) = font.samples.get(sample_index) else { continue };
             // ROM samples (bit 15) are not in the file; a stereo pair's right half
             // repeats the left (salt mixes in mono and places instruments itself).
-            if s.kind & 0x8000 != 0
-                || (s.kind & 2 != 0
-                    && inst_zones
-                        .iter()
-                        .any(|o| o.index(generator::SAMPLE).and_then(|i| font.samples.get(i)).is_some_and(|o| o.kind & 4 != 0)))
-            {
+            if s.kind & 0x8000 != 0 || (s.kind & 2 != 0 && *has_left) {
                 continue;
             }
             let Some((lo, hi)) = intersect(p_keys, z.range(generator::KEY_RANGE).unwrap_or((0, 127))) else { continue };
@@ -310,10 +336,11 @@ pub fn load(path: &Path, velocities: &[u8], keys: Option<&[i32]>) -> Result<Vec<
             // the sample data) and its loop points count from the sample's own start.
             let compressed = s.kind & 0x10 != 0;
             let (data, looping) = if compressed {
-                if s.end <= s.start + 4 || s.end as u64 > font.smpl_frames * 2 {
+                if s.end <= s.start.saturating_add(4) || s.end as u64 > font.smpl_frames * 2 {
                     continue;
                 }
-                let looping = (modes & 1 == 1 && s.loop_end > s.loop_start + 4).then_some((s.loop_start as usize, s.loop_end as usize));
+                let looping =
+                    (modes & 1 == 1 && s.loop_end > s.loop_start.saturating_add(4)).then_some((s.loop_start as usize, s.loop_end as usize));
                 (ZoneAudio::ogg(file.clone(), font.smpl + s.start as u64, (s.end - s.start) as u64), looping)
             } else {
                 let start = (s.start as i64 + offset(generator::START_OFFSET, generator::START_COARSE)).max(0) as u64;
@@ -333,8 +360,8 @@ pub fn load(path: &Path, velocities: &[u8], keys: Option<&[i32]>) -> Result<Vec<
             } else {
                 60
             });
-            let cents = z.signed(generator::COARSE_TUNE).unwrap_or(0) * 100
-                + z.signed(generator::FINE_TUNE).unwrap_or(0)
+            let cents = z.signed(generator::COARSE_TUNE).unwrap_or(0).clamp(-120, 120) * 100
+                + z.signed(generator::FINE_TUNE).unwrap_or(0).clamp(-99, 99)
                 + s.correction as i32
                 + p_cents;
             let attenuation = (z.signed(generator::ATTENUATION).unwrap_or(0) + p_atten).max(0);
@@ -366,6 +393,9 @@ pub fn load(path: &Path, velocities: &[u8], keys: Option<&[i32]>) -> Result<Vec<
                 release,
                 shape,
             });
+            if zones.len() > MAX_ZONES {
+                return Err(too_many());
+            }
         }
     }
     if zones.is_empty() {
@@ -459,6 +489,92 @@ mod tests {
         body.extend(sdta);
         body.extend(pdta);
         std::fs::write(path, chunk(b"RIFF", &body)).unwrap();
+    }
+
+    /// A SoundFont whose one preset has `preset_zones` zones, each playing the same
+    /// instrument of `inst_zones` zones (all one silent sample of type `kind`): the
+    /// shape of a damaged or hostile file that multiplies into millions of zones.
+    fn many_zones_soundfont(path: &Path, preset_zones: u16, inst_zones: u16, kind: u16) {
+        fn chunk(id: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut v = id.to_vec();
+            v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        }
+        fn name(n: &str) -> Vec<u8> {
+            let mut v = n.as_bytes().to_vec();
+            v.resize(20, 0);
+            v
+        }
+        let words = |w: &[u16]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut phdr = name("Many");
+        phdr.extend(words(&[0, 0, 0]));
+        phdr.extend_from_slice(&[0; 12]);
+        phdr.extend(name("EOP"));
+        phdr.extend(words(&[0, 0, preset_zones]));
+        phdr.extend_from_slice(&[0; 12]);
+        let pbag: Vec<u8> = (0..=preset_zones).flat_map(|i| words(&[i, 0])).collect();
+        let mut pgen: Vec<u8> = (0..preset_zones).flat_map(|_| words(&[41, 0])).collect();
+        pgen.extend_from_slice(&[0; 4]);
+        let mut inst = name("Lead");
+        inst.extend(words(&[0]));
+        inst.extend(name("EOI"));
+        inst.extend(words(&[inst_zones]));
+        let ibag: Vec<u8> = (0..=inst_zones).flat_map(|i| words(&[i, 0])).collect();
+        let mut igen: Vec<u8> = (0..inst_zones).flat_map(|_| words(&[53, 0])).collect();
+        igen.extend_from_slice(&[0; 4]);
+        let mut shdr = name("S");
+        for v in [0u32, 900, 0, 0, 22_050] {
+            shdr.extend_from_slice(&v.to_le_bytes());
+        }
+        shdr.extend_from_slice(&[60, 0]);
+        shdr.extend(words(&[0, kind]));
+        shdr.extend(name("EOS"));
+        shdr.extend_from_slice(&[0; 26]);
+        let mut pdta = b"pdta".to_vec();
+        for (id, body) in [
+            (b"phdr", phdr),
+            (b"pbag", pbag),
+            (b"pmod", vec![0; 10]),
+            (b"pgen", pgen),
+            (b"inst", inst),
+            (b"ibag", ibag),
+            (b"imod", vec![0; 10]),
+            (b"igen", igen),
+            (b"shdr", shdr),
+        ] {
+            pdta.extend(chunk(id, &body));
+        }
+        let mut sdta = b"sdta".to_vec();
+        sdta.extend(chunk(b"smpl", &[0; 2000]));
+        let mut body = b"sfbk".to_vec();
+        body.extend(chunk(b"LIST", &sdta));
+        body.extend(chunk(b"LIST", &pdta));
+        std::fs::write(path, chunk(b"RIFF", &body)).unwrap();
+    }
+
+    #[test]
+    fn test_zones_that_multiply_out_are_refused() {
+        let dir = std::env::temp_dir().join(format!("salt_sf2_many_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("many.sf2");
+        // 4 preset zones of 4000 instrument zones: 16,000 zones, as a large real font may have.
+        many_zones_soundfont(&path, 4, 4000, 1);
+        assert_eq!(load(&path, &[80], None).unwrap().len(), 16_000);
+        // 200 x 100 multiplies past the limit: an error, not 20,000 zones.
+        many_zones_soundfont(&path, 200, 100, 1);
+        let error = load(&path, &[80], None).unwrap_err();
+        assert!(error.contains("more zones than salt plays"), "{}", error);
+        // Zones outside the keys asked for are not kept, but are still counted.
+        many_zones_soundfont(&path, 2000, 1000, 1);
+        let start = std::time::Instant::now();
+        assert!(load(&path, &[80], Some(&[200])).is_err());
+        // Right halves of stereo pairs (with no left half, so they play) in one big
+        // instrument: whether it has a left half is worked out once, not per zone.
+        many_zones_soundfont(&path, 1, 16_000, 2);
+        assert_eq!(load(&path, &[80], None).unwrap().len(), 16_000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

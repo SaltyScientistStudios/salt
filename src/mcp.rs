@@ -202,8 +202,17 @@ impl Server {
                     return Ok(describe(&compiled, None));
                 }
                 let section = args.get("section").and_then(|v| v.as_str()).ok_or("Which `section`?")?;
-                let from = args.get("from_bar").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                let to = args.get("to_bar").and_then(|v| v.as_u64()).map(|v| v as usize);
+                // A bar number may come as 2 or 2.0; anything else is said, not ignored.
+                let bar = |k: &str| match args.get(k).filter(|v| !v.is_null()) {
+                    None => Ok(None),
+                    Some(v) => v
+                        .as_f64()
+                        .filter(|b| b.fract() == 0.0 && (0.0..=1e6).contains(b))
+                        .map(|b| Some(b as usize))
+                        .ok_or_else(|| format!("`{}` is a bar number (1, 2, ...), not {}", k, v)),
+                };
+                let from = bar("from_bar")?.unwrap_or(1);
+                let to = bar("to_bar")?;
                 crate::analysis::show_notes(&compiled.song, section, from, to)
             }
             "mix_levels" => {
@@ -500,6 +509,14 @@ impl Server {
             .ok_or("Pass `output`: where to write the .wav file")?;
         driver::wav_output(&output)?;
         web::not_a_link(&output)?;
+        // Replace a WAV this server rendered, and any other only when asked to.
+        let overwrite = args.get("overwrite").and_then(|v| v.as_bool()) == Some(true);
+        if std::fs::symlink_metadata(&output).is_ok() && !overwrite && !rendered_here(&output) {
+            return Err(format!(
+                "{} exists and was not rendered in this session: pass overwrite: true to replace it, or choose another `output`",
+                output.display()
+            ));
+        }
         let looping = args.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
         let rate = driver::sample_rate(args.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(music::DEFAULT_SAMPLE_RATE as u64))?;
 
@@ -517,6 +534,9 @@ impl Server {
         let options = music::RenderOptions { seamless_loop: looping, sections, layer, ..music::RenderOptions::default() };
         let rendered = compiled.song.render_with(rate, &options);
         music::write_wav(&rendered, &output)?;
+        if !rendered_here(&output) {
+            RENDERED.lock().unwrap_or_else(|e| e.into_inner()).push(output.clone());
+        }
         Ok(format!(
             "Wrote {} ({:.2}s, {} Hz {}, {}{}).\n\n{}",
             output.display(),
@@ -751,6 +771,13 @@ fn open_game_stream() -> Result<(cpal::Stream, GameMusic), String> {
     Ok((stream, music))
 }
 
+/// The WAV files render_song wrote while this server runs, which it may write again.
+static RENDERED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn rendered_here(path: &Path) -> bool {
+    RENDERED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == path)
+}
+
 /// Write a song as a game ships it: one WAV per section and layer plus song.json.
 fn export_song(args: &Value) -> Result<String, String> {
     let (source, path) = song_input(args, true)?;
@@ -765,7 +792,7 @@ fn export_song(args: &Value) -> Result<String, String> {
     }
     // Write over an earlier export, never over someone else's song.json.
     let manifest = dir.join("song.json");
-    if manifest.exists() && !std::fs::read_to_string(&manifest).is_ok_and(|t| t.contains("salt-rendered-song")) {
+    if manifest.exists() && !crate::game::salt_wrote_manifest(&manifest) {
         return Err(format!("{} holds a song.json that salt did not write; choose another `output` folder", dir.display()));
     }
     let rate = driver::sample_rate(args.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(48_000))?;
@@ -839,7 +866,7 @@ fn import_midi(args: &Value) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .map(|p| absolute(&expand_home(p)))
         .ok_or("Pass `midi`: the path of the .mid file to read")?;
-    let bytes = std::fs::read(&midi).map_err(|e| format!("Cannot read {}: {}", midi.display(), e))?;
+    let bytes = crate::sampler::read_file(&midi, MAX_MIDI_BYTES).map_err(|e| format!("Cannot read the MIDI file: {}", e))?;
     let title = midi.file_stem().map_or("song".to_string(), |s| s.to_string_lossy().to_string());
     let imported = crate::midi::to_salt(&bytes, &title)?;
     let wrote = write_new_song(args, &imported.salt)?;
@@ -888,6 +915,7 @@ fn compose_song(args: &Value) -> Result<String, String> {
         }
     }
     let brief = crate::compose::Brief::from_json(&brief);
+    brief.check()?;
     let seed = args
         .get("seed")
         .and_then(|v| v.as_u64())
@@ -895,7 +923,8 @@ fn compose_song(args: &Value) -> Result<String, String> {
     let song = crate::compose::compose(&brief, seed);
     let wrote = write_new_song(args, &song.source)?;
     let [focus, work, tension] = &song.genres;
-    let unknown = if named.is_none() { format!("No genre in \"{}\", so it is {}. ", words, song.style) } else { String::new() };
+    let mut unknown = if named.is_none() { format!("No genre in \"{}\", so it is {}. ", words, song.style) } else { String::new() };
+    unknown.extend(song.notes.iter().map(|n| format!("{} ", n)));
     Ok(format!(
         "{}{}\"{}\": {} ({}), seed {}.\nGenres: focus {}, work {}, tension {}.\n\
 Sections: focus (calm), work (a groove), tension (the relative minor), each 8 bars with `layer N` parts that come in as the \
@@ -928,11 +957,90 @@ fn song_input(args: &Value, allow_write: bool) -> Result<(String, Option<PathBuf
         }
         (Some(src), None) => Ok((src, None)),
         (None, Some(p)) => {
-            let src = std::fs::read_to_string(&p).map_err(|e| format!("Cannot read {}: {}", p.display(), e))?;
+            // Only song files, and only ones that read as salt: a path from chat must not
+            // turn the error messages (which quote the faulty lines) into a way to read
+            // any file, nor hang on a FIFO or device.
+            if p.extension().and_then(|e| e.to_str()) != Some("slt") {
+                return Err(format!("`path` must be a .slt file, not {}", p.display()));
+            }
+            let bytes = crate::sampler::read_file(&p, MAX_SONG_BYTES).map_err(|e| format!("Cannot read the song: {}", e))?;
+            let src = String::from_utf8(bytes).map_err(|_| format!("{} is not a text file", p.display()))?;
+            if !looks_like_salt(&src) {
+                return Err(format!(
+                    "{} does not read as a salt song (no line of it is salt), so its lines are not shown here. Open it in an editor, or pass the song as `source`.",
+                    p.display()
+                ));
+            }
             Ok((src, Some(p)))
         }
         (None, None) => Err("Pass `source` (song text) or `path` (a .slt file), or both to write the file.".into()),
     }
+}
+
+/// The largest song file `path` reads (the longest example is a few KB).
+const MAX_SONG_BYTES: u64 = 4 << 20;
+
+/// The largest MIDI file import_midi reads.
+const MAX_MIDI_BYTES: u64 = 16 << 20;
+
+/// The words salt statements start with (`section verse`, `bpm 120`, `@salt 1.5`).
+const SALT_WORDS: &[&str] = &[
+    "@salt",
+    "bpm",
+    "tempo",
+    "key",
+    "time_signature",
+    "division",
+    "beat",
+    "swing",
+    "section",
+    "end_section",
+    "end",
+    "play",
+    "then",
+    "loop",
+    "instrument",
+    "patch",
+    "phrase",
+    "drumkit",
+    "sample",
+    "scale",
+    "synth",
+    "kick",
+    "snare",
+    "hihat",
+    "brief",
+    "var",
+    "print",
+];
+
+/// Whether text read from a file is a salt song (perhaps with mistakes) rather than
+/// some other file: no NUL bytes, and it parses, or at least one line that starts
+/// like a salt statement parses with no error. Only then are its faulty lines quoted.
+fn looks_like_salt(source: &str) -> bool {
+    if source.contains('\0') {
+        return false;
+    }
+    let tokens = crate::scanner::scan_tokens(source);
+    let mut parser = crate::parser::Parser::new(&tokens.token_list, source);
+    parser.set_file(Some("song".into()));
+    parser.parse();
+    let errors = parser.errors();
+    if errors.is_empty() {
+        return true;
+    }
+    let faulty: std::collections::HashSet<usize> = errors
+        .iter()
+        .filter_map(|e| {
+            let at = e.find("--> song:")? + "--> song:".len();
+            let digits: String = e[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        })
+        .collect();
+    source
+        .lines()
+        .enumerate()
+        .any(|(i, line)| !faulty.contains(&(i + 1)) && line.split_whitespace().next().is_some_and(|word| SALT_WORDS.contains(&word)))
 }
 
 fn expand_home(path: &str) -> PathBuf {
@@ -989,7 +1097,7 @@ fn song_properties() -> Value {
     json!({
         "samples": {"type": "boolean", "description": "false: the samples-free version, where sampled instruments play their `or <builtin>` fallback and drumkit is skipped. Default true."},
         "source": {"type": "string", "description": "The song in salt syntax."},
-        "path": {"type": "string", "description": "Absolute path of a .slt file. With `source`, the source is written there first; without, the file is read. The live player reloads the file whenever it changes."}
+        "path": {"type": "string", "description": "Absolute path of a .slt file. With `source`, the source is written there first; without, the file is read (a salt song of at most 4 MB). The live player reloads the file whenever it changes."}
     })
 }
 
@@ -1087,6 +1195,7 @@ fn tool_list() -> Value {
         json!({"type": "string", "description": "Absolute path of the .wav to write. Defaults to the song's path with .wav."});
     render_props["loop"] = json!({"type": "boolean", "description": "true: exact-length seamless loop for background music (tails wrap to the start). false (default): plays once and rings out."});
     render_props["sample_rate"] = json!({"type": "integer", "description": "Default 44100."});
+    render_props["overwrite"] = json!({"type": "boolean", "description": "Replace a WAV file that exists (one render_song wrote in this session is replaced anyway). Default false."});
     render_props["sections"] = json!({"type": "array", "items": {"type": "string"}, "description": "Render only these sections, in this order (default: the song's `play` order). Each plays as many times as it loops."});
     render_props["layer"] = json!({"type": "integer", "description": "Render only the parts in this intensity layer (0-9): one stem, as export_song writes it. Default: every part."});
     let mut game_props = song_properties();
@@ -1239,7 +1348,7 @@ fn tool_list() -> Value {
         {
             "name": "render_song",
             "title": "Render to WAV",
-            "description": "Write a song to a WAV file. With no `source` or `path`, renders exactly the song the live player is playing. Use loop: true for seamless game background music. `sections` and `layer` render part of the song: one section, or one intensity layer's stem.",
+            "description": "Write a song to a WAV file. With no `source` or `path`, renders exactly the song the live player is playing. Use loop: true for seamless game background music. `sections` and `layer` render part of the song: one section, or one intensity layer's stem. An existing WAV is replaced only with overwrite: true, or if render_song wrote it in this session.",
             "inputSchema": {"type": "object", "properties": render_props}
         },
         {
@@ -1287,7 +1396,7 @@ fn tool_list() -> Value {
         {
             "name": "export_song",
             "title": "Export for a game",
-            "description": "Write a song as a game ships it: one WAV per section and intensity layer (16-bit mono) and song.json with the order, tempo, bars and levels, into a folder. GameMusic::load_rendered (Rust) or SaltMusic.LoadRendered (Unity, Godot) plays it with no sample libraries. Writes over an earlier export in the same folder.",
+            "description": "Write a song as a game ships it: one WAV per section and intensity layer (16-bit mono) and song.json with the order, tempo, bars and levels, into a folder. GameMusic::load_rendered (Rust) or SaltMusic.LoadRendered (Unity, Godot) plays it with no sample libraries. Writes over an earlier export in the same folder (one with salt's song.json), never over other WAV files.",
             "inputSchema": {"type": "object", "properties": export_props}
         },
         {
@@ -2102,5 +2211,79 @@ mod tests {
         let checked = call(&mut server, "check_song", json!({"source": source, "samples": false}));
         assert!(!checked.contains("error"), "{}", checked);
         assert!(call(&mut server, "compose_song", json!({})).contains("thrash metal"));
+    }
+
+    #[test]
+    fn test_paths_read_only_salt_songs_and_renders_keep_other_wavs() {
+        let dir = std::env::temp_dir().join(format!("salt-mcp-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut server = Server { player: None, url: None, game: None };
+        let mut call = |name: &str, args: Value| {
+            server.handle(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap()
+                ["result"]
+                .clone()
+        };
+        let text = |reply: &Value| reply["content"][0]["text"].as_str().unwrap().to_string();
+
+        // Any file but a .slt one is refused before it is read.
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "bpm 120\n").unwrap();
+        let reply = call("check_song", json!({"path": notes}));
+        assert!(reply["isError"] == true && text(&reply).contains("must be a .slt file"), "{}", reply);
+        // A secret saved as .slt is not quoted back in the errors.
+        for (name, secret) in [
+            ("env.slt", "AWS_SECRET_ACCESS_KEY=hunter2secret\nDB_PASSWORD=hunter2secret\n"),
+            ("key.slt", "-----BEGIN KEY-----\nhunter2secret\n-----END KEY-----\n"),
+            ("nul.slt", "bpm 120\nhunter2secret\0\n"),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, secret).unwrap();
+            let reply = call("check_song", json!({"path": file}));
+            assert_eq!(reply["isError"], true, "{}: {}", name, reply);
+            assert!(!text(&reply).contains("hunter2"), "{}: {}", name, reply);
+        }
+        // A song with a mistake still shows the faulty line.
+        let song = dir.join("song.slt");
+        std::fs::write(&song, "bpm 120\nsection a\n  kik x...\nend_section\nplay a\n").unwrap();
+        let reply = call("check_song", json!({"path": song}));
+        assert!(text(&reply).contains("3 |   kik x..."), "{}", reply);
+        // Neither a FIFO (which would block) nor a file that is too large is read.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo.slt");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if made.is_ok_and(|s| s.success()) {
+                let reply = call("check_song", json!({"path": fifo}));
+                assert!(reply["isError"] == true && text(&reply).contains("not a regular file"), "{}", reply);
+            }
+        }
+        let big = dir.join("big.slt");
+        std::fs::write(&big, "bpm 120\n".repeat(600_000)).unwrap();
+        assert!(text(&call("check_song", json!({"path": big}))).contains("larger than"));
+
+        // render_song replaces a WAV it wrote, and another only with overwrite: true.
+        let good = "section a\n  sine octave 4 q1 q3 h5 |\nend_section\nplay a";
+        let theirs = dir.join("theirs.wav");
+        std::fs::write(&theirs, "not audio").unwrap();
+        let reply = call("render_song", json!({"source": good, "output": theirs}));
+        assert!(reply["isError"] == true && text(&reply).contains("overwrite"), "{}", reply);
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "not audio");
+        assert_eq!(call("render_song", json!({"source": good, "output": theirs, "overwrite": true}))["isError"], false);
+        let ours = dir.join("ours.wav");
+        assert_eq!(call("render_song", json!({"source": good, "output": ours}))["isError"], false);
+        assert_eq!(call("render_song", json!({"source": good, "output": ours}))["isError"], false, "its own render again");
+
+        // export_song writes over its own stems, never over WAV files in a folder salt did not export to.
+        let folder = dir.join("stems");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a-layer0.wav"), "keep me").unwrap();
+        let reply = call("export_song", json!({"source": good, "output": folder}));
+        assert!(reply["isError"] == true && text(&reply).contains("salt did not write"), "{}", reply);
+        assert_eq!(std::fs::read_to_string(folder.join("a-layer0.wav")).unwrap(), "keep me");
+        std::fs::remove_file(folder.join("a-layer0.wav")).unwrap();
+        assert_eq!(call("export_song", json!({"source": good, "output": folder}))["isError"], false);
+        assert_eq!(call("export_song", json!({"source": good, "output": folder}))["isError"], false, "over its own export");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

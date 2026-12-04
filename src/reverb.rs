@@ -81,12 +81,16 @@ impl Room {
     fn responses(&self, rate: u32) -> (Vec<f32>, Vec<f32>) {
         let resample = |x: &[f32]| if self.sample_rate == rate { x.to_vec() } else { crate::music::resample(x, self.sample_rate, rate) };
         let (mut l, mut r) = (resample(&self.left), resample(&self.right));
+        // A damaged file's NaN or infinity would ring through the whole song: silence it.
+        for x in l.iter_mut().chain(r.iter_mut()).filter(|x| !x.is_finite()) {
+            *x = 0.0;
+        }
         // Recorded responses start with the direct sound; the dry mix already has it.
         let peak_at = l
             .iter()
             .zip(r.iter())
             .enumerate()
-            .max_by(|a, b| (a.1 .0.abs() + a.1 .1.abs()).partial_cmp(&(b.1 .0.abs() + b.1 .1.abs())).unwrap())
+            .max_by(|a, b| (a.1 .0.abs() + a.1 .1.abs()).total_cmp(&(b.1 .0.abs() + b.1 .1.abs())))
             .map(|(i, _)| i)
             .unwrap_or(0);
         let gap = (rate as usize / 500).min(l.len());
@@ -242,7 +246,8 @@ pub(crate) fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R
         for group in items.chunks(4) {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = group.iter().map(|item| scope.spawn(move || work(item))).collect();
-                results.extend(handles.into_iter().map(|h| h.join().expect("a render thread failed")));
+                // A worker's panic goes on with its own message (a game reports why a song failed).
+                results.extend(handles.into_iter().map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))));
             });
         }
         results
@@ -385,5 +390,21 @@ mod tests {
         // Left and right differ (a wide hall, not a mono echo).
         let diff: f32 = left.iter().zip(&right).skip(500).map(|(l, r)| (l - r).abs()).sum();
         assert!(diff > 0.1);
+    }
+
+    #[test]
+    fn test_a_room_recording_with_bad_numbers_still_rings() {
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut left: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.37).sin() * (-(i as f32) / 1000.0).exp()).collect();
+            left[100] = bad;
+            let room = Room { name: "damaged".into(), right: left.clone(), left, sample_rate: 44_100 };
+            let (ir_left, ir_right) = room.responses(22_050);
+            assert!(ir_left.iter().chain(&ir_right).all(|s| s.is_finite()) && ir_left.iter().any(|s| *s != 0.0));
+            let mut left = vec![0.0f32; 22_050];
+            let mut right = left.clone();
+            left[10] = 1.0;
+            room_reverb(&mut left, &mut right, 0.5, &room, 22_050);
+            assert!(left.iter().chain(&right).all(|s| s.is_finite()), "{}", bad);
+        }
     }
 }

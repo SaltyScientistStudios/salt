@@ -5,6 +5,7 @@
 // Paths must be real files on disk (not inside a Unity or Godot package).
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Salt
 {
@@ -44,9 +45,18 @@ namespace Salt
         [DllImport(Lib)] static extern IntPtr salt_music_last_error(IntPtr m);
 
         IntPtr handle;
-        readonly object gate = new object();
+        // Every call holds this for reading; Dispose holds it for writing, so the player is
+        // never freed while another thread (the audio thread, a loading thread) is using it.
+        readonly ReaderWriterLockSlim gate = new ReaderWriterLockSlim();
 
-        public SaltMusic(int sampleRate) { handle = salt_music_new((uint)sampleRate); }
+        /// <summary>A player making audio at sampleRate (8000 to 192000 Hz).</summary>
+        public SaltMusic(int sampleRate)
+        {
+            if (sampleRate < 8000 || sampleRate > 192000)
+                throw new SaltException($"salt plays at 8000 to 192000 Hz, not {sampleRate}");
+            handle = salt_music_new((uint)sampleRate);
+            if (handle == IntPtr.Zero) throw new SaltException("salt could not make a player");
+        }
 
         static byte[] Utf8(string s) => s == null ? null : System.Text.Encoding.UTF8.GetBytes(s + "\0");
 
@@ -60,58 +70,83 @@ namespace Salt
             return System.Text.Encoding.UTF8.GetString(bytes);
         }
 
-        void Check(int result)
+        /// <summary>Run a call on the player (IntPtr.Zero once disposed, which the C calls ignore).</summary>
+        T Use<T>(Func<IntPtr, T> call)
         {
-            if (result != 0) throw new SaltException(Text(salt_music_last_error(handle)));
+            gate.EnterReadLock();
+            try { return call(handle); }
+            finally { gate.ExitReadLock(); }
         }
+
+        void Use(Action<IntPtr> call) => Use(h => { call(h); return 0; });
+
+        /// <summary>Run a call that returns 0 or -1, throwing with salt's message on -1.</summary>
+        void Check(Func<IntPtr, int> call) => Use(h =>
+        {
+            if (call(h) != 0) throw new SaltException(h == IntPtr.Zero ? "the player was disposed" : Text(salt_music_last_error(h)));
+            return 0;
+        });
 
         /// <summary>Load or replace a song from its text. Throws with the song's errors (line numbers, fixes).</summary>
         public void Load(string name, string source, string baseDir = null, bool useSamples = true) =>
-            Check(salt_music_load(handle, Utf8(name), Utf8(source), Utf8(baseDir), useSamples ? 1 : 0));
+            Check(h => salt_music_load(h, Utf8(name), Utf8(source), Utf8(baseDir), useSamples ? 1 : 0));
 
         /// <summary>Load a song from a .slt file on disk; sample paths in it are relative to its folder.</summary>
-        public void LoadFile(string name, string path) => Check(salt_music_load_file(handle, Utf8(name), Utf8(path)));
+        public void LoadFile(string name, string path) => Check(h => salt_music_load_file(h, Utf8(name), Utf8(path)));
         /// <summary>Load a song exported with `salt-lang export` (rendered audio, no samples needed).</summary>
-        public void LoadRendered(string name, string dir) => Check(salt_music_load_rendered(handle, Utf8(name), Utf8(dir)));
+        public void LoadRendered(string name, string dir) => Check(h => salt_music_load_rendered(h, Utf8(name), Utf8(dir)));
         /// <summary>Free a song's rendered audio (it fades out if playing).</summary>
-        public void Unload(string song) => salt_music_unload(handle, Utf8(song));
+        public void Unload(string song) => Use(h => salt_music_unload(h, Utf8(song)));
         /// <summary>Like LoadRendered, but read from disk as it plays (about 100 KB per section and layer in memory).</summary>
-        public void LoadStreamed(string name, string dir) => Check(salt_music_load_streamed(handle, Utf8(name), Utf8(dir)));
+        public void LoadStreamed(string name, string dir) => Check(h => salt_music_load_streamed(h, Utf8(name), Utf8(dir)));
         /// <summary>Samples played as silence because streaming fell behind (0 when all is well).</summary>
-        public ulong Underruns => salt_music_underruns(handle);
-        /// <summary>Whether the song has finished rendering (salt_music_is_ready returns 1 or 0, not an error code).</summary>
-        public bool IsReady(string song) => salt_music_is_ready(handle, Utf8(song)) == 1;
-        public void Play(string song) => Check(salt_music_play(handle, Utf8(song)));
+        public ulong Underruns => Use(h => salt_music_underruns(h));
+        /// <summary>
+        /// Whether the song has finished rendering. Throws if its rendering failed and no
+        /// earlier version is loaded (a damaged sample file, say); loading it again retries.
+        /// </summary>
+        public bool IsReady(string song) => Use(h =>
+        {
+            int ready = salt_music_is_ready(h, Utf8(song));
+            if (ready < 0) throw new SaltException(Text(salt_music_last_error(h)));
+            return ready == 1;
+        });
+        public void Play(string song) => Check(h => salt_music_play(h, Utf8(song)));
         /// <summary>Switch to "section" or "song/section" and repeat it.</summary>
         public void GoTo(string section, When when = When.NextBar, float fadeSeconds = 0) =>
-            Check(salt_music_go_to(handle, Utf8(section), (int)when, fadeSeconds));
-        public void Then(string section) => Check(salt_music_then(handle, Utf8(section)));
-        public void Stinger(string section, When when = When.NextBeat) => Check(salt_music_stinger(handle, Utf8(section), (int)when));
+            Check(h => salt_music_go_to(h, Utf8(section), (int)when, fadeSeconds));
+        public void Then(string section) => Check(h => salt_music_then(h, Utf8(section)));
+        public void Stinger(string section, When when = When.NextBeat) => Check(h => salt_music_stinger(h, Utf8(section), (int)when));
         /// <summary>0-9; parts tagged `layer N` in the song play when the intensity is N or more.</summary>
-        public void SetIntensity(float intensity, float seconds = 2f) => salt_music_set_intensity(handle, intensity, seconds);
-        public void SetVolume(float volume) => salt_music_set_volume(handle, volume);
-        public void Stop(float fadeSeconds = 1f) => salt_music_stop(handle, fadeSeconds);
+        public void SetIntensity(float intensity, float seconds = 2f) => Use(h => salt_music_set_intensity(h, intensity, seconds));
+        public void SetVolume(float volume) => Use(h => salt_music_set_volume(h, volume));
+        public void Stop(float fadeSeconds = 1f) => Use(h => salt_music_stop(h, fadeSeconds));
         /// <summary>"song/section bar beat", or "" when stopped.</summary>
-        public string Status => Text(salt_music_status(handle));
+        public string Status => Use(h => Text(salt_music_status(h)));
 
         /// <summary>Fill an interleaved buffer (call from the audio thread). Mono: every channel gets the same signal.</summary>
         public unsafe void Fill(float[] data, int channels)
         {
             if (channels <= 0) throw new ArgumentOutOfRangeException(nameof(channels));
-            // The audio thread fills while the game thread may dispose: never free the player under a fill.
-            lock (gate)
+            // The audio thread never waits: while the player is being disposed it plays silence.
+            if (!gate.TryEnterReadLock(0)) { Array.Clear(data, 0, data.Length); return; }
+            try
             {
                 if (handle == IntPtr.Zero) { Array.Clear(data, 0, data.Length); return; }
                 fixed (float* p = data) salt_music_fill(handle, p, (UIntPtr)(data.Length / channels), (uint)channels);
             }
+            finally { gate.ExitReadLock(); }
         }
 
+        /// <summary>Free the player. It waits for calls on other threads to finish; later calls do nothing (or throw).</summary>
         public void Dispose()
         {
-            lock (gate)
+            gate.EnterWriteLock();
+            try
             {
                 if (handle != IntPtr.Zero) { salt_music_free(handle); handle = IntPtr.Zero; }
             }
+            finally { gate.ExitWriteLock(); }
             GC.SuppressFinalize(this);
         }
 

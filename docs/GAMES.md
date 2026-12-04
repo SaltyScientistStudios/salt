@@ -118,8 +118,12 @@ music.fill(&mut interleaved_buffer, channels);                 // mono: every ch
 - Loading compiles straight away, so mistakes in the song are reported from that
   call. Each section is then rendered once per layer on a background thread: about
   0.1 to 1.5 s per song with sampled instruments. `is_ready` and `wait_until_ready` tell
-  when it is done. Playing only mixes those buffers (about 30 ms of CPU per minute of
+  when it is done. If rendering fails (a damaged sample file, say), `load_error` says why,
+  `wait_until_ready` returns false straight away, and `play` returns that error, unless an
+  earlier version of the song is still loaded, which goes on playing. Playing only mixes those buffers (about 30 ms of CPU per minute of
   48 kHz audio).
+- `GameMusic::new` takes rates from 8000 to 192000 Hz; a rate outside that range is clamped
+  to it (`sample_rate()` gives the rate in use).
 - `status()` returns the song, section, bar and beat, for syncing gameplay to the music. Beats
   are the time signature's (quarters in 4/4, eighths in 6/8 and 7/8), as `NextBeat` uses them.
 - Memory, for songs loaded as scripts: a song is its sections rendered as 16-bit audio, one
@@ -133,7 +137,7 @@ music.fill(&mut interleaved_buffer, channels);                 // mono: every ch
 ### C
 
 ```c
-SaltMusic *music = salt_music_new(48000);
+SaltMusic *music = salt_music_new(48000);                 /* NULL outside 8000-192000 Hz */
 if (salt_music_load_file(music, "school", "assets/music/school.slt") != 0)
     fprintf(stderr, "%s\n", salt_music_last_error(music));
 salt_music_play(music, "school");
@@ -143,7 +147,9 @@ salt_music_fill(music, out, frames, channels);
 ```
 
 Functions returning `int` give 0 on success and -1 on failure (`salt_music_last_error` says
-why), except `salt_music_is_ready`, which answers 1 or 0. See [`include/salt.h`](../include/salt.h)
+why), except `salt_music_is_ready`, which answers 1 when the song is ready and 0 while it
+renders, or -1 when its rendering failed (`salt_music_last_error` says why; loading it again
+retries). See [`include/salt.h`](../include/salt.h)
 and [`examples/c_smoke.c`](../examples/c_smoke.c).
 
 ### Bevy

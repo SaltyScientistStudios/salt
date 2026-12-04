@@ -94,7 +94,13 @@ struct Transport {
     /// Real-time mode: the song is played note by note (with live controls) instead of
     /// from the rendered buffer.
     realtime: Option<Arc<Player>>,
+    /// The version the audio callback switched away from: freed by the next load or seek,
+    /// on their thread (the callback never frees a song's audio).
+    retired: Option<Track>,
 }
+
+/// The largest song file read when it changes (as for the first read, in `mcp`).
+const MAX_SONG_BYTES: u64 = 4 << 20;
 
 /// Information about the loaded song, for status reports and the web page.
 #[derive(Clone, Default)]
@@ -142,6 +148,7 @@ impl LivePlayer {
             volume: 1.0,
             fade_in: 0,
             realtime: None,
+            retired: None,
         }));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
         let shared = transport.clone();
@@ -226,16 +233,21 @@ impl LivePlayer {
         drop(info);
 
         let mut t = self.transport.lock().unwrap_or_else(PoisonError::into_inner);
+        // What this replaces is freed after the lock is let go (the callback skips a block
+        // while the lock is held).
+        let mut old = (t.retired.take(), None, None);
         if t.track.is_none() || !t.playing {
-            t.track = Some(track);
-            t.pending = None;
+            old.1 = t.track.replace(track);
+            old.2 = t.pending.take();
             if t.position >= t.track.as_ref().unwrap().len() {
                 t.position = 0;
             }
         } else {
-            t.pending = Some(track);
+            old.2 = t.pending.replace(track);
             t.swap_now = immediately;
         }
+        drop(t);
+        drop(old);
         compiled
     }
 
@@ -252,12 +264,22 @@ impl LivePlayer {
         if modified.is_none() || modified == last {
             return false;
         }
-        match std::fs::read_to_string(&path) {
+        // The file may have been swapped for one that is not a song (a FIFO, a device, a
+        // huge file): read at most MAX_SONG_BYTES of a regular file, as the first read did.
+        let read = crate::sampler::read_file(&path, MAX_SONG_BYTES)
+            .and_then(|bytes| String::from_utf8(bytes).map_err(|_| format!("'{}' is not text", path.display())));
+        match read {
             Ok(source) => {
                 self.load(&source, Some(&path), false);
                 true
             }
-            Err(_) => false,
+            Err(e) => {
+                // The last good version plays on; the error shows until the file changes.
+                let mut info = self.info.lock().unwrap_or_else(PoisonError::into_inner);
+                info.modified = modified;
+                info.errors = vec![format!("Cannot read the song: {}", e)];
+                false
+            }
         }
     }
 
@@ -335,12 +357,15 @@ impl LivePlayer {
         if let Some(player) = &t.realtime {
             player.seek(seconds);
         }
+        let mut old = (t.retired.take(), None);
         if let Some(p) = t.pending.take() {
-            t.track = Some(p);
+            old.1 = t.track.replace(p);
         }
         let len = t.track.as_ref().map_or(0, |tr| tr.len());
         t.position = ((seconds.max(0.0) * self.sample_rate as f64) as usize).min(len.saturating_sub(1));
         t.fade_in = (self.sample_rate / 200) as usize;
+        drop(t);
+        drop(old);
     }
 
     /// Jump to the first time `section` plays.
@@ -462,7 +487,8 @@ fn open_stream(transport: Arc<Mutex<Transport>>) -> Result<(cpal::Stream, u32), 
                                 if t.position >= next.len() {
                                     t.position = 0;
                                 }
-                                t.track = Some(next);
+                                // Freed later by `load` or `seek`, not here on the audio thread.
+                                t.retired = t.track.replace(next);
                                 t.swap_now = false;
                                 t.fade_in = fade_len as usize;
                             }
@@ -501,4 +527,73 @@ fn open_stream(transport: Arc<Mutex<Transport>>) -> Result<(cpal::Stream, u32), 
         .map_err(|e| format!("Failed to open audio stream: {}", e))?;
     stream.play().map_err(|e| format!("Failed to start audio: {}", e))?;
     Ok((stream, rate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A player with no audio device behind it (nothing is played).
+    fn silent_player() -> LivePlayer {
+        let transport = Transport {
+            track: None,
+            pending: None,
+            swap_now: false,
+            position: 0,
+            playing: false,
+            volume: 1.0,
+            fade_in: 0,
+            realtime: None,
+            retired: None,
+        };
+        LivePlayer {
+            transport: Arc::new(Mutex::new(transport)),
+            info: Mutex::new(SongInfo::default()),
+            sample_rate: 8_000,
+            use_samples: Mutex::new(false),
+            realtime_on: Mutex::new(false),
+        }
+    }
+
+    #[test]
+    fn test_a_watched_file_swapped_for_a_non_song_keeps_the_last_version() {
+        let dir = std::env::temp_dir().join(format!("salt_live_watch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.slt");
+        let touch = |seconds: u64| {
+            let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + seconds);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        };
+        let song = "section a\n  piano q1 q3 q5 q8 |\nend_section\n";
+        std::fs::write(&path, song).unwrap();
+        let player = silent_player();
+        assert!(player.load(song, Some(&path), false).ok());
+        let version = player.info.lock().unwrap().version;
+
+        // Larger than a song can be: refused, the error shown, the old version kept.
+        std::fs::write(&path, vec![b' '; (MAX_SONG_BYTES + 1) as usize]).unwrap();
+        touch(1);
+        assert!(!player.reload_if_changed());
+        let info = player.info.lock().unwrap().clone();
+        assert!(info.errors.len() == 1 && info.errors[0].contains("larger than"), "{:?}", info.errors);
+        assert_eq!(info.version, version);
+        assert!(player.transport.lock().unwrap().track.is_some());
+        assert!(!player.reload_if_changed(), "not read again until it changes");
+
+        // A FIFO in its place is not opened for reading (that would wait for a writer).
+        std::fs::remove_file(&path).unwrap();
+        if std::process::Command::new("mkfifo").arg(&path).status().is_ok_and(|s| s.success()) {
+            assert!(!player.reload_if_changed());
+            assert!(player.info.lock().unwrap().errors[0].contains("Cannot read the song"));
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        // A song again: it loads, and the error goes.
+        std::fs::write(&path, song.replace("q8", "q7")).unwrap();
+        touch(2);
+        assert!(player.reload_if_changed());
+        let info = player.info.lock().unwrap().clone();
+        assert!(info.errors.is_empty() && info.version == version + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
