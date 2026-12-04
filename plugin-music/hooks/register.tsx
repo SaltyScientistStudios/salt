@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Hook, Register } from 'claude-code'
 
-import type { Link, PlayerState } from '../types'
+import type { Link, PlayerState, Stats } from '../types'
 
 // Background music by salt that follows what Claude is doing.
 //
@@ -63,10 +63,20 @@ const GENRES = [
 const SETTLE_MS = 4000
 // How long the tense moment after an API error lasts before the music winds down.
 const ERROR_MS = 8000
+// Several sessions share the one player. Each marks itself busy in the shared store while its
+// turn runs (`busy:<session id>`), and the one that started work last leads (`lead`): only the
+// leader moves the music, and a session that finishes winds it down only when no other works.
+// A mark not renewed for this long is from a session that went away without saying so.
+const BUSY = 'busy:'
+const STALE_MS = 10 * 60_000
+const RENEW_MS = 60_000
 
 const player = atom({ plugin: 'salt-music', key: 'player' } as const, null as PlayerState | null, { shape: 'player-2' })
 const link = atom({ plugin: 'salt-music', key: 'link' } as const, { status: 'off', message: '' } as Link, { shape: 'link-1' })
 const doing = atom({ plugin: 'salt-music', key: 'doing' } as const, '', { shape: 'doing-1' })
+const stats = atom({ plugin: 'salt-music', key: 'stats' } as const, {
+  edits: 0, failures: 0, trouble: '', picked: '', leading: true, others: 0,
+} as Stats, { shape: 'stats-1' })
 
 // What this session last asked for, so a burst of tool calls sends one request.
 let sent = { mood: '', intensity: -1 }
@@ -88,6 +98,12 @@ let epoch = 0
 let briefing = false
 const heard: string[] = []
 const skipped: string[] = []
+// This session, whether its turn is running, when it last renewed its busy mark, and whether it
+// leads the music (see BUSY).
+let me = ''
+let busy = false
+let renewed = 0
+let leading = true
 
 const READING = new Set(['Read', 'Grep', 'Glob', 'LS', 'ToolSearch', 'NotebookRead'])
 const RESEARCHING = new Set(['WebFetch', 'WebSearch'])
@@ -342,6 +358,8 @@ async function connect($: Api): Promise<boolean> {
 /** Moves the music as Claude works; quiet when the feature is off or the music paused. */
 async function steer($: Api, mood: string, intensity: number, reason: string, when = 'end') {
   await update($, doing, () => reason)
+  // Another session is working and leads: this one's moves would fight it.
+  if (!leading) return
   const s = await read($, player)
   if (!s || !s.playing || (await read($, link)).status !== 'on') return
   const level = Math.max(0, Math.min(3, intensity))
@@ -414,6 +432,7 @@ async function brief($: Api, force: boolean, finished = ''): Promise<boolean> {
           },
           bass: { type: 'string', enum: ['fbass', 'upright', 'synthbass', 'moogbass', 'subbass', 'pickbass', 'celli'] },
           taste: { type: 'string', description: 'the music taste their message states, else empty' },
+          why: { type: 'string', description: 'a few words: why this song fits now' },
         },
         required: ['title', 'style', 'energy', 'brightness'],
         additionalProperties: false,
@@ -423,9 +442,16 @@ async function brief($: Api, force: boolean, finished = ''): Promise<boolean> {
     const b = JSON.parse(r.text) as Record<string, unknown>
     if (typeof b.taste === 'string' && b.taste.trim()) await $.store.set('style', b.taste.trim().slice(0, 80))
     delete b.taste
+    const why = typeof b.why === 'string' ? b.why.trim().slice(0, 160) : ''
+    delete b.why
     // A taste the listener named holds: variations stay in it instead of drifting to a neighbouring genre.
     if ((await $.store.get('style')) as string | undefined) b.hold = true
-    return (await call($, '/api/song', force ? { force: 1 } : {}, b)) !== undefined
+    const ok = (await call($, '/api/song', force ? { force: 1 } : {}, b)) !== undefined
+    if (ok) {
+      const because = finished ? 'Claude just finished: a song for the moment after' : taste ? `it fits your taste, ${taste}` : `it fits the work: ${work || 'reading and thinking'}`
+      await setStats($, { picked: why ? `${why} (${because})` : because })
+    }
+    return ok
   } catch {
     // No brief this time: the player keeps varying the last one.
     return false
@@ -456,6 +482,7 @@ async function nextSong($: Api) {
   }
   const taste = (await $.store.get('style')) as string | undefined
   await call($, '/api/next', taste ? { style: 'same' } : {})
+  await setStats($, { picked: taste ? `you skipped the last one, so another in your taste, ${taste}` : 'you skipped the last one, so a different kind' })
 }
 
 /** Saves the playing song as a .slt file and says where, and what that is. */
@@ -491,7 +518,10 @@ async function setTaste($: Api, words: string) {
   const s = await read($, player)
   if (s?.keep) await keep($, false)
   // Without a model answer the player still reads the genres in the words.
-  if (!(await brief($, true))) await call($, '/api/song', { force: 1 }, { style: words, hold: true })
+  if (!(await brief($, true))) {
+    await call($, '/api/song', { force: 1 }, { style: words, hold: true })
+    await setStats($, { picked: `it fits your taste, ${words.slice(0, 80)}` })
+  }
 }
 
 /** Switches the feature off: the music stops, the band goes, the hooks go quiet. */
@@ -507,6 +537,97 @@ async function volume($: Api, value: number) {
   const v = Math.max(0, Math.min(1.5, Math.round(value * 20) / 20))
   await $.store.set('volume', v)
   await call($, '/api/volume', { value: v })
+}
+
+/** Updates the stats the band and pane draw; drawing them is never worth failing a hook over. */
+async function setStats($: Api, change: Partial<Stats>) {
+  await update($, stats, st => ({ ...st, edits, failures, trouble, leading, ...change })).catch(() => undefined)
+}
+
+/** The other sessions whose busy marks are fresh: they are working now. */
+async function othersBusy($: Api): Promise<string[]> {
+  const now = Date.now()
+  const keys = (await $.store.keys().catch(() => [] as string[])).filter(k => k.startsWith(BUSY) && k !== BUSY + me)
+  const out: string[] = []
+  for (const key of keys) {
+    const at = Number(await $.store.get(key).catch(() => 0))
+    if (now - at < STALE_MS) out.push(key.slice(BUSY.length))
+    // A session that went away long ago without saying so: tidy its mark.
+    else void $.store.delete(key).catch(() => undefined)
+  }
+  return out
+}
+
+/** Marks this session busy (its turn runs) or not, in the store the sessions share. */
+async function markBusy($: Api, on: boolean) {
+  busy = on
+  renewed = Date.now()
+  if (on) await $.store.set(BUSY + me, renewed).catch(() => undefined)
+  else await $.store.delete(BUSY + me).catch(() => undefined)
+}
+
+/** Takes the lead: this session started work last, so the music follows it. */
+async function lead($: Api) {
+  if (!leading) sent = { mood: '', intensity: -1 }
+  leading = true
+  await $.store.set('lead', me).catch(() => undefined)
+}
+
+/**
+ * Who leads now: this session when it leads or when the leader no longer works and this one
+ * does (it takes over); another session while that one works.
+ */
+async function checkLead($: Api) {
+  if (busy && Date.now() - renewed > RENEW_MS) await markBusy($, true)
+  const others = await othersBusy($)
+  const leader = await $.store.get('lead').catch(() => undefined)
+  if (leader === me) leading = true
+  else if (typeof leader === 'string' && others.includes(leader)) leading = false
+  else if (busy) await lead($)
+  else leading = true
+  await setStats($, { others: others.length })
+}
+
+/** Why the music sounds as it does now, in one line. */
+function why(s: PlayerState, what: string, st: Stats): string {
+  if (!s.playing) return 'paused: Play or /music starts it again.'
+  if (!st.leading) return 'another session is working, so the music follows it.'
+  if (s.resting) return 'Claude is waiting for you, so the music winds down a layer at a time.'
+  if (st.trouble) return `${st.trouble}: the music stays tense until that is fixed.`
+  const said: Record<string, string> = {
+    reading: 'calm while Claude reads, so it does not pull at your attention.',
+    'looking things up': 'calm while Claude looks things up.',
+    planning: 'calm while Claude plans.',
+    'reading your message': 'calm while Claude reads your message.',
+    'asking you a question': 'held back while you think about the question.',
+    'waiting for your OK': 'held back while the decision is yours.',
+    editing: `a groove while Claude edits; it builds as the edits add up (${st.edits} so far).`,
+    'running tests': `tense while the tests run${st.failures ? `, tenser for each failed run (${st.failures} in a row)` : ''}.`,
+    'tests passed': 'tests passed: back to the groove.',
+    building: 'full energy while it builds.',
+    releasing: 'tense while it releases.',
+    deploying: 'tense while it deploys.',
+    'waiting for CI': 'tense while CI runs.',
+  }
+  const mood: Record<string, string> = {
+    focus: 'calm, for reading and thinking.',
+    work: 'a groove for getting things done.',
+    tension: 'tense: something is running or broken.',
+  }
+  return said[what] ?? mood[s.mood] ?? ''
+}
+
+/** The stats, a line each: what Claude does, the mood and intensity, why, and the song. */
+function statLines(s: PlayerState, what: string, st: Stats): string[] {
+  const level = Math.round(Math.max(0, Math.min(3, s.intensity)))
+  return [
+    `${what ? activity(what) : 'Claude is idle'}${st.edits ? ` · ${st.edits} edit${st.edits === 1 ? '' : 's'}` : ''}${st.failures ? ` · ${st.failures} failed test run${st.failures === 1 ? '' : 's'} in a row` : ''}`,
+    `Mood: ${s.mood} · intensity ${level} of 3${s.resting ? ' · winding down' : ''}`,
+    `Why: ${why(s, what, st)}`,
+    `Song: ${s.song?.style ?? ''}, ${s.song?.summary ?? ''}`,
+    st.picked ? `Why this song: ${st.picked}` : '',
+    st.others ? `${st.others} other session${st.others === 1 ? '' : 's'} working; ${st.leading ? 'this one leads the music' : 'the music follows the one that started last'}` : '',
+  ].filter(Boolean)
 }
 
 /** What Claude is up to, as the band and pane say it: "Claude is editing", but "tests passed". */
@@ -545,8 +666,11 @@ function summary(s: PlayerState | null, l: Link): string {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
+    me = (await $.session.id().catch(() => '')) || `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
     await $.command.register({
       name: 'music',
+      // Runs at once, mid-turn too: waiting for the turn to end would end it, and Claude would stop.
+      immediate: true,
       description: 'Background music by salt that follows Claude: /music [lofi and chill | jazz | pause | next | save | keep | off]',
     })
     await $.tool.register({
@@ -572,6 +696,7 @@ export const register: Register = on => {
     $.clock.every(POLL_MS, () => {
       void (async () => {
         if ((await read($, link)).status !== 'on') return
+        await checkLead($).catch(() => undefined)
         if (!(await call($, '/api/state'))) {
           await update($, link, () => ({ status: 'off', message: 'The mood player stopped.' }))
           await update($, player, () => null)
@@ -588,6 +713,15 @@ export const register: Register = on => {
       void call($, '/api/state')
     }
     return started
+  })
+
+  // Gone: this session no longer works or leads.
+  on('session.end', async ($, e, next) => {
+    if (me) {
+      await $.store.delete(BUSY + me).catch(() => undefined)
+      if ((await $.store.get('lead').catch(() => undefined)) === me) await $.store.delete('lead').catch(() => undefined)
+    }
+    return next(e)
   })
 
   on('command.run', { command: 'music' }, async ($, e) => {
@@ -710,6 +844,9 @@ export const register: Register = on => {
       if (e.text) prompt = e.text
       if (await enabled($)) {
         void (async () => {
+          await markBusy($, true)
+          await lead($)
+          await setStats($, {})
           await steer($, 'focus', 1, 'reading your message')
           await brief($, ABOUT_MUSIC.test(e.text))
         })()
@@ -735,7 +872,12 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => {
     if (e.tool === TOOL || !(await enabled($).catch(() => false))) return next(e)
     epoch++
-    // Work again after a wind-down (a slash command mid-turn ends a turn too): move the music back.
+    // Work again after the turn ended (a queued message ends one too): busy again, and leading.
+    if (!busy && !e.agentId) {
+      await markBusy($, true)
+      await lead($)
+    }
+    // Work again after a wind-down: move the music back.
     if ((await read($, player))?.resting) sent = { mood: '', intensity: -1 }
     const tense = (fallback: Move): Move => (trouble ? { mood: 'tension', level: 1, say: fallback.say } : fallback)
     let kind: Kind | null = null
@@ -747,6 +889,7 @@ export const register: Register = on => {
     else if (ASKING.has(e.tool)) void move($, { mood: 'focus', level: 1, say: 'asking you a question' })
     else if (EDITING.has(e.tool)) {
       edits++
+      void setStats($, {})
       const path = String((e as { file_path?: unknown }).file_path ?? '')
       const name = path.split('/').pop()
       if (name && !files.includes(name)) files.push(name)
@@ -777,11 +920,12 @@ export const register: Register = on => {
         // Fixed: the same kind of work that broke now works (or tests pass, which settles everything).
         if (trouble && (kind === 'test' || trouble === work.fail?.say)) trouble = ''
         if (work.ok) {
-          if (work.ok.sting) void call($, '/api/sting', { name: 'done' })
+          if (work.ok.sting && leading) void call($, '/api/sting', { name: 'done' })
           void move($, work.ok)
         }
       }
     }
+    void setStats($, {})
     return ran
   })
 
@@ -790,9 +934,19 @@ export const register: Register = on => {
     if (!e.agentId && (await enabled($))) {
       const mine = ++epoch
       void (async () => {
+        await markBusy($, false)
         await $.clock.sleep(SETTLE_MS)
         // Work carried on (another turn, a tool call): not waiting after all.
         if (epoch !== mine) return
+        // Another session still works: the music goes on for it, and it takes the lead.
+        const others = await othersBusy($)
+        if (others.length) {
+          leading = false
+          await $.store.set('lead', others[0]).catch(() => undefined)
+          await setStats($, { others: others.length })
+          await update($, doing, () => (e.reason === 'aborted' ? 'stopped' : 'waiting for you'))
+          return
+        }
         const s = await read($, player)
         if (!s || !s.playing) return
         sent = { mood: '', intensity: -1 }
@@ -844,13 +998,24 @@ export const register: Register = on => {
       ? `♪ ${title} · ${s.resting ? (what === 'error' || what === 'stopped' ? activity(what) : 'winding down') : what ? activity(what) : s.song?.style ?? ''}`
       : `♪ ${title} · paused`
 
+    // The stats show while the pointer is over the row.
+    const lines = statLines(s, what, await read($, stats))
     return (
-      <Box flexDirection="row" gap={1} alignItems="center">
-        <Text dimColor>{line}</Text>
-        <Button key="band-toggle" label={s.playing ? 'Pause' : 'Play'} onPress={() => (s.playing ? pause($) : play($))} />
-        <Button key="band-next" label="Next" dimColor onPress={() => nextSong($)} />
-        <Button key="band-save" label={s.saved ? 'Saved ↗' : 'Save'} dimColor onPress={() => (s.saved ? reveal($, s.saved) : save($))} />
-        <Button key="band-off" label="✕" dimColor onPress={() => turnOff($)} />
+      <Box key="band" flexDirection="column">
+        <Box flexDirection="column" display="none" hover={{ display: 'flex' }}>
+          {lines.map((text, i) => (
+            <Text key={`band-stat-${i}`} dimColor>
+              {text}
+            </Text>
+          ))}
+        </Box>
+        <Box flexDirection="row" gap={1} alignItems="center">
+          <Text dimColor>{line}</Text>
+          <Button key="band-toggle" label={s.playing ? 'Pause' : 'Play'} onPress={() => (s.playing ? pause($) : play($))} />
+          <Button key="band-next" label="Next" dimColor onPress={() => nextSong($)} />
+          <Button key="band-save" label={s.saved ? 'Saved ↗' : 'Save'} dimColor onPress={() => (s.saved ? reveal($, s.saved) : save($))} />
+          <Button key="band-off" label="✕" dimColor onPress={() => turnOff($)} />
+        </Box>
       </Box>
     )
   })
@@ -879,21 +1044,21 @@ export const register: Register = on => {
       )
     }
 
-    const status = !playing
-      ? 'paused'
-      : s.resting
-        ? 'winding down until your next message'
-        : what
-          ? activity(what)
-          : s.mood
-
     return (
       <Box flexDirection="column" gap={1} padding={1}>
         <Box flexDirection="column">
           <Text bold>{`♪ ${s.song?.title ?? ''}`}</Text>
           <Text dimColor>{`${s.song?.style ?? ''} · ${s.song?.summary ?? ''}`}</Text>
-          <Text dimColor>{status}</Text>
           {s.next ? <Text dimColor>{`Writing the next song: ${s.next}`}</Text> : null}
+        </Box>
+
+        <Box flexDirection="column">
+          <Text bold>Now</Text>
+          {statLines(s, what, await read($, stats)).map((text, i) => (
+            <Text key={`stat-${i}`} dimColor>
+              {text}
+            </Text>
+          ))}
         </Box>
 
         <Box flexDirection="row" gap={1} flexWrap="wrap">

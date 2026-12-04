@@ -23,7 +23,12 @@ machine. A fun extra: it is off until you start it, and one button turns it off 
   goes and nothing more is sent anywhere. `/music` turns it on again.
 
 A row above the prompt shows the song and what Claude is doing, with **Pause**, **Next**, **Save**
-and **✕** (turn it off).
+and **✕** (turn it off). Hover over it for the details, which the pane always shows: what Claude
+is doing (edits so far, failed test runs in a row), the mood and its intensity, why the music
+sounds that way ("tense while the tests run, tenser for each failed run"), and why this song was
+picked.
+
+`/music` works while Claude works: it takes effect at once, and Claude carries on.
 
 ## What you hear
 
@@ -104,7 +109,11 @@ Unlike the salt-lang plugin, this one runs code inside Claude Code: a hooks modu
 The music runs in a separate program, `salt-lang mood`, which answers on http://127.0.0.1:7879
 (open it in a browser for the same buttons). It keeps playing while Claude Code reloads and stops
 by itself 90 seconds after the last session stops asking for it. If music was on when you left,
-it starts again in your next session. The mod talks only to salt's mood player: if another
+it starts again in your next session.
+
+Several sessions share the one player. The music follows the session that started work last;
+when it finishes while another session still works, the music carries on for that one instead of
+winding down. The mod talks only to salt's mood player: if another
 program answers on that port, it says so and starts nothing.
 
 Your own song works too: any salt song whose sections are `focus`, `work` and `tension` (8 bars or

@@ -28,6 +28,20 @@ export type Link = {
   message: string
 }
 
+/** What the band and pane show about why the music sounds as it does. */
+export type Stats = {
+  /** Edits this turn, and test runs failed in a row. */
+  edits: number
+  failures: number
+  /** What is broken right now (tests failing, a merge conflict), or empty. */
+  trouble: string
+  /** Why the playing song was picked, in a few words. */
+  picked: string
+  /** Whether this session leads the music; others: how many other sessions are working now. */
+  leading: boolean
+  others: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'salt-music': {
@@ -35,6 +49,7 @@ declare module 'claude-code' {
       link: Shaped<Link>
       /** What Claude is doing, in a few words, for the band. */
       doing: Shaped<string>
+      stats: Shaped<Stats>
     }
   }
 }
