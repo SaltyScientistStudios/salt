@@ -920,12 +920,12 @@ fn make_voice(rng: &mut Rng, g: &'static Genre, brief: &Brief, energy: f64, brig
         comp,
         swing: g.swing.or(fam.swing).unwrap_or(0.5),
         kit,
-        focus_rhythm: rng.pick(fam.comp_focus),
+        focus_rhythm: rng.pick::<Cell>(fam.comp_focus),
         work_rhythm,
-        arp_focus: rng.pick(arps),
-        arp_work: rng.pick(arps),
-        focus_bass: rng.pick(fam.bass_focus),
-        work_bass: by_energy(rng, g.bass_work.unwrap_or(fam.bass_work), energy),
+        arp_focus: rng.pick::<&[usize]>(arps),
+        arp_work: rng.pick::<&[usize]>(arps),
+        focus_bass: rng.pick::<Bass>(fam.bass_focus),
+        work_bass: by_energy::<Bass>(rng, g.bass_work.unwrap_or(fam.bass_work), energy),
         groove,
         fx_keys,
         fx_pad: chain(fx.pad, rng),
@@ -1185,7 +1185,7 @@ pub fn compose(brief: &Brief, seed: u64) -> Song {
     if vt.swing != vf.swing {
         s.push_str(&format!("  swing {}\n", vt.swing));
     }
-    let ost: Bass = rng.pick(&[
+    let ost: Bass = rng.pick::<Bass>(&[
         &[(1, 'r'), (1, 'r'), (1, 'o'), (1, 'r'), (1, 'f'), (1, 'r'), (1, 'o'), (1, 'r')][..],
         &[(1, 'r'), (1, 'o'), (1, 'r'), (1, 'o'), (1, 'r'), (1, 'o'), (1, 'f'), (1, 'o')],
         &[(1, 'r'), (1, 'r'), (1, 'f'), (1, 'r'), (1, 'r'), (1, 'r'), (1, 'o'), (1, 'f')],
@@ -1203,7 +1203,7 @@ pub fn compose(brief: &Brief, seed: u64) -> Song {
             s.push_str(&format!("  {} {}volume {:.2} {}\n", d, layer, 0.6 * tdrums, drum(pattern, fill)));
         }
     }
-    s.push_str(&format!("  faststrings layer 1 volume 0.35 p {}\n", comp(&key, &tchords, 55, Comp::Arp, &[], rng.pick(genres_arps()))));
+    s.push_str(&format!("  faststrings layer 1 volume 0.35 p {}\n", comp(&key, &tchords, 55, Comp::Arp, &[], rng.pick::<&[usize]>(genres_arps()))));
     let mut timp = Line::new();
     for c in &tchords {
         timp.note(&key, 8, &[40 + (c.root - 40).rem_euclid(12)]);

@@ -845,7 +845,7 @@ swap in better instruments, name the parts and phrases, and check it with check_
     ))
 }
 
-/// Writes a song to the new .slt file `path` names, if it names one: "Wrote <path>. ".
+/// Writes a song to the new .slt file `path` names, if it names one: "Wrote `path`. ".
 fn write_new_song(args: &Value, source: &str) -> Result<String, String> {
     let Some(p) = args.get("path").and_then(|v| v.as_str()) else {
         return Ok(String::new());

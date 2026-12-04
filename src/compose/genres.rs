@@ -1186,6 +1186,13 @@ const GARAGE_FX: Fx = Fx {
     hat: &["crush 0.15"],
 };
 
+// Groove sets picked from the families' (named, so older compilers keep them static).
+const POP_HALFTIME_HOUSE: &[Groove] = &[G_POP[1], G_HALFTIME[1], G_HOUSE[0]];
+const JAZZ_THIRD: &[Groove] = &[G_JAZZ[2]];
+const STOMP_FOLK: &[Groove] = &[G_STOMP[0], G_FOLK[0]];
+const FOLK_FIRST: &[Groove] = &[G_FOLK[0]];
+const ORCH_FIRST: &[Groove] = &[G_ORCH[0]];
+
 /// Every genre, family by family, neighbours next to each other.
 pub static GENRES: &[Genre] = &[
     // ---- rock ----
@@ -1432,7 +1439,7 @@ pub static GENRES: &[Genre] = &[
         energy: (0.5, 1.0),
         kit: Some(Some("TR-808")),
         basses: Some(&["boom808", "synthbass"]),
-        grooves: Some(&[G_POP[1], G_HALFTIME[1], G_HOUSE[0]]),
+        grooves: Some(POP_HALFTIME_HOUSE),
         near: &["trap"],
         ..G
     },
@@ -1831,7 +1838,7 @@ pub static GENRES: &[Genre] = &[
         energy: (0.6, 1.0),
         keys: Some(&["piano"]),
         leads: Some(&["altosax", "trumpet", "tenorsax"]),
-        grooves: Some(&[G_JAZZ[2]]),
+        grooves: Some(JAZZ_THIRD),
         ..G
     },
     Genre {
@@ -2055,7 +2062,7 @@ pub static GENRES: &[Genre] = &[
         keys: Some(&["steelgtr", "banjo", "ukulele"]),
         leads: Some(&["glock", "oohs", "whistle"]),
         pads: Some(&["oohs", "strings"]),
-        grooves: Some(&[G_STOMP[0], G_FOLK[0]]),
+        grooves: Some(STOMP_FOLK),
         near: &["indie rock"],
         ..G
     },
@@ -2067,7 +2074,7 @@ pub static GENRES: &[Genre] = &[
         energy: (0.0, 0.6),
         keys: Some(&["piano", "steelgtr"]),
         leads: Some(&["oohs", "cello", "flute"]),
-        grooves: Some(&[G_FOLK[0]]),
+        grooves: Some(FOLK_FIRST),
         near: &["romantic"],
         ..G
     },
@@ -2133,7 +2140,7 @@ pub static GENRES: &[Genre] = &[
         pads: Some(&["strings", "choir"]),
         leads: Some(&["choir", "violin"]),
         kit: Some(Some("Orchestra Kit")),
-        grooves: Some(&[G_ORCH[0]]),
+        grooves: Some(ORCH_FIRST),
         near: &["power metal"],
         ..G
     },
@@ -2145,7 +2152,7 @@ pub static GENRES: &[Genre] = &[
         kit: Some(Some("Orchestra Kit")),
         keys: Some(&["harp", "piano"]),
         leads: Some(&["flute", "oboe", "clarinet", "horns"]),
-        grooves: Some(&[G_ORCH[0]]),
+        grooves: Some(ORCH_FIRST),
         focus_groove: Some(F_NONE),
         near: &["trance", "power metal"],
         ..G
