@@ -1,6 +1,6 @@
 # Privacy policy
 
-Last updated: 2 December 2026
+Last updated: 4 December 2026
 
 salt (the `salt-lang` program, its MCP server, the Rust crate and the Claude Code plugin) is
 made by Salty Scientist Studios, a trade name of Scientific Insights in the Netherlands.
@@ -17,8 +17,20 @@ you, your machine or your songs to us or to anyone else.
 - `play_song` and `salt-lang live` start a small web page for the live player at
   `http://127.0.0.1:7878` (or the next free port). It listens on this computer only, and it
   refuses requests from other websites.
+- `salt-lang mood` listens on `http://127.0.0.1:7879`, on this computer only, and refuses
+  requests from other websites. Saving a song writes it to `~/Music/salt`.
 - It plays audio through your sound card.
 - It remembers which sample libraries you chose in `~/.config/salt/config.json`.
+
+## The salt-music plugin for Claude Code
+
+To pick songs that fit the work, the plugin now and then (at most every five minutes, and when
+you talk about music) asks a small Claude model for a song brief, through Claude Code's own
+connection to Anthropic, like any other request in your session. It sends the music style you
+asked for, the first 300 characters of your latest message, the names (not the contents) of
+files Claude edited, the first line of commands it ran, whether tests fail, and the titles of
+recent songs; when Claude finishes, the first 400 characters of its answer. Nothing goes to Salty
+Scientist Studios. `/music off` stops it.
 
 ## When salt uses the internet
 

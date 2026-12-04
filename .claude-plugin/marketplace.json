@@ -10,6 +10,11 @@
       "name": "salt-lang",
       "source": "./plugin",
       "description": "Write, hear, check and render music with salt: a skill that teaches Claude the workflow, using the salt-lang program (cargo install salt-lang)."
+    },
+    {
+      "name": "salt-music",
+      "source": "./plugin-music",
+      "description": "Background music by salt that follows what Claude is doing: calm while it reads, a groove while it edits, tension while tests run, quieter while it waits for you. Needs salt-lang 1.4 or later (cargo install salt-lang)."
     }
   ]
 }

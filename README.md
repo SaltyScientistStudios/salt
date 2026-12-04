@@ -50,6 +50,7 @@ seven genres (lo-fi, rock, orchestral, chiptune, trap, funk, jazz); and the whol
 - [Requirements and platforms](#requirements-and-platforms)
 - [Install](#install)
 - [Use it from an AI agent](#use-it-from-an-ai-agent)
+- [Music while you work](#music-while-you-work)
 - [What salt runs and connects to](#what-salt-runs-and-connects-to)
 - [Two ways to play music in a game](#two-ways-to-play-music-in-a-game)
 - [Samples and licensing](#samples-and-licensing)
@@ -79,6 +80,7 @@ seven genres (lo-fi, rock, orchestral, chiptune, trap, funk, jazz); and the whol
   can unpack `.7z` archives (the shippable set). That is bsdtar (libarchive), the `tar` of macOS;
   GNU tar, the usual `tar` on Linux, cannot unpack `.7z`, so put libarchive's `bsdtar` first on your
   PATH as `tar`, or unpack those two archives yourself.
+
 
 ## Install
 
@@ -124,6 +126,7 @@ then add it to your agent:
 
 | Agent | How |
 | --- | --- |
+| Claude Code (music while you work) | `/plugin install salt-music --marketplace SaltyScientistStudios/salt`, then `/music` (needs salt-lang 1.4) |
 | Claude Code (plugin) | `/plugin install salt-lang --marketplace SaltyScientistStudios/salt` (Claude Code 2.1.275 or later). On older versions: `/plugin marketplace add SaltyScientistStudios/salt`, then `/plugin install salt-lang@salt` |
 | Claude Code (MCP only) | `claude mcp add --transport stdio salt --scope user -- salt-lang mcp` |
 | OpenAI Codex | `codex mcp add salt -- salt-lang mcp`, or in `~/.codex/config.toml`: `[mcp_servers.salt]` with `command = "salt-lang"` and `args = ["mcp"]` |
@@ -164,6 +167,18 @@ mcp-name: io.github.SaltyScientistStudios/salt
 
 More in [docs/MCP.md](docs/MCP.md): Codex and Claude Desktop setup, the workflow, and adding your
 own instruments to the catalog.
+
+## Music while you work
+
+`salt-lang mood` plays background music that changes with what you are doing: each song has
+three moods (focus, work, tension), `layer N` parts that come in as the intensity rises, and a
+`done` stinger. It writes a new song every few minutes, in eight styles, with salt's own synth
+patches and effect chains, and moves to it at the end of a section. Anything can steer it over
+HTTP on 127.0.0.1:7879; `/api/save` keeps the playing song as a `.slt` file.
+
+The **salt-music** plugin for Claude Code drives it from Claude's work: calm while Claude reads,
+a groove while it edits, tension while tests run, a stinger when it is done, then quieter until
+you type again. `/music lofi and chill` to start; see [plugin-music/README.md](plugin-music/README.md).
 
 ## What salt runs and connects to
 
