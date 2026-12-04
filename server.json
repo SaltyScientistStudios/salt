@@ -3,13 +3,13 @@
   "name": "io.github.SaltyScientistStudios/salt",
   "title": "Salt",
   "description": "AI-friendly music language and audio engine: write, hear, check and render game music.",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "repository": { "url": "https://github.com/SaltyScientistStudios/salt", "source": "github" },
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "salt-lang",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "transport": { "type": "stdio" },
       "packageArguments": [{ "type": "positional", "value": "mcp" }]
     }
