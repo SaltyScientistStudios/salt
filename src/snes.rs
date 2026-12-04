@@ -58,25 +58,46 @@ const CACHE_BYTES: usize = 256 << 20;
 impl Cache {
     /// [`process`], or what it gave for the same note earlier in this render.
     pub fn process(&mut self, input: &[f32], sample_rate: u32, amount: f32) -> std::sync::Arc<Vec<f32>> {
-        use std::hash::{Hash, Hasher};
-        let hash = |seed: u8| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            seed.hash(&mut h);
-            for s in input {
-                s.to_bits().hash(&mut h);
-            }
-            h.finish()
-        };
-        let key = (input.len(), sample_rate, amount.to_bits(), hash(0), hash(1));
+        let key = Self::key(input, sample_rate, amount);
         if let Some(out) = self.done.get(&key) {
             return out.clone();
         }
         let out = std::sync::Arc::new(process(input, sample_rate, amount));
-        if self.bytes + out.len() * 4 <= CACHE_BYTES {
+        self.keep(key, &out);
+        out
+    }
+
+    /// [`Cache::process`] on a cache shared by threads (the chip runs outside the lock; two
+    /// threads on the same note make the same result).
+    pub fn process_shared(cache: &std::sync::Mutex<Cache>, input: &[f32], sample_rate: u32, amount: f32) -> std::sync::Arc<Vec<f32>> {
+        let lock = || cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Self::key(input, sample_rate, amount);
+        if let Some(out) = lock().done.get(&key) {
+            return out.clone();
+        }
+        let out = std::sync::Arc::new(process(input, sample_rate, amount));
+        lock().keep(key, &out);
+        out
+    }
+
+    fn key(input: &[f32], sample_rate: u32, amount: f32) -> (usize, u32, u32, u64, u64) {
+        use std::hash::{Hash, Hasher};
+        // The samples' bytes in one go (a write per sample costs several times more).
+        let bytes: Vec<u8> = input.iter().flat_map(|s| s.to_bits().to_le_bytes()).collect();
+        let hash = |seed: u8| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            seed.hash(&mut h);
+            h.write(&bytes);
+            h.finish()
+        };
+        (input.len(), sample_rate, amount.to_bits(), hash(0), hash(1))
+    }
+
+    fn keep(&mut self, key: (usize, u32, u32, u64, u64), out: &std::sync::Arc<Vec<f32>>) {
+        if self.bytes + out.len() * 4 <= CACHE_BYTES && !self.done.contains_key(&key) {
             self.bytes += out.len() * 4;
             self.done.insert(key, out.clone());
         }
-        out
     }
 }
 

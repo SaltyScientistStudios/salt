@@ -1242,9 +1242,7 @@ pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result
         let spec = hound::WavSpec { channels: 1, sample_rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
         crate::music::save_file(&path, true, |file| {
             let mut writer = hound::WavWriter::new(file, spec).map_err(std::io::Error::other)?;
-            for s in audio.iter() {
-                writer.write_sample(*s).map_err(std::io::Error::other)?;
-            }
+            crate::music::write_i16(&mut writer, audio.iter().copied(), audio.len())?;
             writer.finalize().map_err(std::io::Error::other)
         })?;
         written.push(path);

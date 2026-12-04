@@ -473,6 +473,11 @@ impl SamplerRef {
         // A sample tuned +12 cents with `tune -12` must be asked for a slightly lower pitch.
         self.0.render(frequency * 2f64.powf(self.1 / 1200.0), seconds, volume, velocity, envelope, sample_rate)
     }
+
+    /// [`Sampler::read`], retuned the same way.
+    pub fn read(&self, frequency: f64, seconds: f64, velocity: u8, envelope: Envelope) -> Reading<'_> {
+        self.0.read(frequency * 2f64.powf(self.1 / 1200.0), seconds, velocity, envelope)
+    }
 }
 
 impl PartialEq for SamplerRef {
@@ -619,13 +624,19 @@ impl Sampler {
 
     /// Render a note held for `seconds` at `frequency`, from the layer for `velocity`.
     pub fn render(&self, frequency: f64, seconds: f64, volume: f32, velocity: u8, envelope: Envelope, sample_rate: u32) -> Vec<f32> {
+        self.read(frequency, seconds, velocity, envelope).play(volume, sample_rate)
+    }
+
+    /// The first half of [`Sampler::render`]: choose the zone and read as much of its
+    /// recording as the note needs (loading it if need be). [`Reading::play`] makes the note
+    /// from that, and can run on any thread.
+    pub fn read(&self, frequency: f64, seconds: f64, velocity: u8, envelope: Envelope) -> Reading<'_> {
         let midi = 69.0 + 12.0 * (frequency / 440.0).log2();
         let zone = self.zone_at(midi.round() as i32, velocity);
         // Never more than a keyboard and a half away (a damaged instrument file can claim a
         // root or tuning far beyond any key, which would read the sample impossibly fast).
         let semitones = if zone.pitched { (midi - zone.root as f64 - zone.fine_cents / 100.0).clamp(-MAX_SHIFT, MAX_SHIFT) } else { 0.0 };
         let semitones = if semitones.is_nan() { 0.0 } else { semitones };
-        let sr = sample_rate as f64;
         // The library's own release (string sections ring on for most of a second);
         // otherwise a short one, longer for sustaining (looped) sounds.
         let release = if !zone.pitched {
@@ -648,6 +659,28 @@ impl Sampler {
                 (audio, rate) = zone.data.get((loop_end + 16) as f64 / rate as f64);
             }
         }
+        Reading { zone, audio, rate, seconds, release, attack_time, total, ratio, skip }
+    }
+}
+
+/// A note's zone and as much of its recording as it plays (see [`Sampler::read`]).
+pub struct Reading<'a> {
+    zone: &'a Zone,
+    audio: Arc<Vec<i16>>,
+    rate: u32,
+    seconds: f64,
+    release: f64,
+    attack_time: f64,
+    total: f64,
+    ratio: f64,
+    skip: f64,
+}
+
+impl Reading<'_> {
+    /// The note at `volume`, at `sample_rate`.
+    pub fn play(&self, volume: f32, sample_rate: u32) -> Vec<f32> {
+        let Reading { zone, ref audio, rate, seconds, release, attack_time, total, ratio, skip } = *self;
+        let sr = sample_rate as f64;
         let step = ratio * rate as f64 / sample_rate as f64;
         // A hit never loops (it would ring for ever).
         // A loop ending at or a few frames past the end of the audio (a compressed sample
@@ -699,7 +732,9 @@ impl Sampler {
         }
         out
     }
+}
 
+impl Sampler {
     /// A one-shot copy of the zone at `key` (for drums), at its own sample rate.
     pub fn one_shot(&self, key: i32) -> Option<(Vec<f32>, u32)> {
         let zone = self.zone_exact(key)?;

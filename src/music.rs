@@ -1465,8 +1465,17 @@ impl MusicEngine {
             }
         };
         let mut line_buffers: HashMap<usize, Vec<f32>> = HashMap::new();
-        let mut chip = crate::snes::Cache::default();
-        for item in &played {
+        let chip = std::sync::Mutex::new(crate::snes::Cache::default());
+        // The voices of the next few notes, made side by side: played[ahead_from..]'s.
+        // Everything is still mixed in order, so the sums are the same as one at a time.
+        let (mut ahead, mut ahead_from): (Vec<Option<Arc<Vec<f32>>>>, usize) = (Vec::new(), 0);
+        for (position, item) in played.iter().enumerate() {
+            if position >= ahead_from + ahead.len() {
+                let note_clock = Clock::now();
+                ahead = voices_ahead(&played[position..], sample_rate, &chip);
+                ahead_from = position;
+                note_time += note_clock.elapsed();
+            }
             match item {
                 Played::Hit { at, sound, gain, left, right, .. } => {
                     let drum_clock = Clock::now();
@@ -1488,20 +1497,11 @@ impl MusicEngine {
                     }
                     drum_time += drum_clock.elapsed();
                 }
-                Played::Note { at, held, offset, note, glide, swell, line, left, right, .. } => {
-                    if note.volume == 0.0 {
-                        // Silent (a part muted to measure the others): nothing to render.
-                        continue;
-                    }
+                Played::Note { at, line, left, right, .. } => {
+                    // None: silent (a part muted to measure the others), nothing to mix.
+                    let Some(voice) = ahead[position - ahead_from].take() else { continue };
+                    let voice: &[f32] = &voice;
                     let note_clock = Clock::now();
-                    let dry = render_played_note_dry(note, *held, *offset, glide, *swell, sample_rate);
-                    let chipped;
-                    let voice: &[f32] = if note.snes > 0.0 {
-                        chipped = chip.process(&dry, sample_rate, note.snes);
-                        &chipped
-                    } else {
-                        &dry
-                    };
                     match line {
                         Some((id, line_start)) => {
                             let line_start = (line_start * sr).round() as usize;
@@ -1829,17 +1829,35 @@ pub fn write_wav(song: &RenderedSong, path: &std::path::Path) -> Result<(), Stri
         let mut writer = hound::WavWriter::new(file, spec).map_err(std::io::Error::other)?;
         let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         if stereo {
-            for (l, r) in song.left.iter().zip(song.right.iter()) {
-                writer.write_sample(to_i16(*l)).map_err(std::io::Error::other)?;
-                writer.write_sample(to_i16(*r)).map_err(std::io::Error::other)?;
-            }
+            let samples = song.left.iter().zip(song.right.iter()).flat_map(|(l, r)| [to_i16(*l), to_i16(*r)]);
+            write_i16(&mut writer, samples, song.left.len().min(song.right.len()) * 2)?;
         } else {
-            for s in &song.mono() {
-                writer.write_sample(to_i16(*s)).map_err(std::io::Error::other)?;
-            }
+            let mono = song.mono();
+            write_i16(&mut writer, mono.iter().map(|s| to_i16(*s)), mono.len())?;
         }
         writer.finalize().map_err(std::io::Error::other)
     })
+}
+
+/// Write `count` 16-bit samples a stretch at a time (a call per sample costs more than the
+/// rest of writing the file); the bytes are the same.
+pub(crate) fn write_i16<W: std::io::Write + std::io::Seek>(
+    writer: &mut hound::WavWriter<W>,
+    mut samples: impl Iterator<Item = i16>,
+    count: usize,
+) -> std::io::Result<()> {
+    const STRETCH: usize = 1 << 16;
+    let mut left = count;
+    while left > 0 {
+        let n = left.min(STRETCH);
+        let mut stretch = writer.get_i16_writer(n as u32);
+        for s in samples.by_ref().take(n) {
+            stretch.write_sample(s);
+        }
+        stretch.flush().map_err(std::io::Error::other)?;
+        left -= n;
+    }
+    Ok(())
 }
 
 /// Write a file salt was asked to write, never through a symbolic link: a link named
@@ -2090,6 +2108,91 @@ pub fn render_played_note(
     voice
 }
 
+/// The voices (through the SNES chip where a line asks for it) of the next few notes in
+/// `items`, rendered side by side: one for each item up to the last of those notes (`None`
+/// for drum hits, line ends and silent notes; never empty). Sampled notes' recordings are read first, one
+/// after the other in the order they play: they load as they are first needed, and the order
+/// they are asked for decides how much is read. One note at a time in a browser, which has no
+/// threads here. Each voice comes out the same as made on its own.
+fn voices_ahead<'a>(items: &'a [Played], sample_rate: u32, chip: &std::sync::Mutex<crate::snes::Cache>) -> Vec<Option<Arc<Vec<f32>>>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    #[cfg(target_arch = "wasm32")]
+    let threads = 1;
+    // A few notes per thread, so few voices are held at once.
+    let (mut covered, mut jobs) = (0, Vec::new());
+    for (i, item) in items.iter().enumerate() {
+        if jobs.len() == threads * 4 {
+            break;
+        }
+        covered = i + 1;
+        if matches!(item, Played::Note { note, .. } if note.volume != 0.0) {
+            jobs.push(i);
+        }
+    }
+    let render = |i: usize, reading: Option<crate::sampler::Reading<'a>>| match &items[i] {
+        Played::Note { held, offset, note, glide, swell, .. } => {
+            render_played_note_read(note, *held, *offset, glide, *swell, sample_rate, reading)
+        }
+        _ => Vec::new(),
+    };
+    // (item, what was read for it)
+    let jobs: Vec<(usize, std::sync::Mutex<Option<crate::sampler::Reading<'a>>>)> = jobs
+        .into_iter()
+        .map(|i| {
+            let reading = match &items[i] {
+                Played::Note { held, offset, note, glide, .. } => read_played_note(note, *held, *offset, glide),
+                _ => None,
+            };
+            (i, std::sync::Mutex::new(reading))
+        })
+        .collect();
+    let finish = |(i, reading): &(usize, std::sync::Mutex<Option<crate::sampler::Reading<'a>>>)| {
+        let reading = reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let dry = render(*i, reading);
+        let voice = match &items[*i] {
+            Played::Note { note, .. } if note.snes > 0.0 => crate::snes::Cache::process_shared(chip, &dry, sample_rate, note.snes),
+            _ => Arc::new(dry),
+        };
+        (*i, voice)
+    };
+    let mut voices: Vec<Option<Arc<Vec<f32>>>> = vec![None; covered];
+    let done: Vec<(usize, Arc<Vec<f32>>)> =
+        if threads < 2 || jobs.len() < 2 { jobs.iter().map(finish).collect() } else { side_by_side_pull(&jobs, threads, &finish) };
+    for (i, voice) in done {
+        voices[i] = Some(voice);
+    }
+    voices
+}
+
+/// `work` on every item, on up to `threads` threads that each take the next item left (the
+/// results in no particular order).
+#[cfg(not(target_arch = "wasm32"))]
+fn side_by_side_pull<T: Sync, R: Send>(items: &[T], threads: usize, work: &(impl Fn(&T) -> R + Sync)) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let pull = || {
+        let mut done = Vec::new();
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            done.push(work(item));
+        }
+        done
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..threads.min(items.len())).map(|_| scope.spawn(pull)).collect();
+        let mut done = pull();
+        for helper in helpers {
+            done.extend(helper.join().expect("a render thread failed"));
+        }
+        done
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn side_by_side_pull<T: Sync, R: Send>(items: &[T], _threads: usize, work: &(impl Fn(&T) -> R + Sync)) -> Vec<R> {
+    items.iter().map(work).collect()
+}
+
 /// [`render_played_note`] before the SNES chip (`snes N`), for callers that run the chip
 /// themselves (through a [`crate::snes::Cache`]).
 fn render_played_note_dry(
@@ -2099,6 +2202,29 @@ fn render_played_note_dry(
     glide: &[(f64, f64)],
     swell: Option<(f32, f32)>,
     sample_rate: u32,
+) -> Vec<f32> {
+    render_played_note_read(note, held, offset, glide, swell, sample_rate, None)
+}
+
+/// What [`render_played_note_dry`] reads from a sampled note's recording (None for a synth
+/// voice). Reading loads the recording as far as the note needs, so notes are read in the
+/// order they play; the rest of the note can then be made on any thread.
+fn read_played_note<'a>(note: &'a NoteEvent, held: f64, offset: f64, glide: &[(f64, f64)]) -> Option<crate::sampler::Reading<'a>> {
+    let sampler = note.sampler.as_ref()?;
+    let held = if glide.is_empty() { held } else { glide_source_held(note, held, glide) };
+    let envelope = crate::sampler::Envelope { attack: note.attack.map(f64::from), release: note.release.map(f64::from), offset };
+    Some(sampler.read(note.frequency, held, note.velocity.round().clamp(1.0, 127.0) as u8, envelope))
+}
+
+/// [`render_played_note_dry`], from what [`read_played_note`] read (or reading it now).
+fn render_played_note_read(
+    note: &NoteEvent,
+    held: f64,
+    offset: f64,
+    glide: &[(f64, f64)],
+    swell: Option<(f32, f32)>,
+    sample_rate: u32,
+    reading: Option<crate::sampler::Reading>,
 ) -> Vec<f32> {
     let sr = sample_rate as f64;
     let mut voice = match (&note.synth, &note.sampler) {
@@ -2116,8 +2242,8 @@ fn render_played_note_dry(
             };
             crate::synth::render(patch, &played, sample_rate)
         }
-        _ if glide.is_empty() => render_any_from(note, note.frequency, held, offset, sample_rate),
-        _ => render_gliding_from(note, held, glide, offset, sample_rate),
+        _ if glide.is_empty() => render_any_from(note, note.frequency, held, offset, sample_rate, reading),
+        _ => render_gliding_from(note, held, glide, offset, sample_rate, reading),
     };
     if let Some((from, to)) = swell {
         let samples = (held * sr).max(1.0);
@@ -2131,12 +2257,21 @@ fn render_played_note_dry(
 
 /// Render one note at `frequency`, from a sampler or a synth voice, skipping
 /// `offset` seconds of a sampled note's start.
-fn render_any_from(note: &NoteEvent, frequency: f64, held: f64, offset: f64, sample_rate: u32) -> Vec<f32> {
+/// A sampled note plays from `reading` when given (what [`read_played_note`] read for it).
+fn render_any_from(
+    note: &NoteEvent,
+    frequency: f64,
+    held: f64,
+    offset: f64,
+    sample_rate: u32,
+    reading: Option<crate::sampler::Reading>,
+) -> Vec<f32> {
     match &note.sampler {
         Some(sampler) => {
             let gain = velocity_gain(note.velocity, sampler.0.has_layers());
             let envelope = crate::sampler::Envelope { attack: note.attack.map(f64::from), release: note.release.map(f64::from), offset };
-            sampler.render(frequency, held, note.volume * gain, note.velocity.round().clamp(1.0, 127.0) as u8, envelope, sample_rate)
+            let reading = reading.unwrap_or_else(|| sampler.read(frequency, held, note.velocity.round().clamp(1.0, 127.0) as u8, envelope));
+            reading.play(note.volume * gain, sample_rate)
         }
         None => match &note.synth {
             Some(patch) => {
@@ -2188,19 +2323,18 @@ pub(crate) fn glide_ratio(t: f64, start_frequency: f64, points: &[(f64, f64)]) -
 /// Render a note that slides through `points` (seconds, frequency): render it
 /// steady at its first pitch, then read that back at a smoothly changing speed.
 /// Works the same for every voice: synths, plucked strings and samples.
-fn render_gliding_from(note: &NoteEvent, held: f64, points: &[(f64, f64)], offset: f64, sample_rate: u32) -> Vec<f32> {
+fn render_gliding_from(
+    note: &NoteEvent,
+    held: f64,
+    points: &[(f64, f64)],
+    offset: f64,
+    sample_rate: u32,
+    reading: Option<crate::sampler::Reading>,
+) -> Vec<f32> {
     let sr = sample_rate as f64;
     let ratio = |t: f64| glide_ratio(t.min(held), note.frequency, points);
-    // How much of the steady note the slide uses up while the key is held, so
-    // the release still comes when the last note ends.
-    let step: f64 = 0.001;
-    let mut source_held = 0.0;
-    let mut t = 0.0;
-    while t < held {
-        source_held += ratio(t) * step.min(held - t);
-        t += step;
-    }
-    let source = render_any_from(note, note.frequency, source_held, offset, sample_rate);
+    let source_held = glide_source_held(note, held, points);
+    let source = render_any_from(note, note.frequency, source_held, offset, sample_rate, reading);
     let mut out = Vec::with_capacity(source.len());
     let mut position = 0.0f64;
     let mut i = 0usize;
@@ -2212,6 +2346,20 @@ fn render_gliding_from(note: &NoteEvent, held: f64, points: &[(f64, f64)], offse
         position += ratio(i as f64 / sr);
     }
     out
+}
+
+/// How much of the steady note a slide uses up while the key is held, so the release
+/// still comes when the last note ends (see [`render_gliding_from`]).
+fn glide_source_held(note: &NoteEvent, held: f64, points: &[(f64, f64)]) -> f64 {
+    let ratio = |t: f64| glide_ratio(t.min(held), note.frequency, points);
+    let step: f64 = 0.001;
+    let mut source_held = 0.0;
+    let mut t = 0.0;
+    while t < held {
+        source_held += ratio(t) * step.min(held - t);
+        t += step;
+    }
+    source_held
 }
 
 /// Render one note: `seconds` is how long the key is held.
@@ -2360,7 +2508,9 @@ pub fn render_note(note: &NoteEvent, seconds: f64, sample_rate: u32) -> Vec<f32>
             Wave::Lead => 0.0018 * ((t - 0.3) / 0.4).clamp(0.0, 1.0),
             _ => 0.0,
         };
-        let instantaneous = f * (1.0 + vibrato_depth * (2.0 * PI * 5.0 * t).sin());
+        // No vibrato (most voices, and every voice's first moments): the wobble term
+        // is 0 * sin(..) = 0, so leave the sine out (same frequency, bit for bit).
+        let instantaneous = if vibrato_depth == 0.0 { f } else { f * (1.0 + vibrato_depth * (2.0 * PI * 5.0 * t).sin()) };
         if i > 0 {
             phase += 2.0 * PI * instantaneous / sr;
         }

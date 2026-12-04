@@ -215,6 +215,8 @@ struct Convolver {
     window: Vec<f64>,
     scratch: Vec<(f64, f64)>,
     sum: (Vec<(f64, f64)>, Vec<(f64, f64)>),
+    /// The FFT's twiddle factors, both ways (the same every block).
+    twiddles: (crate::reverb::Twiddles, crate::reverb::Twiddles),
 }
 
 impl Convolver {
@@ -237,6 +239,7 @@ impl Convolver {
             window: vec![0.0; size],
             scratch: vec![(0.0, 0.0); size],
             sum: (vec![(0.0, 0.0); BLOCK + 1], vec![(0.0, 0.0); BLOCK + 1]),
+            twiddles: (crate::reverb::Twiddles::new(size, false), crate::reverb::Twiddles::new(size, true)),
         }
     }
 
@@ -250,26 +253,25 @@ impl Convolver {
         for (s, w) in self.scratch.iter_mut().zip(&self.window) {
             *s = (*w, 0.0);
         }
-        crate::reverb::fft(&mut self.scratch, false);
+        crate::reverb::fft_with(&mut self.scratch, &self.twiddles.0);
         self.position = (self.position + 1) % self.history.len();
         self.history[self.position].copy_from_slice(&self.scratch[..=BLOCK]);
 
         let count = self.parts.len();
-        for (l, r) in self.sum.0.iter_mut().zip(self.sum.1.iter_mut()) {
+        let (sum_l, sum_r) = (&mut self.sum.0, &mut self.sum.1);
+        for (l, r) in sum_l.iter_mut().zip(sum_r.iter_mut()) {
             *l = (0.0, 0.0);
             *r = (0.0, 0.0);
         }
         for p in 0..count {
             let x = &self.history[(self.position + count - p) % count];
             let (hl, hr) = &self.parts[p];
-            for k in 0..=BLOCK {
-                let (a, b) = x[k];
-                let (c, d) = hl[k];
-                self.sum.0[k].0 += a * c - b * d;
-                self.sum.0[k].1 += a * d + b * c;
-                let (c, d) = hr[k];
-                self.sum.1[k].0 += a * c - b * d;
-                self.sum.1[k].1 += a * d + b * c;
+            // Over slices, so the loop has no bounds checks (the same sums, bin by bin).
+            for ((((l, r), &(a, b)), &(c, d)), &(e, f)) in sum_l.iter_mut().zip(sum_r.iter_mut()).zip(x).zip(hl).zip(hr) {
+                l.0 += a * c - b * d;
+                l.1 += a * d + b * c;
+                r.0 += a * e - b * f;
+                r.1 += a * f + b * e;
             }
         }
         for (sum, out) in [(&self.sum.0, left), (&self.sum.1, right)] {
@@ -278,7 +280,7 @@ impl Convolver {
             for (k, s) in sum.iter().enumerate().take(BLOCK).skip(1) {
                 self.scratch[size - k] = (s.0, -s.1);
             }
-            crate::reverb::fft(&mut self.scratch, true);
+            crate::reverb::fft_with(&mut self.scratch, &self.twiddles.1);
             for (o, y) in out.iter_mut().zip(&self.scratch[BLOCK..]) {
                 *o += wet * y.0 as f32;
             }

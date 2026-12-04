@@ -204,6 +204,7 @@ fn convolve_add_pair(input: &[f32], spectra: &(Spectrum, Spectrum), left: &mut [
     let (hl, hr) = (&spectra.0, &spectra.1);
     let size = hl.len();
     let block = size / 2;
+    let (forward, backward) = (Twiddles::new(size, false), Twiddles::new(size, true));
     // One block: its share of both sides (left in .0, right in .1).
     let one = |start: usize| -> Vec<(f64, f64)> {
         let end = (start + block).min(input.len());
@@ -211,13 +212,13 @@ fn convolve_add_pair(input: &[f32], spectra: &(Spectrum, Spectrum), left: &mut [
         for (i, x) in input[start..end].iter().enumerate() {
             buffer[i].0 = *x as f64;
         }
-        fft(&mut buffer, false);
+        fft_with(&mut buffer, &forward);
         for ((b, l), r) in buffer.iter_mut().zip(hl.iter()).zip(hr.iter()) {
             let yl = (b.0 * l.0 - b.1 * l.1, b.0 * l.1 + b.1 * l.0);
             let yr = (b.0 * r.0 - b.1 * r.1, b.0 * r.1 + b.1 * r.0);
             *b = (yl.0 - yr.1, yl.1 + yr.0);
         }
-        fft(&mut buffer, true);
+        fft_with(&mut buffer, &backward);
         buffer
     };
     let starts: Vec<usize> = (0..input.len()).step_by(block).collect();
@@ -283,7 +284,8 @@ pub fn convolve_add(input: &[f32], ir: &[f32], out: &mut [f32], gain: f32) {
     for (i, h) in ir.iter().enumerate() {
         ir_spectrum[i].0 = *h as f64;
     }
-    fft(&mut ir_spectrum, false);
+    let (forward, backward) = (Twiddles::new(size, false), Twiddles::new(size, true));
+    fft_with(&mut ir_spectrum, &forward);
     let mut buffer = vec![(0.0f64, 0.0f64); size];
     let mut start = 0;
     while start < input.len() {
@@ -294,11 +296,11 @@ pub fn convolve_add(input: &[f32], ir: &[f32], out: &mut [f32], gain: f32) {
         for (i, x) in input[start..end].iter().enumerate() {
             buffer[i].0 = *x as f64;
         }
-        fft(&mut buffer, false);
+        fft_with(&mut buffer, &forward);
         for (b, h) in buffer.iter_mut().zip(ir_spectrum.iter()) {
             *b = (b.0 * h.0 - b.1 * h.1, b.0 * h.1 + b.1 * h.0);
         }
-        fft(&mut buffer, true);
+        fft_with(&mut buffer, &backward);
         for (i, v) in buffer.iter().enumerate() {
             let at = start + i;
             if at >= out.len() {
@@ -312,8 +314,43 @@ pub fn convolve_add(input: &[f32], ir: &[f32], out: &mut [f32], gain: f32) {
 
 /// In-place radix-2 FFT of complex (re, im) pairs; `inverse` also divides by n.
 pub(crate) fn fft(data: &mut [(f64, f64)], inverse: bool) {
+    fft_with(data, &Twiddles::new(data.len(), inverse));
+}
+
+/// Every stage's twiddle factors for an `n`-point FFT one way, for transforms of many
+/// blocks of one size (they are the same for each).
+pub(crate) struct Twiddles {
+    n: usize,
+    inverse: bool,
+    /// Stage by stage: the stage of length `2h` holds `h` factors, from index `h - 1`.
+    factors: Vec<(f64, f64)>,
+}
+
+impl Twiddles {
+    pub(crate) fn new(n: usize, inverse: bool) -> Twiddles {
+        let mut factors = Vec::with_capacity(n.saturating_sub(1));
+        let mut length = 2;
+        while length <= n {
+            let angle = 2.0 * std::f64::consts::PI / length as f64 * if inverse { 1.0 } else { -1.0 };
+            let (wr, wi) = (angle.cos(), angle.sin());
+            let (mut cr, mut ci) = (1.0f64, 0.0f64);
+            for _ in 0..length / 2 {
+                factors.push((cr, ci));
+                let next = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = next;
+            }
+            length <<= 1;
+        }
+        Twiddles { n, inverse, factors }
+    }
+}
+
+/// [`fft`] with its twiddle factors made already (`twiddles` for `data.len()` points).
+pub(crate) fn fft_with(data: &mut [(f64, f64)], twiddles: &Twiddles) {
     let n = data.len();
     debug_assert!(n.is_power_of_two());
+    assert_eq!(n, twiddles.n, "twiddles for another size");
     let mut j = 0;
     for i in 1..n {
         let mut bit = n >> 1;
@@ -328,21 +365,11 @@ pub(crate) fn fft(data: &mut [(f64, f64)], inverse: bool) {
     }
     let mut length = 2;
     while length <= n {
-        let angle = 2.0 * std::f64::consts::PI / length as f64 * if inverse { 1.0 } else { -1.0 };
-        let (wr, wi) = (angle.cos(), angle.sin());
-        // The same twiddle sequence every block of this stage: compute it once.
         let half = length / 2;
-        let mut twiddles = Vec::with_capacity(half);
-        let (mut cr, mut ci) = (1.0f64, 0.0f64);
-        for _ in 0..half {
-            twiddles.push((cr, ci));
-            let next = cr * wr - ci * wi;
-            ci = cr * wi + ci * wr;
-            cr = next;
-        }
+        let stage = &twiddles.factors[half - 1..length - 1];
         for chunk in data.chunks_exact_mut(length) {
             let (lo, hi) = chunk.split_at_mut(half);
-            for ((a, b), &(cr, ci)) in lo.iter_mut().zip(hi.iter_mut()).zip(twiddles.iter()) {
+            for ((a, b), &(cr, ci)) in lo.iter_mut().zip(hi.iter_mut()).zip(stage.iter()) {
                 let t = (b.0 * cr - b.1 * ci, b.0 * ci + b.1 * cr);
                 let a0 = *a;
                 *a = (a0.0 + t.0, a0.1 + t.1);
@@ -351,7 +378,7 @@ pub(crate) fn fft(data: &mut [(f64, f64)], inverse: bool) {
         }
         length <<= 1;
     }
-    if inverse {
+    if twiddles.inverse {
         let scale = 1.0 / n as f64;
         for v in data.iter_mut() {
             v.0 *= scale;
