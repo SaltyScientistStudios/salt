@@ -52,6 +52,9 @@ function fakePlayer() {
 
 type Answer = ReturnType<ReturnType<typeof fakePlayer>['answer']>
 
+// The commands the mod registered, as it registered them.
+const commands: Record<string, unknown>[] = []
+
 /** The hooks around the mod; `fetch` stands in for the player when a test needs another answer. */
 function engine(
   on: Parameters<Parameters<typeof test>[1]>[1],
@@ -64,7 +67,13 @@ function engine(
   }))
   on('store.get', (_, e) => ({ value: store.get(e.key) }))
   on('store.set', (_, e) => { store.set(e.key, e.value); return { value: { isSet: true, version: 1 } } })
-  on('command.register', () => ({ value: { command: 'music' } }))
+  on('store.delete', (_, e) => { store.delete(e.key); return { value: undefined } })
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('session.id', () => ({ value: 'me' }))
+  on('command.register', (_, e) => {
+    commands.push(e as unknown as Record<string, unknown>)
+    return { value: { command: 'music' } }
+  })
   on('tool.register', () => ({ value: { tool: 'mcp__salt-music__salt_music' } }))
   on('clock.every', () => ({ value: undefined }))
   on('clock.sleep', async () => { await new Promise(r => setTimeout(r, 20)); return { value: undefined } })
@@ -563,4 +572,136 @@ test('Show in Finder reveals only a saved .slt file, with -- before the path', a
   expect(ran[0]!.at(-1)).toBe('/Users/me/Music/salt/paper_compiler.slt')
   expect(ran[0]!.join(' ')).toContain('open -R -- "$1"')
   await band.unmount()
+})
+
+test('/music runs at once mid-turn, so it does not end the turn', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  commands.length = 0
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const music = commands.find(c => c.name === 'music')
+  expect(music?.immediate).toBe(true)
+})
+
+test('a session that finishes while another works leaves the music to it', async ($, on) => {
+  const player = fakePlayer()
+  // Another session is working right now.
+  const store = new Map<string, unknown>([['enabled', true], ['busy:other', Date.now()]])
+  engine(on, player, store)
+  on('tool.call', () => ({ result: {} }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  // This session starts work last: it leads, and marks itself busy.
+  await $.turn.start({ text: 'fix the bug', turnId: 't1' })
+  await tick()
+  expect(store.get('lead')).toBe('me')
+  expect(typeof store.get('busy:me')).toBe('number')
+  await $.tool.call({ tool: 'Edit', file_path: '/a.rs', old_string: 'a', new_string: 'b' })
+  await tick()
+  expect(player.state.mood).toBe('work')
+
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'Fixed.', durationMs: 200_000, isAborted: false })
+  await tick()
+  await tick()
+  // No wind-down and no stinger while the other session works; the lead goes to it.
+  expect(player.heard.some(r => r.startsWith('/api/rest'))).toBe(false)
+  expect(player.heard.some(r => r.startsWith('/api/sting'))).toBe(false)
+  expect(store.has('busy:me')).toBe(false)
+  expect(store.get('lead')).toBe('other')
+})
+
+test('a session that finishes alone winds the music down as before, and a stale mark does not count', async ($, on) => {
+  const player = fakePlayer()
+  // A session that went away an hour ago without saying so.
+  const store = new Map<string, unknown>([['enabled', true], ['busy:gone', Date.now() - 3_600_000]])
+  engine(on, player, store)
+  on('tool.call', () => ({ result: {} }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  await $.turn.start({ text: 'look at this', turnId: 't1' })
+  await tick()
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'Done.', durationMs: 10, isAborted: false })
+  await tick()
+  await tick()
+  expect(player.state.resting).toBe(true)
+  expect(store.has('busy:gone')).toBe(false)
+})
+
+test('a session that ends lets go of its mark and the lead', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.end', () => ({ sessionId: 'me' }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await tick()
+  expect(store.get('lead')).toBe('me')
+  await $.session.end({ reason: 'other' } as never)
+  expect(store.has('busy:me')).toBe(false)
+  expect(store.has('lead')).toBe(false)
+})
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`the stats say what Claude does, the mood and why (${surface})`, async ($, on) => {
+    const player = fakePlayer()
+    const store = new Map<string, unknown>([['enabled', true]])
+    engine(on, player, store)
+    let fail = true
+    on('tool.call', () => ({ result: {}, isError: fail }))
+
+    await $.session.start({ cwd: '/', surface, isInteractive: true })
+    await tick()
+    const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface, props: { hasSurvey: false } } as never)
+    const pane = await $.ui.mount({ ...PANE, surface } as never)
+    // The band's stats come first, hidden until the pointer is over the row.
+    const bandLine = async (i: number) => (await band.findAll({ type: 'Text' }))[i]?.text
+    const paneLine = async (start: RegExp) => (await pane.find({ type: 'Text', text: start }))?.text
+
+    await $.tool.call({ tool: 'Edit', file_path: '/a.rs', old_string: 'a', new_string: 'b' })
+    await tick()
+    expect(await bandLine(0)).toBe('Claude is editing · 1 edit')
+    expect(await bandLine(1)).toBe('Mood: work · intensity 1 of 3')
+    expect(await bandLine(2)).toBe('Why: a groove while Claude edits; it builds as the edits add up (1 so far).')
+
+    await $.tool.call({ tool: 'Bash', command: 'cargo test' })
+    await tick()
+    expect(await paneLine(/^tests are failing/)).toBe('tests are failing · 1 edit · 1 failed test run in a row')
+    expect(await paneLine(/^Mood: /)).toBe('Mood: tension · intensity 2 of 3')
+    expect(await paneLine(/^Why: /)).toBe('Why: tests failing: the music stays tense until that is fixed.')
+    expect(await paneLine(/^Song: /)).toBe('Song: lofi, D major, 80 bpm, rhodes and kalimba')
+
+    fail = false
+    await $.tool.call({ tool: 'Bash', command: 'cargo test' })
+    await tick()
+    expect(await paneLine(/^Why: /)).toBe('Why: tests passed: back to the groove.')
+    await band.unmount()
+    await pane.unmount()
+  })
+}
+
+test('the stats say why the song was picked', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' } as never)
+  // A message about music asks for a song brief at once.
+  await $.turn.start({ text: 'play some jazz', turnId: 't1' })
+  await tick()
+  expect((await pane.find({ type: 'Text', text: /^Why this song: / }))?.text).toBe('Why this song: it fits the work: reading and thinking')
+  await pane.unmount()
 })
