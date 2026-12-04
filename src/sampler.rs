@@ -3140,7 +3140,7 @@ pub(crate) mod tests {
                 let start = std::time::Instant::now();
                 let out = sampler.render(261.63, 0.5, 1.0, 80, Envelope::default(), 22_050);
                 assert!(out.iter().all(|s| s.is_finite()), "{} {}", opcodes, looping);
-                assert!(start.elapsed() < std::time::Duration::from_secs(5), "{} {}: {:?}", opcodes, looping, start.elapsed());
+                assert!(start.elapsed() < crate::test_limit(5.0), "{} {}: {:?}", opcodes, looping, start.elapsed());
             }
         }
         // Within the ranges real libraries use, nothing changes.

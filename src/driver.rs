@@ -504,7 +504,7 @@ mod tests {
         let compiled = compile_with(&song, None, false, None, false);
         assert!(compiled.ok(), "{:?}", compiled.errors);
         assert!(compiled.warnings.iter().any(|w| w.contains("400 instrument lines")), "{:?}", compiled.warnings);
-        assert!(started.elapsed().as_secs() < 20);
+        assert!(started.elapsed() < crate::test_limit(20.0), "{:?}", started.elapsed());
     }
 
     #[test]

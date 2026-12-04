@@ -1101,7 +1101,7 @@ mod tests {
         let started = std::time::Instant::now();
         let found = scan(&[dir.join("lib")], &["sfz"]);
         assert_eq!(found.instruments, 3, "a.sfz, c.sfz and linked/b.sfz");
-        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert!(started.elapsed() < crate::test_limit(5.0), "{:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

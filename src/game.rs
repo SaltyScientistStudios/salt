@@ -1390,7 +1390,7 @@ play calm, duel
         let info = music.load_song_with("school", SONG, None, false).unwrap();
         assert_eq!(info.order, vec!["calm", "duel"]);
         assert_eq!(info.sections.iter().find(|s| s.name == "calm").unwrap().layers, vec![0, 1, 2]);
-        assert!(music.wait_until_ready("school", Duration::from_secs(20)));
+        assert!(music.wait_until_ready("school", crate::TEST_WAIT), "{:?}", music.load_error("school"));
         music
     }
 
@@ -1614,7 +1614,7 @@ play calm, duel
     fn test_then_plays_a_section_of_another_song() {
         let music = player();
         music.load_song_with("other", "@salt 1\nsection boss\n  square wC5 |\nend\n", None, false).unwrap();
-        assert!(music.wait_until_ready("other", Duration::from_secs(20)));
+        assert!(music.wait_until_ready("other", crate::TEST_WAIT), "{:?}", music.load_error("other"));
         music.go_to("school/calm", When::Now, 0.01).unwrap();
         run(&music, 0.5);
         music.then("other/boss").unwrap();
@@ -1639,7 +1639,7 @@ play calm, duel
         let music = GameMusic::new(8_000);
         let song = "@salt 1\ntime_signature 7/8\nsection calm\n  sine eC4 _ _ _ _ _ _ | e_ _ _ _ _ _ eC4 |\nend\nsection hit\n  square sC6 _ _ _ _ _ _ _ _ _ _ _ _ _ |\nend\n";
         music.load_song_with("s", song, None, false).unwrap();
-        assert!(music.wait_until_ready("s", Duration::from_secs(20)));
+        assert!(music.wait_until_ready("s", crate::TEST_WAIT), "{:?}", music.load_error("s"));
         music.go_to("s/calm", When::Now, 0.0001).unwrap();
         run(&music, 1.7);
         music.stinger("hit", When::NextBeat).unwrap();
@@ -1661,8 +1661,8 @@ play calm, duel
         music.render_in_background("fresh", fresh, |_| panic!("a damaged sample file"));
         music.go_to("fresh/duel", When::NextBar, 0.0).unwrap();
         let start = std::time::Instant::now();
-        assert!(!music.wait_until_ready("fresh", Duration::from_secs(20)));
-        assert!(start.elapsed() < Duration::from_secs(10), "the wait ends when the render fails");
+        assert!(!music.wait_until_ready("fresh", crate::TEST_WAIT));
+        assert!(start.elapsed() < crate::test_limit(10.0), "the wait ends when the render fails");
         assert!(music.load_error("fresh").unwrap().contains("a damaged sample file"));
         assert!(music.play("fresh").unwrap_err().contains("a damaged sample file"));
         assert!(music.go_to("fresh/calm", When::Now, 0.0).unwrap_err().contains("a damaged sample file"));
@@ -1670,7 +1670,7 @@ play calm, duel
         assert_eq!(music.status().song.as_deref(), Some("school"), "the switch waiting for it was dropped");
         // A version that fails to replace a loaded one leaves that one playing.
         music.render_in_background("school", info, |_| panic!("out of samples"));
-        assert!(music.wait_until_ready("school", Duration::from_secs(20)));
+        assert!(music.wait_until_ready("school", crate::TEST_WAIT));
         assert!(music.load_error("school").unwrap().contains("out of samples"));
         music.play("school").unwrap();
         // Loading again clears the error.

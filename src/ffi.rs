@@ -476,7 +476,7 @@ mod tests {
             let m = salt_music_new(8_000);
             let song = c"section a\n  piano q1 q3 q5 q8 |\nend_section\n";
             assert_eq!(salt_music_load(m, c"s".as_ptr(), song.as_ptr(), std::ptr::null(), 0), 0);
-            assert!((*m).music.wait_until_ready("s", std::time::Duration::from_secs(20)));
+            assert!((*m).music.wait_until_ready("s", crate::TEST_WAIT), "{:?}", (*m).music.load_error("s"));
             assert_eq!(salt_music_is_ready(m, c"s".as_ptr()), 1);
             assert_eq!(salt_music_is_ready(m, c"nothing".as_ptr()), 0);
             // A render that fails: -1, and the last error says why.

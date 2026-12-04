@@ -573,7 +573,7 @@ mod tests {
         // instrument: whether it has a left half is worked out once, not per zone.
         many_zones_soundfont(&path, 1, 16_000, 2);
         assert_eq!(load(&path, &[80], None).unwrap().len(), 16_000);
-        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+        assert!(start.elapsed() < crate::test_limit(20.0), "{:?}", start.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

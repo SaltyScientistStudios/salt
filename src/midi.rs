@@ -1708,7 +1708,7 @@ mod tests {
         tracks.push(notes.as_slice());
         let started = std::time::Instant::now();
         let read = to_salt(&smf(&tracks, 96), "x").unwrap();
-        assert!(started.elapsed().as_secs_f64() < 5.0, "{:?}", started.elapsed());
+        assert!(started.elapsed() < crate::test_limit(5.0), "{:?}", started.elapsed());
         assert_eq!(read.salt.matches("\ninstrument ").count(), 1, "parts without notes are left out");
         let too_many = smf(&vec![track.as_slice(); MAX_TRACKS + 1], 96);
         assert!(to_salt(&too_many, "x").err().is_some_and(|e| e.contains("more than 256 tracks")));
