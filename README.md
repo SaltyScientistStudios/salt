@@ -179,7 +179,8 @@ from thrash metal and drum and bass to bossa nova, fado and qawwali, each with i
 harmony, bass lines, shippable instruments and effect chains. Words pick them, also mixed within
 one song (`--style "bossa nova verses with a rock chorus"`). Left to itself it drifts: each song
 moves energy and brightness a little and now and then steps to a neighbouring genre; a style you
-named stays. Anything can steer it over HTTP on 127.0.0.1:7879; `/api/save` keeps the playing
+named stays. Changes morph rather than cut: a new style is reached through two or three songs
+in the genres between (celtic, folk, rock, metal), and the intensity climbs a layer at a time. Anything can steer it over HTTP on 127.0.0.1:7879; `/api/save` keeps the playing
 song as a `.slt` file.
 
 The **salt-music** plugin for Claude Code drives it from Claude's work: calm while Claude reads,

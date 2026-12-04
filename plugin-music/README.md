@@ -31,7 +31,12 @@ Every song is new: salt's composer writes one in your style every few minutes (k
 harmony, instruments, grooves and tunes all vary), and the player moves to it at the end of a
 section. Without a style of yours it drifts slowly: each song is a little calmer or busier,
 darker or brighter than the last, and now and then it steps to a neighbouring genre (house to
-deep house, boom bap to cool jazz). A style you named, or **keep**, holds it. Each song has three moods that follow Claude:
+deep house, boom bap to cool jazz). A style you named, or **keep**, holds it.
+
+Changes morph instead of cutting. A new style, from `/music <words>`, a song brief or **Next**,
+is reached through two or three songs in the genres between, a section or two each: celtic to
+metal goes by way of folk and rock, with tempo, key, energy and instruments moving step by step.
+When Claude gets much busier, the layers come in one at a time, a layer every two bars. Each song has three moods that follow Claude:
 
 | Claude is...                         | The music                                   |
 | ------------------------------------ | ------------------------------------------- |

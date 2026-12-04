@@ -86,6 +86,12 @@ pub struct Song {
     pub energy: f64,
     pub brightness: f64,
     pub instruments: Vec<String>,
+    pub tempo: u32,
+    /// The tonic: "Eb".
+    pub tonic: String,
+    /// The focus mood's lead and pad, which a transition carries into its first songs.
+    pub lead: String,
+    pub pad: String,
 }
 
 /// The genre a song's words name, or None.
@@ -941,10 +947,13 @@ pub fn compose(brief: &Brief, seed: u64) -> Song {
     let energy = clamp(brief.energy.unwrap_or_else(|| 0.3 + 0.4 * rng.unit()), primary);
     let bright = brief.brightness.unwrap_or_else(|| 0.3 + 0.5 * rng.unit());
     let range = primary.tempo.unwrap_or(pfam.tempo);
-    let tempo = brief
-        .tempo
-        .unwrap_or_else(|| range.0 + ((range.1 - range.0) as f64 * (0.25 + 0.5 * energy)).round() as u32)
-        .clamp(range.0.saturating_sub(10).max(40), range.1 + 10);
+    // A tempo asked for may leave the genre's range by a quarter (a song on the way between two
+    // genres blends their tempos); one chosen here stays near it.
+    let tempo = match brief.tempo {
+        Some(t) => t.clamp((range.0 * 3 / 4).max(40), range.1 * 5 / 4),
+        None => (range.0 + ((range.1 - range.0) as f64 * (0.25 + 0.5 * energy)).round() as u32)
+            .clamp(range.0.saturating_sub(10).max(40), range.1 + 10),
+    };
     let tonic = brief.key.as_deref().and_then(parse_tonic).unwrap_or_else(|| *rng.pick(&[0, 2, 3, 5, 7, 8, 9, 10, 4]));
     let key = Key { flats: [1, 3, 5, 8, 10].contains(&tonic) };
 
@@ -1284,6 +1293,10 @@ pub fn compose(brief: &Brief, seed: u64) -> Song {
         energy,
         brightness: bright,
         instruments,
+        tempo,
+        tonic: key.pc_name(tonic).to_string(),
+        lead: vf.lead_focus.clone(),
+        pad: vf.pad.clone(),
     }
 }
 
@@ -1345,6 +1358,92 @@ pub fn drift(brief: &Brief, last: &Song, seed: u64) -> Brief {
         }
     }
     next
+}
+
+/// The songs on the way from `last` to a song in the `target` brief, so a change of style
+/// morphs instead of cutting: celtic, then folk, then classic rock, then heavy metal. The
+/// genres come from the shortest path between the two in the genre graph (families in order,
+/// plus each genre's `near`), at most `most` songs between; when the two are neighbours, a song
+/// in each on the way. Each step moves tempo, energy, brightness and key (along the circle of
+/// fifths) part of the way, and the first ones keep the last song's lead and pad. The last brief
+/// is the target itself (in the last key when it names none). `mood` (0 focus, 1 work,
+/// 2 tension) picks which of a mix's genres the path leads to: the one that will be heard.
+/// Empty when the target's genre is the one already playing.
+pub fn transition(last: &Song, target: &Brief, mood: usize, most: usize) -> Vec<Brief> {
+    let mood = mood.min(2);
+    let Some(from) = genres::genre(&last.genres[mood]).or_else(|| find_genre(&last.style)) else {
+        return Vec::new();
+    };
+    let Some(mix) = target.style.as_deref().and_then(words::read) else {
+        return Vec::new();
+    };
+    let to = [mix.focus, mix.work, mix.tension][mood];
+    if from.name == to.name || most == 0 {
+        return Vec::new();
+    }
+    let between = genres::path(from, to);
+    let mut via: Vec<&'static Genre> = if between.len() > most {
+        // Evenly spaced along the way, keeping the genres next to both ends.
+        let last = between.len() - 1;
+        if most == 1 {
+            vec![between[last / 2]]
+        } else {
+            (0..most).map(|k| between[(k * last + (most - 1) / 2) / (most - 1)]).collect()
+        }
+    } else {
+        between
+    };
+    via.dedup_by(|a, b| a.name == b.name);
+    match via.len() {
+        0 => via = vec![from, to],
+        1 if most >= 2 => via.push(to),
+        _ => {}
+    }
+    let fam = genres::family(to.family);
+    let range = to.tempo.unwrap_or(fam.tempo);
+    let energy = target.energy.unwrap_or((to.energy.0 + to.energy.1) / 2.0).clamp(to.energy.0, to.energy.1);
+    let tempo = target.tempo.unwrap_or(range.0 + ((range.1 - range.0) as f64 * (0.25 + 0.5 * energy)).round() as u32) as f64;
+    let bright = target.brightness.unwrap_or(0.5);
+    // Tonics by fifths: C=0, G=1, D=2 ... F=11; the way round that is shorter.
+    let fifths = |pc: i32| (pc * 7).rem_euclid(12);
+    let start = parse_tonic(&last.tonic).map(fifths).unwrap_or(0);
+    let end = target.key.as_deref().and_then(parse_tonic).map(fifths).unwrap_or(start);
+    let turn = (end - start + 6).rem_euclid(12) - 6;
+    let names = ["C", "G", "D", "A", "E", "B", "F#", "Db", "Ab", "Eb", "Bb", "F"];
+    let n = via.len();
+    let mut out: Vec<Brief> = Vec::new();
+    for (i, g) in via.iter().enumerate() {
+        let t = (i + 1) as f64 / (n + 1) as f64;
+        let lerp = |a: f64, b: f64| a + (b - a) * t;
+        let pos = (start + (turn as f64 * t).round() as i32).rem_euclid(12);
+        let late = t >= 0.6;
+        out.push(Brief {
+            title: None,
+            style: Some(g.name.to_string()),
+            key: Some(names[pos as usize].to_string()),
+            tempo: Some(lerp(last.tempo as f64, tempo).round() as u32),
+            energy: Some(lerp(last.energy, energy)),
+            brightness: Some(lerp(last.brightness, bright)),
+            keys: if late { target.keys.clone() } else { None },
+            pad: if t < 0.6 { Some(last.pad.clone()) } else { target.pad.clone() },
+            lead: if t < 0.4 {
+                Some(last.lead.clone())
+            } else if late {
+                target.lead.clone()
+            } else {
+                None
+            },
+            bass: if late { target.bass.clone() } else { None },
+            avoid: Vec::new(),
+            hold: target.hold,
+        });
+    }
+    let mut last_brief = target.clone();
+    if last_brief.key.is_none() {
+        last_brief.key = Some(names[end as usize].to_string());
+    }
+    out.push(last_brief);
+    out
 }
 
 #[cfg(test)]

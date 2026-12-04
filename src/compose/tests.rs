@@ -330,3 +330,56 @@ fn calibration() {
         std::fs::write(format!("{}/kit-{}.slt", dir, kit.replace(' ', "_")), song).unwrap();
     }
 }
+
+#[test]
+fn a_change_of_style_morphs_through_songs_on_the_way() {
+    let last = compose(&Brief { style: Some("celtic".into()), key: Some("D".into()), energy: Some(0.3), ..Brief::default() }, 5);
+    let target = Brief { style: Some("heavy metal".into()), key: Some("E".into()), hold: true, ..Brief::default() };
+    let way = transition(&last, &target, 1, 3);
+    let styles: Vec<&str> = way.iter().map(|b| b.style.as_deref().unwrap()).collect();
+    assert!((3..=4).contains(&way.len()), "{:?}", styles);
+    assert_eq!(*styles.last().unwrap(), "heavy metal");
+    assert!(styles[..styles.len() - 1].iter().all(|s| *s != "celtic" && *s != "heavy metal"), "{:?}", styles);
+    // Tempo and energy move towards the target step by step; the key walks by fifths, D to E.
+    let tempos: Vec<u32> = way[..way.len() - 1].iter().map(|b| b.tempo.unwrap()).collect();
+    let energies: Vec<f64> = way[..way.len() - 1].iter().map(|b| b.energy.unwrap()).collect();
+    assert!(tempos.windows(2).all(|w| w[0] <= w[1]) && tempos[0] >= last.tempo, "{} {:?}", last.tempo, tempos);
+    assert!(energies.windows(2).all(|w| w[0] <= w[1] + 1e-9), "{:?}", energies);
+    let keys: Vec<&str> = way.iter().map(|b| b.key.as_deref().unwrap()).collect();
+    assert!(["D", "A"].contains(&keys[0]) && *keys.last().unwrap() == "E", "{:?}", keys);
+    assert!(keys.iter().all(|k| ["D", "A", "E"].contains(k)), "{:?}", keys);
+    // The first song keeps the last one's lead and pad; the target's own instruments at the end.
+    assert_eq!(way[0].lead.as_deref(), Some(last.lead.as_str()));
+    assert_eq!(way[0].pad.as_deref(), Some(last.pad.as_str()));
+    assert!(way[way.len() - 2].lead.is_none() && way.iter().all(|b| b.hold));
+    // Every song on the way compiles.
+    for (i, b) in way.iter().enumerate() {
+        let song = compose(b, i as u64);
+        compiles(&song);
+    }
+    // Neighbours: a song in each on the way; the same genre: no way at all; a skip: fewer.
+    let house = compose(&Brief { style: Some("house".into()), ..Brief::default() }, 1);
+    let near = transition(&house, &Brief { style: Some("deep house".into()), ..Brief::default() }, 0, 3);
+    assert_eq!(near.iter().map(|b| b.style.clone().unwrap()).collect::<Vec<_>>(), ["house", "deep house", "deep house"]);
+    assert!(transition(&house, &Brief { style: Some("house".into()), ..Brief::default() }, 0, 3).is_empty());
+    assert!(transition(&last, &target, 1, 2).len() <= 3);
+    // A mix: the way leads to the genre of the mood that is playing.
+    let mix = Brief { style: Some("bossa nova verses with a death metal chorus".into()), ..Brief::default() };
+    let leads_to = |mood: usize, genre: &str| {
+        let way = transition(&house, &mix, mood, 3);
+        let before = genres::genre(way[way.len() - 2].style.as_deref().unwrap()).unwrap();
+        before.name == genre || neighbours(before).iter().any(|n| n.name == genre)
+    };
+    assert!(leads_to(0, "bossa nova") && leads_to(1, "death metal"));
+}
+
+#[test]
+fn every_genre_has_a_way_to_every_other() {
+    for a in genres::GENRES {
+        for b in genres::GENRES {
+            if a.name != b.name && !genres::neighbours(a).iter().any(|n| n.name == b.name) {
+                assert!(!genres::path(a, b).is_empty(), "no way from {} to {}", a.name, b.name);
+            }
+        }
+    }
+}

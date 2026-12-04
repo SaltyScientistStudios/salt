@@ -8,7 +8,10 @@
 //! Every few minutes it writes a variation ([`compose::drift`]): a little more or less energy
 //! and brightness, and now and then a step to a neighbouring genre, so over an afternoon the
 //! music wanders slowly between genres (unless the listener named a style, or asked to keep the
-//! song). It moves to the new song at a section end. A brief (`POST /api/song`, JSON: style, key, tempo, energy, brightness,
+//! song). It moves to the new song at a section end. A change of style morphs instead of cutting:
+//! the player walks there through two or three songs in the genres between
+//! ([`compose::transition`]), each heard for a section or two, blending tempo, key, feel and
+//! instruments. A big change of intensity comes a layer every two bars. A brief (`POST /api/song`, JSON: style, key, tempo, energy, brightness,
 //! instruments, title) asks for a particular one, for example from an agent that knows what is
 //! being worked on. `keep` holds the current song. `rest` winds the music down, a layer at a
 //! time and then softer, until the next request.
@@ -21,6 +24,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use salt::compose::{self, Brief, Song};
 use salt::game::{GameMusic, When};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -38,6 +42,10 @@ const REST_STEP: Duration = Duration::from_secs(12);
 const REST_FIRST: Duration = Duration::from_secs(3);
 /// Resting goes no softer than this share of the chosen volume.
 const REST_FLOOR: f32 = 0.35;
+const TICK: Duration = Duration::from_millis(250);
+/// A change of style walks through at most this many songs on the way (a skip, fewer).
+const STEPS: usize = 3;
+const STEPS_ON_SKIP: usize = 2;
 
 pub const USAGE: &str = "\
 salt-lang mood [song.slt] [--style WORDS] [--port N]
@@ -47,6 +55,8 @@ salt-lang mood [song.slt] [--style WORDS] [--port N]
   intensity rises. Every few minutes (--vary, default 4; 0 never) salt writes a variation and
   moves to it: a little more or less energy, now and then a neighbouring genre (never with
   --style, which holds the style). With a song file it plays that song and writes no new ones.
+  A new style (a brief, or next) is reached through two or three songs in the genres between,
+  a section or two each (celtic, folk, rock, metal); intensity climbs a layer every two bars.
   --style takes a genre or a mix in words: \"bossa nova\", \"thrash metal\", \"jazz verses with a
   rock chorus\" (genres from rock, metal, pop, hip-hop, electronic, jazz and blues, soul, country
   and folk, classical, latin, caribbean and african, flamenco, fado, filmi and qawwali).
@@ -58,7 +68,8 @@ salt-lang mood [song.slt] [--style WORDS] [--port N]
     /api/next[?style=same] (skips to a different kind of song at the next bar; same: in the same style)
     /api/save (writes the playing song to --save-dir, default ~/Music/salt, as title.slt)
     /api/play   /api/stop   /api/quit
-  GET /api/state answers what is playing. --keepalive S quits after S seconds without a request.
+  GET /api/state answers what is playing (intensity: asked for; layers: playing now; towards:
+  the style it is on the way to). --keepalive S quits after S seconds without a request.
   --print writes one song in the style and prints it instead of playing (--seed N: the same one again).";
 
 /// One loaded song.
@@ -80,7 +91,11 @@ struct Loaded {
 
 struct Wish {
     mood: String,
+    /// The layers playing now; they step towards `target` one at a time.
     intensity: f32,
+    /// The intensity asked for.
+    target: f32,
+    last_layer_step: Instant,
     /// The volume chosen; resting lowers the playing volume below it.
     volume: f32,
     playing_volume: f32,
@@ -100,6 +115,8 @@ struct Wish {
     songs_made: u32,
     /// Fingerprints of recent songs, so a variation never repeats one.
     recent: Vec<String>,
+    /// The songs still to come on the way to a new style (the last is the style itself).
+    path: VecDeque<Brief>,
 }
 
 struct Shared {
@@ -285,6 +302,8 @@ pub fn run(args: &[String]) -> i32 {
         wish: Mutex::new(Wish {
             mood: mood.clone(),
             intensity,
+            target: intensity,
+            last_layer_step: now,
             volume,
             playing_volume: volume,
             playing,
@@ -299,6 +318,7 @@ pub fn run(args: &[String]) -> i32 {
             last_song_at: now,
             songs_made: 1,
             recent: Vec::new(),
+            path: VecDeque::new(),
         }),
         vary,
         last_request: AtomicU64::new(0),
@@ -312,7 +332,7 @@ pub fn run(args: &[String]) -> i32 {
     // The clock: winding down while resting, a new song now and then, and the keepalive.
     let ticking = shared.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(TICK);
         tick(&ticking);
         if let Some(seconds) = keepalive.filter(|s| *s > 0.0) {
             let idle = ticking.started.elapsed().as_millis() as u64 - ticking.last_request.load(Ordering::Relaxed);
@@ -364,7 +384,57 @@ fn next_song(shared: &Arc<Shared>, keep_style: bool) {
     };
     let keep_style = keep_style && compose::find_genre(&last.style).is_some();
     let brief = compose::contrast(&last, keep_style, seed());
-    new_song_at(shared, brief, When::NextBar);
+    walk_to(shared, brief, When::NextBar, STEPS_ON_SKIP);
+}
+
+/// Move to a song in a new style: through a few songs on the way when the style changes
+/// (see [`compose::transition`]), each heard for a section or two; straight there otherwise.
+fn walk_to(shared: &Arc<Shared>, target: Brief, when: When, most: usize) {
+    let mut briefs: VecDeque<Brief> = {
+        let mut wish = shared.wish();
+        let mood = MOODS.iter().position(|m| *m == wish.mood).unwrap_or(0);
+        let steps = compose::transition(&made(&wish), &target, mood, most);
+        if target.style.is_some() {
+            // Where it is going: variations follow it even if the way is cut short.
+            wish.brief = target.clone();
+        }
+        steps.into()
+    };
+    if briefs.is_empty() {
+        briefs.push_back(target);
+    }
+    let first = briefs.pop_front().unwrap_or_default();
+    let step = !briefs.is_empty();
+    shared.wish().path = briefs;
+    new_song_at(shared, first, when, step);
+}
+
+/// One layer at a time: the next intensity on the way from `now` to `target`.
+fn layer_toward(now: f32, target: f32) -> f32 {
+    if (target - now).abs() <= 1.0 {
+        target
+    } else if target > now {
+        now.floor() + 1.0
+    } else {
+        now.ceil() - 1.0
+    }
+}
+
+/// Ask for an intensity: a step of a layer or less is taken at once, a bigger one a layer
+/// every two bars (see [`tick`]).
+fn set_target(shared: &Shared, wish: &mut Wish, target: f32, fade: f32) {
+    wish.target = target;
+    let next = layer_toward(wish.intensity, target);
+    let bar = bar_seconds(wish);
+    shared.music.set_intensity(next, if next == target { fade } else { fade.min(bar) });
+    wish.intensity = next;
+    wish.last_layer_step = Instant::now();
+}
+
+/// How long a bar of the playing song lasts.
+fn bar_seconds(wish: &Wish) -> f32 {
+    let tempo = wish.song.made.as_deref().map(|s| s.tempo).unwrap_or(80).max(40);
+    240.0 / tempo as f32
 }
 
 /// How the playing song was written; for the built-in song (or yours), what it is like:
@@ -380,6 +450,10 @@ fn made(wish: &Wish) -> Song {
             energy: 0.4,
             brightness: 0.5,
             instruments: vec!["rhodes".into(), "kalimba".into(), "warmpad".into(), "fbass".into()],
+            tempo: 80,
+            tonic: "D".into(),
+            lead: "kalimba".into(),
+            pad: "warmpad".into(),
             source: String::new(),
             fingerprint: String::new(),
             title: String::new(),
@@ -394,18 +468,36 @@ fn tick(shared: &Arc<Shared>) {
     if !wish.playing {
         return;
     }
+    if wish.intensity != wish.target && wish.last_layer_step.elapsed().as_secs_f32() >= 2.0 * bar_seconds(&wish) {
+        // A big change of intensity: the next layer, two bars after the last.
+        let next = layer_toward(wish.intensity, wish.target);
+        shared.music.set_intensity(next, bar_seconds(&wish));
+        wish.intensity = next;
+        wish.last_layer_step = Instant::now();
+    }
     if wish.resting.is_some() && wish.last_rest_step.elapsed() >= REST_STEP {
         wish.last_rest_step = Instant::now();
         if wish.intensity > 0.0 {
             wish.intensity = (wish.intensity - 1.0).max(0.0);
+            wish.target = wish.intensity;
             shared.music.set_intensity(wish.intensity, 8.0);
         } else if wish.playing_volume > wish.volume * REST_FLOOR {
             wish.playing_volume = (wish.playing_volume - wish.volume * 0.1).max(wish.volume * REST_FLOOR);
             shared.music.set_volume(wish.playing_volume);
         }
     }
+    // On the way to a new style: the next song once this one has begun (it moves at the end of
+    // a section, so each is heard for a section or two).
+    let begun = || shared.music.status().song.as_deref() == Some(wish.song.name.as_str());
+    if !wish.path.is_empty() && !wish.keep && wish.next.is_none() && begun() {
+        let brief = wish.path.pop_front().unwrap_or_default();
+        let step = !wish.path.is_empty();
+        drop(wish);
+        new_song_at(shared, brief, When::SectionEnd, step);
+        return;
+    }
     let due = shared.vary.is_some_and(|every| wish.last_song_at.elapsed() >= every);
-    if due && !wish.keep && wish.next.is_none() && wish.resting.is_none() {
+    if due && !wish.keep && wish.next.is_none() && wish.resting.is_none() && wish.path.is_empty() {
         // A variation: a little more or less energy and brightness, now and then a
         // neighbouring genre (unless the listener chose this style).
         let brief = compose::drift(&wish.brief, &made(&wish), seed());
@@ -416,10 +508,11 @@ fn tick(shared: &Arc<Shared>) {
 
 /// Write a song from a brief, render it in the background and move to it at a section end.
 fn new_song(shared: &Arc<Shared>, brief: Brief) {
-    new_song_at(shared, brief, When::SectionEnd)
+    new_song_at(shared, brief, When::SectionEnd, false)
 }
 
-fn new_song_at(shared: &Arc<Shared>, brief: Brief, when: When) {
+/// A `step` is a song on the way to a new style: it does not become the brief variations follow.
+fn new_song_at(shared: &Arc<Shared>, brief: Brief, when: When, step: bool) {
     let mut wish = shared.wish();
     wish.songs_made += 1;
     let number = wish.songs_made;
@@ -442,7 +535,7 @@ fn new_song_at(shared: &Arc<Shared>, brief: Brief, when: When) {
     wish.next = Some(next.title.clone());
     wish.next_name = Some(next.name.clone());
     wish.last_song_at = Instant::now();
-    if brief.style.is_some() {
+    if brief.style.is_some() && !step {
         wish.brief = brief;
     }
     drop(wish);
@@ -554,8 +647,7 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result
         ("POST", "/api/intensity") => number(get("value"), 0.0, 9.0).map(|v| {
             let mut wish = shared.wish();
             wake(shared, &mut wish);
-            shared.music.set_intensity(v, fade(6.0));
-            wish.intensity = v;
+            set_target(shared, &mut wish, v, fade(6.0));
             wish.reason = reason;
             Reply::Done
         }),
@@ -578,7 +670,10 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result
         ("POST", "/api/keep") => {
             let mut wish = shared.wish();
             wish.keep = get("on").as_deref() != Some("0");
-            if !wish.keep {
+            if wish.keep {
+                // Hold this song: the way to a new style stops here.
+                wish.path.clear();
+            } else {
                 wish.last_song_at = Instant::now();
             }
             Ok(Reply::Done)
@@ -587,7 +682,7 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result
             Ok(v) if v.is_object() => {
                 let brief = Brief::from_json(&v);
                 if !shared.wish().keep || get("force").as_deref() == Some("1") {
-                    new_song(shared, brief);
+                    walk_to(shared, brief, When::SectionEnd, STEPS);
                 } else {
                     // Keep the song, but later variations follow the brief's style.
                     let mut wish = shared.wish();
@@ -680,8 +775,7 @@ fn set_mood(shared: &Shared, get: &dyn Fn(&str) -> Option<String>, reason: &str,
     wake(shared, &mut wish);
     if let Some(v) = get("intensity") {
         let v = number(Some(v), 0.0, 9.0)?;
-        shared.music.set_intensity(v, fade);
-        wish.intensity = v;
+        set_target(shared, &mut wish, v, fade);
     }
     let target = format!("{}/{}", wish.song.name, name);
     if wish.playing && wish.mood != name {
@@ -754,7 +848,9 @@ fn state_json(shared: &Shared) -> String {
         "playing": wish.playing,
         "mood": wish.mood,
         "section": s.section,
-        "intensity": wish.intensity,
+        "intensity": wish.target,
+        "layers": wish.intensity,
+        "towards": wish.path.back().and_then(|b| b.style.clone()),
         "volume": wish.volume,
         "reason": wish.reason,
         "resting": wish.resting.is_some(),
@@ -888,5 +984,23 @@ mod tests {
             assert!(s.layers.len() >= 3, "{} has layers {:?}", mood, s.layers);
         }
         assert!(info.sections.iter().any(|s| s.name == "done" && s.bars <= 2));
+    }
+
+    #[test]
+    fn intensity_climbs_and_falls_a_layer_at_a_time() {
+        let walk = |mut now: f32, target: f32| {
+            let mut way = Vec::new();
+            while now != target {
+                now = layer_toward(now, target);
+                way.push(now);
+            }
+            way
+        };
+        assert_eq!(walk(1.0, 3.0), vec![2.0, 3.0]);
+        assert_eq!(walk(0.0, 5.0), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(walk(3.0, 0.0), vec![2.0, 1.0, 0.0]);
+        // A step of a layer or less, and fractions, go at once.
+        assert_eq!(walk(1.0, 2.0), vec![2.0]);
+        assert_eq!(walk(0.5, 3.0), vec![1.0, 2.0, 3.0]);
     }
 }
