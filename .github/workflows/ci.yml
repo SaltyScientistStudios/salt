@@ -4,7 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Run by hand (gh workflow run ci.yml --ref <branch>) to add the macOS job.
   workflow_dispatch:
+
+# A new push to a pull request cancels the run it replaces.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,7 +41,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS runners cost ten times Linux: the macos job below runs only when started by hand.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,11 +56,7 @@ jobs:
       - run: cargo build --no-default-features --lib
 
   c-api:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -62,7 +65,23 @@ jobs:
       - name: Build and run the C smoke test against include/salt.h
         run: |
           cc examples/c_smoke.c -Iinclude -Ltarget/release -lsalt -lm -Wl,-rpath,"$PWD/target/release" -o target/c_smoke
-          DYLD_LIBRARY_PATH=target/release LD_LIBRARY_PATH=target/release target/c_smoke
+          LD_LIBRARY_PATH=target/release target/c_smoke
+
+  # The tests and the C smoke test on macOS, in one job (each job is billed in whole minutes).
+  # Only when the workflow is started by hand, e.g. before a release: gh workflow run ci.yml --ref main
+  macos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-targets
+      - run: cargo build --release --no-default-features --lib
+      - name: Build and run the C smoke test against include/salt.h
+        run: |
+          cc examples/c_smoke.c -Iinclude -Ltarget/release -lsalt -lm -Wl,-rpath,"$PWD/target/release" -o target/c_smoke
+          DYLD_LIBRARY_PATH=target/release target/c_smoke
 
   wasm:
     runs-on: ubuntu-latest
