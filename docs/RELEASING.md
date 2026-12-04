@@ -1,5 +1,8 @@
 # Releasing salt
 
+0. CI on pull requests and on main runs Linux and Windows only, since macOS runners cost ten
+   times as much. Before tagging, run it by hand on main once, which adds the macOS job (tests
+   and the C smoke test): `gh workflow run ci.yml --ref main`.
 1. Set the new version in `Cargo.toml` (the npm package takes its version from the tag, so
    `bindings/web/package.json` can stay as it is), commit, and push a tag such as `v1.0.4`.
 2. The Release workflow (`.github/workflows/release.yml`) then:
