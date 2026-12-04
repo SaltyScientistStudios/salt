@@ -424,12 +424,7 @@ mod tests {
             let m = salt_music_new(8_000);
             let song = c"section a\n  piano q1 q3 q5 q8 |\nend_section\nsection b\n  bell h8 h5 |\nend_section\nplay a, b\n";
             assert_eq!(salt_music_load(m, c"s".as_ptr(), song.as_ptr(), std::ptr::null(), 0), 0);
-            for _ in 0..2000 {
-                if salt_music_is_ready(m, c"s".as_ptr()) == 1 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            assert!((*m).music.wait_until_ready("s", crate::TEST_WAIT), "{:?}", (*m).music.load_error("s"));
             assert_eq!(salt_music_play(m, c"s".as_ptr()), 0);
             let mut out = vec![0.0f32; 4000 * 2];
             salt_music_fill(m, out.as_mut_ptr(), 4000, 2);
@@ -482,7 +477,8 @@ mod tests {
             // A render that fails: -1, and the last error says why.
             (*m).music.load_failing("broken", "s", "a damaged sample file");
             let mut ready = 0;
-            for _ in 0..4000 {
+            let start = std::time::Instant::now();
+            while start.elapsed() < crate::TEST_WAIT {
                 ready = salt_music_is_ready(m, c"broken".as_ptr());
                 if ready != 0 {
                     break;
