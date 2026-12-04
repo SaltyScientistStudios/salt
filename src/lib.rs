@@ -150,6 +150,17 @@ pub mod vm;
 pub mod web;
 
 // Salt in a web page (WebAssembly).
+/// A time limit for a test: `seconds` in an optimized build, six times that unoptimized,
+/// where shared CI runners (Windows especially) run several renders at once.
+#[cfg(test)]
+pub(crate) fn test_limit(seconds: f64) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(if cfg!(debug_assertions) { seconds * 6.0 } else { seconds })
+}
+
+/// How long a test waits for a song to render: it returns as soon as the song is ready.
+#[cfg(test)]
+pub(crate) const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 #[cfg(any(target_arch = "wasm32", test))]
 pub mod wasm;
 

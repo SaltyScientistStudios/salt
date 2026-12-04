@@ -2173,7 +2173,7 @@ mod tests {
         let started = std::time::Instant::now();
         let compiled = crate::driver::compile(&source, None, false);
         assert!(compiled.errors.iter().any(|e| e.contains("too many notes")), "{:?}", compiled.errors);
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        assert!(started.elapsed() < crate::test_limit(10.0), "{:?}", started.elapsed());
     }
 
     #[test]

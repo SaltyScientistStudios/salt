@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(regions.len(), 20_000);
         assert_eq!(regions[19_999].release, Some(0.5), "settings on <groups> still reach the samples");
         assert_eq!(regions[19_999].hivel, 90, "and on <group>");
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        assert!(started.elapsed() < crate::test_limit(10.0), "{:?}", started.elapsed());
         // And there is a most.
         let samples = "<sample path=\"a.wav\"/>".repeat(MAX_REGIONS + 1);
         std::fs::write(&preset, format!("<DecentSampler><groups><group>{}</group></groups></DecentSampler>", samples)).unwrap();
@@ -642,7 +642,7 @@ mod tests {
         let regions = ableton(&preset).unwrap();
         assert_eq!(regions.len(), 2000);
         assert!(regions[1999].sample.ends_with("Samples/d19/n1999.wav"), "{:?}", regions[1999].sample);
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        assert!(started.elapsed() < crate::test_limit(10.0), "{:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
