@@ -1,7 +1,7 @@
 {
   "name": "salt-lang",
   "displayName": "salt music language",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "description": "Write, hear, check and render music with salt, an AI-friendly music language and audio engine for games.",
   "author": { "name": "Salty Scientist Studios", "url": "https://github.com/SaltyScientistStudios" },
   "homepage": "https://salty-scientist-studios.com/salt/",
