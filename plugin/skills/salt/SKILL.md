@@ -20,7 +20,6 @@ does the same as the command beside it.
 | Language | `salt_reference` | `salt-lang reference` |
 | Examples | `song_examples` | `salt-lang examples`, then `salt-lang examples <name> > song.slt` |
 | Plan | `plan_song` | `salt-lang plan "<the user's words>"` |
-| Compose a starting point | `compose_song` | `salt-lang mood --style "<genres>" --print [--seed N] > song.slt` |
 | Instruments | `instrument_catalog`, `find_instruments` | `salt-lang catalog`, `salt-lang instruments <query>` |
 | Check | `check_song` | `salt-lang check song.slt` |
 | Listen | `analyze_song`, `mix_levels`, `show_notes` | `salt-lang analyze song.slt`, `salt-lang levels song.slt`, `salt-lang notes song.slt <section>` |
