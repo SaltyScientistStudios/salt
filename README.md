@@ -182,7 +182,7 @@ one song (`--style "bossa nova verses with a rock chorus"`). Left to itself it d
 moves energy and brightness a little and now and then steps to a neighbouring genre; a style you
 named stays. Changes morph rather than cut: a new style is reached through two or three songs
 in the genres between (celtic, folk, rock, metal), and the intensity climbs a layer at a time. Anything can steer it over HTTP on 127.0.0.1:7879; `/api/save` keeps the playing
-song as a `.slt` file.
+song as a `.slt` file, and `/api/record?seconds=60` records what plays to a WAV file.
 
 The **salt-music** plugin for Claude Code drives it from Claude's work: calm while Claude reads,
 a groove while it edits, tension while tests run, a stinger when it is done, then quieter until

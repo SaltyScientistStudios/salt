@@ -17,13 +17,16 @@ machine. A fun extra: it is off until you start it, and one button turns it off 
   in that style; otherwise it moves to another family.
 - `/music save` (or **Save**): keep the playing song as a `.slt` file in `~/Music/salt`. Play it again
   with `salt-lang mood ~/Music/salt/<song>.slt`, or open it in any salt editor.
+- `/music record` (or **Rec**): record what plays to a WAV file in `~/Music/salt`, a minute unless
+  you say how long (`/music record 90s`, `/music record 5m`, up to ten minutes). `/music record stop`
+  ends it sooner and keeps what was recorded. Needs salt-lang 1.5.4 or later.
 - `/music keep`: hold this song; `/music vary`: new songs again.
 - `/music pause`, `/music play`, `/music louder`, `/music softer`, `/music volume 40`.
 - `/music off` (or **Turn off salt music** in the pane): music stops, the row above the prompt
   goes and nothing more is sent anywhere. `/music` turns it on again.
 
-A row above the prompt shows the song and what Claude is doing, with **Pause**, **Next**, **Save**
-and **✕** (turn it off). Hover over it for the details, which the pane always shows: what Claude
+A row above the prompt shows the song and what Claude is doing, with **Pause**, **Next**, **Save**,
+**Rec** and **✕** (turn it off). Hover over it for the details, which the pane always shows: what Claude
 is doing (edits so far, failed test runs in a row), the mood and its intensity, why the music
 sounds that way ("tense while the tests run, tenser for each failed run"), and why this song was
 picked.

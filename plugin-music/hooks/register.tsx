@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Hook, Register } from 'claude-code'
 
-import type { Link, PlayerState, Stats } from '../types'
+import type { Link, PlayerState, Recording, Stats } from '../types'
 
 // Background music by salt that follows what Claude is doing.
 //
@@ -71,7 +71,7 @@ const BUSY = 'busy:'
 const STALE_MS = 10 * 60_000
 const RENEW_MS = 60_000
 
-const player = atom({ plugin: 'salt-music', key: 'player' } as const, null as PlayerState | null, { shape: 'player-2' })
+const player = atom({ plugin: 'salt-music', key: 'player' } as const, null as PlayerState | null, { shape: 'player-3' })
 const link = atom({ plugin: 'salt-music', key: 'link' } as const, { status: 'off', message: '' } as Link, { shape: 'link-1' })
 const doing = atom({ plugin: 'salt-music', key: 'doing' } as const, '', { shape: 'doing-1' })
 const stats = atom({ plugin: 'salt-music', key: 'stats' } as const, {
@@ -104,6 +104,10 @@ let me = ''
 let busy = false
 let renewed = 0
 let leading = true
+/** This session started the recording being made: it says when it is done. */
+let recordingHere = false
+/** The longest recording, in seconds: the player's limit. */
+const MAX_RECORD = 600
 
 const READING = new Set(['Read', 'Grep', 'Glob', 'LS', 'ToolSearch', 'NotebookRead'])
 const RESEARCHING = new Set(['WebFetch', 'WebSearch'])
@@ -231,7 +235,23 @@ function asState(text: string): PlayerState | undefined {
     saved: typeof o.saved === 'string' ? o.saved : null,
     next: typeof o.next === 'string' ? o.next : null,
     style: str(o.style),
+    recording: asRecording(o.recording),
+    canRecord: 'recording' in o,
     version: str(o.version, '?').slice(0, 40),
+  }
+}
+
+function asRecording(v: unknown): Recording | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null
+  const r = v as Record<string, unknown>
+  if (typeof r.path !== 'string') return null
+  const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : 0)
+  return {
+    path: r.path.slice(0, 1000),
+    active: r.active === true,
+    seconds: num(r.seconds),
+    length: num(r.length),
+    error: typeof r.error === 'string' ? r.error.slice(0, 200) : null,
   }
 }
 
@@ -242,9 +262,9 @@ function saltPath(path: string): boolean {
   return absolute && (name === 'salt-lang' || name === 'salt-lang.exe') && !/[\0\n\r]/.test(path)
 }
 
-/** A saved song the pane may show in Finder: a full path to a .slt file. */
+/** A file the pane may show in Finder: a full path to a saved .slt song or a .wav recording. */
 function revealable(path: string): boolean {
-  return path.startsWith('/') && path.endsWith('.slt') && !/[\0\n\r]/.test(path)
+  return path.startsWith('/') && (path.endsWith('.slt') || path.endsWith('.wav')) && !/[\0\n\r]/.test(path)
 }
 
 async function call(
@@ -278,6 +298,11 @@ async function call(
       return undefined
     }
     const before = await read($, player)
+    // A recording this session started has finished: say where it is.
+    if (recordingHere && before?.recording?.active && state.recording && !state.recording.active && state.recording.path === before.recording.path) {
+      recordingHere = false
+      $.ui.toast(recordingDone(state.recording), { timeoutMs: 10_000 })
+    }
     if (state.song && before?.song?.title !== state.song.title) {
       heard.push(`${state.song.title} (${state.song.style}, ${state.song.summary})`)
       if (heard.length > 6) heard.shift()
@@ -496,10 +521,51 @@ async function save($: Api): Promise<string> {
   return text
 }
 
-/** Shows a saved song in Finder (or opens its folder elsewhere): only a full path to a .slt file. */
+/** How long a recording is, from what the person typed: `90`, `90s`, `2m`, `2 min`. Undefined when it is not a length. */
+function recordLength(words: string): number | undefined {
+  const m = /^(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?)?$/i.exec(words.trim())
+  if (!m) return undefined
+  const n = Number(m[1]) * (m[2] && /^m/i.test(m[2]) ? 60 : 1)
+  return Number.isFinite(n) ? n : undefined
+}
+
+function recordingDone(r: Recording): string {
+  return r.error
+    ? `salt music: the recording stopped: ${r.error}`
+    : `salt music: recorded ${Math.round(r.seconds)} s of music to ${r.path}`
+}
+
+/**
+ * Records what plays to a WAV file in the save folder, for `seconds` (60 unless said), or ends
+ * the recording being made. Says what happened.
+ */
+async function record($: Api, seconds?: number, stop = false): Promise<string> {
+  if (!stop && seconds !== undefined && !(seconds >= 1 && seconds <= MAX_RECORD)) {
+    return `A recording is 1 to ${MAX_RECORD} seconds (${MAX_RECORD / 60} minutes) long.`
+  }
+  if ((await read($, link)).status !== 'on' && !(await connect($))) return (await read($, link)).message || 'The music is not playing.'
+  const s = await call($, '/api/record', stop ? { stop: 1 } : seconds === undefined ? {} : { seconds })
+  if (!s?.recording) {
+    // A player from before salt 1.5.4 does not know the request.
+    const old = (await read($, player))?.canRecord === false
+    return old
+      ? `Recording needs salt-lang 1.5.4 or later; the player is ${(await read($, player))?.version ?? 'older'}. Update it with: cargo install salt-lang`
+      : (await read($, link)).message || 'Could not record.'
+  }
+  if (stop) {
+    const text = s.recording.active ? 'Stopping the recording.' : recordingDone(s.recording)
+    return text
+  }
+  recordingHere = true
+  const text = `Recording ${Math.round(s.recording.length)} s of what plays to ${s.recording.path}. /music record stop ends it sooner.`
+  $.ui.toast(text, { timeoutMs: 8_000 })
+  return text
+}
+
+/** Shows a saved song or recording in Finder (or opens its folder elsewhere): only a full path to a .slt or .wav file. */
 async function reveal($: Api, path: string) {
   if (!revealable(path)) {
-    $.ui.toast(`salt music shows only a saved song (a full path to a .slt file), not ${JSON.stringify(path.slice(0, 200))}.`, { timeoutMs: 10_000 })
+    $.ui.toast(`salt music shows only a saved song or recording (a full path to a .slt or .wav file), not ${JSON.stringify(path.slice(0, 200))}.`, { timeoutMs: 10_000 })
     return
   }
   // xdg-open takes no `--`; the path starts with / so it cannot pass for an option.
@@ -659,8 +725,10 @@ function activity(what: string): string {
 function summary(s: PlayerState | null, l: Link): string {
   if (l.status === 'error') return `salt music: ${l.message}`
   if (!s) return 'salt music: off.'
+  const r = s.recording
   return `salt music: ${s.playing ? `playing "${s.song?.title ?? ''}" (${s.song?.style ?? ''}, ${s.song?.summary ?? ''})` : 'paused'}` +
-    `${s.keep ? ', keeping this song' : ''}${s.saved ? `, saved at ${s.saved}` : ''}.`
+    `${s.keep ? ', keeping this song' : ''}${s.saved ? `, saved at ${s.saved}` : ''}` +
+    `${r?.active ? `, recording (${Math.round(r.seconds)} of ${Math.round(r.length)} s) to ${r.path}` : ''}.`
 }
 
 export const register: Register = on => {
@@ -671,26 +739,28 @@ export const register: Register = on => {
       name: 'music',
       // Runs at once, mid-turn too: waiting for the turn to end would end it, and Claude would stop.
       immediate: true,
-      description: 'Background music by salt that follows Claude: /music [lofi and chill | jazz | pause | next | save | keep | off]',
+      description: 'Background music by salt that follows Claude: /music [lofi and chill | jazz | pause | next | save | record [2m | stop] | keep | off]',
     })
     await $.tool.register({
       name: 'salt_music',
       title: 'salt music',
       description:
         'Background music by salt that follows what Claude is doing. Use it when the person asks for music ' +
-        '("start a jazz song while we work", "something chill", "skip this song", "save this song", "stop the music"). ' +
+        '("start a jazz song while we work", "something chill", "skip this song", "save this song", "record the next two minutes", "stop the music"). ' +
         'action: play (style optional: their words, e.g. "lofi and chill"), pause, next (a different kind of song), ' +
-        'save (writes the playing song as a .slt file), keep (hold this song), vary (new songs again), off (turn the feature off).',
+        'save (writes the playing song as a .slt file), record (writes what plays to a .wav file, for `seconds`, 60 unless said), ' +
+        'stop_recording, keep (hold this song), vary (new songs again), off (turn the feature off).',
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['play', 'pause', 'next', 'save', 'keep', 'vary', 'off'] },
+          action: { type: 'string', enum: ['play', 'pause', 'next', 'save', 'record', 'stop_recording', 'keep', 'vary', 'off'] },
           style: { type: 'string', description: 'the kind of music in their words, for play' },
+          seconds: { type: 'number', minimum: 1, maximum: 600, description: 'how long to record, for record' },
         },
         required: ['action'],
       },
-      searchHint: 'background music song play jazz lofi chill pause skip',
-      whenToUse: 'The person asks to play, change, skip, save or stop background music.',
+      searchHint: 'background music song play jazz lofi chill pause skip record',
+      whenToUse: 'The person asks to play, change, skip, save, record or stop background music.',
     })
     // Keep the pane current and the player alive while this session runs.
     $.clock.every(POLL_MS, () => {
@@ -750,6 +820,14 @@ export const register: Register = on => {
         return { text: 'salt music: writing a different kind of song; it comes in at the next bar.' }
       case 'save':
         return { text: `salt music: ${await save($)}` }
+      case 'record': {
+        if (/^(stop|end|off)$/i.test(arg.trim())) return { text: `salt music: ${await record($, undefined, true)}` }
+        const seconds = arg.trim() ? recordLength(arg) : undefined
+        if (arg.trim() && seconds === undefined) {
+          return { text: 'salt music: /music record takes a length (90, 90s, 2m) or stop; with nothing after it, it records a minute.' }
+        }
+        return { text: `salt music: ${await record($, seconds)}` }
+      }
       case 'keep':
         await keep($, true)
         break
@@ -793,7 +871,7 @@ export const register: Register = on => {
 
   // The model's own way in: "start a jazz song while we work".
   on('tool.call', { tool: TOOL }, async ($, e) => {
-    const input = e as unknown as { action?: string; style?: string }
+    const input = e as unknown as { action?: string; style?: string; seconds?: number }
     let message = ''
     try {
       switch (input.action) {
@@ -811,6 +889,12 @@ export const register: Register = on => {
           break
         case 'save':
           message = await save($)
+          break
+        case 'record':
+          message = await record($, typeof input.seconds === 'number' ? input.seconds : undefined)
+          break
+        case 'stop_recording':
+          message = await record($, undefined, true)
           break
         case 'keep':
           await keep($, true)
@@ -1014,6 +1098,14 @@ export const register: Register = on => {
           <Button key="band-toggle" label={s.playing ? 'Pause' : 'Play'} onPress={() => (s.playing ? pause($) : play($))} />
           <Button key="band-next" label="Next" dimColor onPress={() => nextSong($)} />
           <Button key="band-save" label={s.saved ? 'Saved ↗' : 'Save'} dimColor onPress={() => (s.saved ? reveal($, s.saved) : save($))} />
+          {s.canRecord ? (
+            <Button
+              key="band-record"
+              label={s.recording?.active ? `● ${Math.round(s.recording.seconds)} s` : 'Rec'}
+              dimColor={!s.recording?.active}
+              onPress={() => record($, undefined, !!s.recording?.active)}
+            />
+          ) : null}
           <Button key="band-off" label="✕" dimColor onPress={() => turnOff($)} />
         </Box>
       </Box>
@@ -1074,7 +1166,31 @@ export const register: Register = on => {
           <Button key="keep" onPress={() => keep($, !s.keep)}>
             {s.keep ? 'Keep changing' : 'Keep this song'}
           </Button>
+          {s.canRecord ? (
+            <Button key="record" onPress={() => record($, undefined, !!s.recording?.active)}>
+              {s.recording?.active ? 'Stop recording' : 'Record a minute'}
+            </Button>
+          ) : null}
         </Box>
+
+        {s.recording ? (
+          <Box flexDirection="column">
+            <Text dimColor>
+              {s.recording.active
+                ? `Recording to ${s.recording.path}: ${Math.round(s.recording.seconds)} of ${Math.round(s.recording.length)} s`
+                : s.recording.error
+                  ? `The recording stopped: ${s.recording.error}`
+                  : `Recorded ${Math.round(s.recording.seconds)} s to ${s.recording.path}`}
+            </Text>
+            {!s.recording.active && !s.recording.error && revealable(s.recording.path) ? (
+              <Box flexDirection="row" gap={1}>
+                <Button key="reveal-recording" dimColor onPress={() => reveal($, s.recording!.path)}>
+                  Show the recording
+                </Button>
+              </Box>
+            ) : null}
+          </Box>
+        ) : null}
 
         {s.saved ? (
           <Box flexDirection="column">

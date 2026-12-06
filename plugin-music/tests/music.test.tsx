@@ -27,6 +27,8 @@ function fakePlayer() {
     moods: ['focus', 'work', 'tension'],
     song: { number: 1, title: 'Paper Compiler', style: 'lofi', summary: 'D major, 80 bpm, rhodes and kalimba' },
     saved: null as string | null, next: null as string | null, style: 'lofi', version: '1.4.0', player: 'salt-mood',
+    // Left out, like a player from before 1.5.4; null once a test makes it a newer one.
+    recording: undefined as undefined | null | { path: string; active: boolean; seconds: number; length: number; error: string | null },
   }
   const answer = (url: string, method: string, body?: unknown, headers?: Record<string, string>) => {
     const u = new URL(url)
@@ -45,6 +47,15 @@ function fakePlayer() {
     if (u.pathname === '/api/play') state.playing = true
     if (u.pathname === '/api/save') state.saved = '/Users/me/Music/salt/paper_compiler.slt'
     if (u.pathname === '/api/next') state.next = 'Glass Harbour'
+    if (u.pathname === '/api/record') {
+      if (state.recording === undefined) return { status: 404, ok: false, headers: {}, text: 'not found' }
+      const length = Number(q.get('seconds') ?? 60)
+      if (q.get('stop') === '1') {
+        if (state.recording) state.recording = { ...state.recording, active: false, length: state.recording.length }
+      }
+      else if (state.recording?.active) return { status: 400, ok: false, headers: {}, text: 'Already recording' }
+      else state.recording = { path: '/Users/me/Music/salt/paper_compiler_recording.wav', active: true, seconds: 0, length, error: null }
+    }
     return { status: 200, ok: true, headers: {}, text: JSON.stringify(state) }
   }
   return { heard, bodies, bare, state, answer }
@@ -54,6 +65,8 @@ type Answer = ReturnType<ReturnType<typeof fakePlayer>['answer']>
 
 // The commands the mod registered, as it registered them.
 const commands: Record<string, unknown>[] = []
+// What the mod's toasts said.
+const toasts: string[] = []
 
 /** The hooks around the mod; `fetch` stands in for the player when a test needs another answer. */
 function engine(
@@ -77,7 +90,7 @@ function engine(
   on('tool.register', () => ({ value: { tool: 'mcp__salt-music__salt_music' } }))
   on('clock.every', () => ({ value: undefined }))
   on('clock.sleep', async () => { await new Promise(r => setTimeout(r, 20)); return { value: undefined } })
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => { toasts.push(JSON.stringify(e)); return { value: undefined } })
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   on('model.complete', () => ({
@@ -704,4 +717,82 @@ test('the stats say why the song was picked', async ($, on) => {
   await tick()
   expect((await pane.find({ type: 'Text', text: /^Why this song: / }))?.text).toBe('Why this song: it fits the work: reading and thinking')
   await pane.unmount()
+})
+
+test('/music record records what plays, for as long as asked, and says where it went', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  toasts.length = 0
+  const ran: string[][] = []
+  on('process.run', (_, e) => { ran.push((e as { argv: string[] }).argv); return { value: { exitCode: 0, stdout: '', stderr: '' } } })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+
+  // An older player has no recording, and the band has no button for it.
+  const old = await $.command.run({ command: 'music', args: 'record' } as never)
+  expect(JSON.stringify(old)).toContain('needs salt-lang 1.5.4')
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+  await tick()
+  expect(await band.find({ key: 'band-record' })).toBeFalsy()
+
+  // A newer one.
+  player.state.recording = null
+  await $.command.run({ command: 'music', args: 'keep' } as never)
+  await tick()
+  expect(await band.find({ key: 'band-record' })).toBeTruthy()
+  player.heard.length = 0
+  for (const arg of ['record soon', 'record -5', 'record 2h']) {
+    const reply = await $.command.run({ command: 'music', args: arg } as never)
+    expect(JSON.stringify(reply)).toContain('takes a length')
+  }
+  const tooLong = await $.command.run({ command: 'music', args: 'record 11m' } as never)
+  expect(JSON.stringify(tooLong)).toContain('1 to 600 seconds')
+  expect(player.heard.filter(h => h.startsWith('/api/record'))).toEqual([])
+
+  const started = await $.command.run({ command: 'music', args: 'record 2m' } as never)
+  expect(player.heard.at(-1)).toBe('/api/record?seconds=120')
+  expect(JSON.stringify(started)).toContain('Recording 120 s')
+  expect(JSON.stringify(started)).toContain('paper_compiler_recording.wav')
+  const again = await $.command.run({ command: 'music', args: 'record' } as never)
+  expect(JSON.stringify(again)).toContain('Already recording')
+
+  // It ends: the next poll says where the file is.
+  player.state.recording = { ...player.state.recording!, active: false, seconds: 120 }
+  await $.command.run({ command: 'music', args: 'keep' } as never)
+  await tick()
+  expect(toasts.some(t => t.includes('recorded 120 s of music to /Users/me/Music/salt/paper_compiler_recording.wav'))).toBe(true)
+
+  // The pane shows it in Finder.
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await tick()
+  await pane.press({ key: 'reveal-recording' })
+  await tick()
+  expect(ran.at(-1)?.at(-1)).toBe('/Users/me/Music/salt/paper_compiler_recording.wav')
+
+  // The band's button records a minute, then stops it.
+  await band.press({ key: 'band-record' })
+  await tick()
+  expect(player.heard.at(-1)).toBe('/api/record')
+  await band.press({ key: 'band-record' })
+  await tick()
+  expect(player.heard.at(-1)).toBe('/api/record?stop=1')
+  await band.unmount()
+  await pane.unmount()
+})
+
+test('the model can record and stop a recording', async ($, on) => {
+  const player = fakePlayer()
+  player.state.recording = null
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+  const started = await $.tool.call({ tool: 'mcp__salt-music__salt_music', action: 'record', seconds: 30 } as never)
+  expect(player.heard.at(-1)).toBe('/api/record?seconds=30')
+  expect(JSON.stringify(started)).toContain('Recording 30 s')
+  await $.tool.call({ tool: 'mcp__salt-music__salt_music', action: 'stop_recording' } as never)
+  expect(player.heard.at(-1)).toBe('/api/record?stop=1')
 })

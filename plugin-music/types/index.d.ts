@@ -19,7 +19,21 @@ export type PlayerState = {
   next: string | null
   /** The style new songs keep to. */
   style: string
+  /** A recording of what plays to a WAV file: being made, or the last one made. */
+  recording: Recording | null
+  /** The player can record (salt 1.5.4 and later). */
+  canRecord: boolean
   version: string
+}
+
+export type Recording = {
+  path: string
+  active: boolean
+  /** Seconds recorded so far. */
+  seconds: number
+  /** Seconds asked for. */
+  length: number
+  error: string | null
 }
 
 /** Whether this session reaches the player. */

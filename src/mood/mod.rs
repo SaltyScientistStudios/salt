@@ -20,6 +20,8 @@
 //! pause button and a save button (`POST /api/save` writes the playing song to `~/Music/salt`).
 //! Without a song or a style it starts with `examples/songs/work_moods.slt`.
 
+mod record;
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use salt::compose::{self, Brief, Song};
 use salt::game::{GameMusic, When};
@@ -69,6 +71,8 @@ salt-lang mood [song.slt] [--style WORDS] [--port N]
                \"hold\": true when the listener chose the style, so variations keep to it)
     /api/keep?on=1   /api/rest   /api/volume?value=0.8   /api/sting?name=done
     /api/next[?style=same] (skips to a different kind of song at the next bar; same: in the same style)
+    /api/record?seconds=60 (records what plays, up to 600 s, to <title>_recording.wav in --save-dir)
+    /api/record?stop=1 (ends the recording early, keeping what was recorded)
     /api/save (writes the playing song to --save-dir, default ~/Music/salt, as title.slt)
     /api/play   /api/stop   /api/quit
   GET /api/state answers what is playing (intensity: asked for; layers: playing now; towards:
@@ -132,8 +136,10 @@ struct Shared {
     /// Milliseconds since `started` of the last request.
     last_request: AtomicU64,
     started: Instant,
-    /// Where `/api/save` writes songs.
+    /// Where `/api/save` writes songs and `/api/record` recordings.
     save_dir: PathBuf,
+    /// Records what the audio callback plays.
+    recorder: Arc<record::Recorder>,
 }
 
 impl Shared {
@@ -291,9 +297,13 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     let audio = music.clone();
+    let (recorder, tap) = record::Recorder::new(config.sample_rate().0, channels);
     let stream = match device.build_output_stream(
         &config.into(),
-        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| audio.fill(out, channels),
+        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            audio.fill(out, channels);
+            tap.copy(out);
+        },
         |e| eprintln!("audio error: {}", e),
         None,
     ) {
@@ -344,6 +354,7 @@ pub fn run(args: &[String]) -> i32 {
         last_request: AtomicU64::new(0),
         started: now,
         save_dir: option(args, "--save-dir").map(PathBuf::from).unwrap_or_else(default_save_dir),
+        recorder,
     });
     if playing {
         let _ = music.go_to(&format!("{}/{}", first.name, mood), When::Now, 0.3);
@@ -361,6 +372,7 @@ pub fn run(args: &[String]) -> i32 {
                 eprintln!("No request for {:.0} seconds: stopping.", seconds);
                 ticking.music.stop(1.5);
                 std::thread::sleep(Duration::from_millis(1600));
+                ticking.recorder.finish(Duration::from_secs(2));
                 std::process::exit(0);
             }
         }
@@ -383,6 +395,7 @@ pub fn run(args: &[String]) -> i32 {
             if let Ok(Reply::Quit) = handle(stream, &shared, port) {
                 shared.music.stop(0.8);
                 std::thread::sleep(Duration::from_millis(900));
+                shared.recorder.finish(Duration::from_secs(2));
                 std::process::exit(0);
             }
         });
@@ -809,6 +822,7 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result
             Ok(Reply::Done)
         }
         ("POST", "/api/save") => save(shared).map(|_| Reply::Done),
+        ("POST", "/api/record") => record(shared, &get).map(|_| Reply::Done),
         ("POST", "/api/next") => {
             next_song(shared, get("style").as_deref() == Some("same"));
             Ok(Reply::Done)
@@ -877,6 +891,21 @@ fn set_mood(shared: &Shared, get: &dyn Fn(&str) -> Option<String>, reason: &str,
     Ok(())
 }
 
+/// `/api/record?seconds=N` starts a recording of what plays (60 s unless it says);
+/// `/api/record?stop=1` ends it early.
+fn record(shared: &Shared, get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    if get("stop").as_deref() == Some("1") {
+        shared.recorder.stop();
+        return Ok(());
+    }
+    let seconds = match get("seconds") {
+        None => 60.0,
+        Some(v) => v.parse::<f32>().map_err(|_| format!("`seconds` is a number from 1 to {}", record::MAX_SECONDS))?,
+    };
+    let title = shared.wish().song.title.clone();
+    shared.recorder.start(&shared.save_dir, &file_stem(&title), seconds).map(|_| ())
+}
+
 /// `~/Music/salt`: where saved songs go unless `--save-dir` says otherwise.
 fn default_save_dir() -> PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
@@ -901,9 +930,9 @@ fn save(shared: &Shared) -> Result<(), String> {
     Ok(())
 }
 
-fn save_song(dir: &std::path::Path, title: &str, source: &str) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot make {}: {}", dir.display(), e))?;
-    let mut stem: String = title
+/// A song title as a file name: `Late Night, Study` is `late_night_study`.
+fn file_stem(title: &str) -> String {
+    let stem = title
         .chars()
         .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
         .collect::<String>()
@@ -912,8 +941,15 @@ fn save_song(dir: &std::path::Path, title: &str, source: &str) -> Result<PathBuf
         .collect::<Vec<_>>()
         .join("_");
     if stem.is_empty() {
-        stem = "song".into();
+        "song".into()
+    } else {
+        stem
     }
+}
+
+fn save_song(dir: &std::path::Path, title: &str, source: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot make {}: {}", dir.display(), e))?;
+    let stem = file_stem(title);
     for n in 1..1000 {
         let name = if n == 1 { format!("{}.slt", stem) } else { format!("{}_{}.slt", stem, n) };
         let path = dir.join(name);
@@ -951,6 +987,7 @@ fn state_json(shared: &Shared) -> String {
         "next": wish.next,
         "notes": wish.brief_notes,
         "style": wish.brief.style.clone().unwrap_or_else(|| wish.song.style.clone()),
+        "recording": shared.recorder.take().map(|t| t.json()),
         "version": env!("CARGO_PKG_VERSION"),
         // How a client knows it reached salt's mood player and not something else on the port.
         "player": "salt-mood",
