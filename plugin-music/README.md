@@ -21,9 +21,9 @@ machine. A fun extra: it is off until you start it, and one button turns it off 
 - `/music pause`, `/music play`, `/music louder`, `/music softer`, `/music volume 40`.
 - `/music sounds`: what the songs play on, and the steps to make them sound better.
 - `/music soundfont ~/Documents/soundfonts/MyGM.sf2`: play the songs on a General MIDI SoundFont
-  of yours, for every instrument it has (salt 1.5.4 or later). `/music soundfont none` undoes it.
+  of yours, for every instrument it has (salt 1.6.0 or later). `/music soundfont none` undoes it.
   Songs on your font stay on your machine.
-- Many SoundFonts? Run `salt-lang setup map` in a terminal (salt 1.5.4 or later): it matches all
+- Many SoundFonts? Run `salt-lang setup map` in a terminal (salt 1.6.0 or later): it matches all
   of them to the instruments the songs play, and each song then takes one font, or one folder of
   fonts, as its palette. `salt-lang setup map none` undoes it. While there is a map, it is used in
   place of a font linked with `/music soundfont`.

@@ -564,7 +564,7 @@ async function linkSoundfont($: Api, path: string): Promise<string> {
   ].join('\n')
   try {
     const r = await $.process.run(['/bin/sh', '-c', script, 'sh', font, ...(own ? [own] : []), 'salt-lang'], { timeoutMs: 30_000 })
-    if (r.exitCode === 3) return 'salt music: linking a SoundFont needs salt 1.5.4 or later (cargo install salt-lang).'
+    if (r.exitCode === 3) return 'salt music: linking a SoundFont needs salt 1.6.0 or later (cargo install salt-lang).'
     const said = (r.exitCode === 0 ? r.stdout : r.stderr || r.stdout).trim()
     return `salt music: ${said}${r.exitCode === 0 ? '\nThe next song uses it: /music next to hear one now.' : ''}`
   } catch (error) {
@@ -1161,7 +1161,7 @@ export const register: Register = on => {
 
         <Box flexDirection="column">
           <Text bold>Sounds</Text>
-          <Text dimColor>{s.sounds ? `The songs play on ${s.sounds.on}.` : 'salt 1.5.4 and later say here what the songs play on.'}</Text>
+          <Text dimColor>{s.sounds ? `The songs play on ${s.sounds.on}.` : 'salt 1.6.0 and later say here what the songs play on.'}</Text>
           {s.sounds?.tip ? <Text dimColor>{`Better: ${s.sounds.tip}.`}</Text> : null}
           <Text dimColor>/music sounds shows the setup steps.</Text>
         </Box>
