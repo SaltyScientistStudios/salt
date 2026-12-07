@@ -21,7 +21,7 @@ export type PlayerState = {
   style: string
   version: string
   /** What the songs play on, and the next step to a better sound (empty when there is none).
-   * Players before salt 1.5.4 leave it out. */
+   * Players before salt 1.6.0 leave it out. */
   sounds?: { on: string; tip: string }
 }
 
