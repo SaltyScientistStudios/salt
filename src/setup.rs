@@ -521,6 +521,15 @@ pub fn status() -> String {
     } else {
         out.push_str("- own: put your own .sfz instruments, SoundFonts (.sf2) or folders of samples named by note (\"Piano C4.wav\"), in ~/Music/Samples or ~/Documents/soundfonts.\n");
     }
+    if let Some(map) = crate::soundmap::load() {
+        out.push_str(&format!(
+            "- map: composed music plays on your SoundFonts, one palette per song ({}). {} `salt-lang setup map` rescans.\n",
+            tilde(&crate::soundmap::map_path()),
+            map.summary().replace('\n', " ").trim_end()
+        ));
+    } else if own.instruments > 0 {
+        out.push_str("- map: `salt-lang setup map` matches all your SoundFonts to the instruments composed music plays (compose_song, salt-lang mood), one game's palette per song.\n");
+    }
     match soundfont() {
         Some(font) => {
             let (found, drums) = crate::soundfont::presets(&font).map(|p| crate::compose::fonts::coverage(&p)).unwrap_or_default();

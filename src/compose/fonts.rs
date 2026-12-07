@@ -89,7 +89,7 @@ fn gm_program(name: &str) -> Option<u16> {
 }
 
 /// The General MIDI drum kit (bank 128) of each kit compose writes.
-fn gm_kit(name: &str) -> Option<u16> {
+pub fn gm_kit(name: &str) -> Option<u16> {
     Some(match name {
         "Standard" => 0,
         "Room" => 8,

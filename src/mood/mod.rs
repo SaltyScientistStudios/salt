@@ -91,6 +91,8 @@ struct Loaded {
     saved: Option<PathBuf>,
     /// How salt wrote it (feel, instruments), for a next song to move away from.
     made: Option<Arc<Song>>,
+    /// Which of the user's own fonts it plays on.
+    local: compose::LocalSounds,
 }
 
 struct Wish {
@@ -191,7 +193,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--print") {
         // Write one song and show it, to read, keep or edit.
         let seed = option(args, "--seed").and_then(|s| s.parse::<u64>().ok()).unwrap_or_else(seed);
-        print!("{}", compose::on_linked_soundfont(compose::compose(&Brief { style, ..Brief::default() }, seed)).0.source);
+        print!("{}", compose::on_local_sounds(compose::compose(&Brief { style, ..Brief::default() }, seed), seed).0.source);
         return 0;
     }
 
@@ -221,6 +223,7 @@ pub fn run(args: &[String]) -> i32 {
                         source: Arc::from(s.as_str()),
                         saved: Some(p.clone()),
                         made: None,
+                        local: compose::LocalSounds::default(),
                     },
                 )
             }
@@ -230,23 +233,28 @@ pub fn run(args: &[String]) -> i32 {
             }
         },
         (None, Some(_)) => {
-            let song = compose::on_linked_soundfont(compose::compose(&brief, seed())).0;
-            (song.source.clone(), None, loaded(1, &song))
+            let seed = seed();
+            let (song, local) = compose::on_local_sounds(compose::compose(&brief, seed), seed);
+            (song.source.clone(), None, loaded(1, &song, &local))
         }
-        (None, None) => (
-            DEFAULT_SONG.to_string(),
-            None,
-            Loaded {
-                name: "song1".into(),
-                number: 1,
-                title: "Work Moods".into(),
-                style: "lo-fi hip-hop".into(),
-                summary: "D major, 80 bpm, rhodes and kalimba".into(),
-                source: Arc::from(DEFAULT_SONG),
-                saved: None,
-                made: None,
-            },
-        ),
+        (None, None) => {
+            let (source, local) = compose::source_on_local_sounds(DEFAULT_SONG, seed());
+            (
+                source.clone(),
+                None,
+                Loaded {
+                    name: "song1".into(),
+                    number: 1,
+                    title: "Work Moods".into(),
+                    style: "lo-fi hip-hop".into(),
+                    summary: "D major, 80 bpm, rhodes and kalimba".into(),
+                    source: Arc::from(source.as_str()),
+                    saved: None,
+                    made: None,
+                    local,
+                },
+            )
+        }
     };
     // A song of your own plays as it is; salt's own vary.
     let vary = if path.is_some() && vary.is_none() { None } else { Some(vary.unwrap_or(4.0)) }
@@ -394,24 +402,27 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// What the songs play on (`on`), and the next step to a better sound (`tip`, or empty).
-fn sounds() -> serde_json::Value {
+/// What the playing song plays on (`on`), and the next step to a better sound (`tip`,
+/// or empty).
+fn sounds(local: &compose::LocalSounds) -> serde_json::Value {
     let shippable = salt::setup::samples_root().join("shippable/MuseScore_General/MuseScore_General.sf3");
+    let rest = if shippable.is_file() { "MuseScore_General" } else { "salt's built-in synths" };
+    let mapped = salt::soundmap::map_path().is_file();
     let (on, tip) = if !salt::driver::samples_enabled() {
         ("salt's built-in synths: samples are turned off".to_string(), "salt-lang setup turns them on".to_string())
-    } else if let Some(font) = salt::setup::soundfont() {
-        let name = font.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let rest = if shippable.is_file() { "MuseScore_General for what it lacks" } else { "built-in synths for what it lacks" };
-        (format!("your SoundFont \"{}\", {}", name, rest), String::new())
+    } else if local.any() {
+        (format!("your SoundFonts: {}; {} for the rest", local.describe(), rest), String::new())
+    } else if mapped || salt::setup::soundfont().is_some() {
+        (format!("{}: none of your fonts plays its instruments", rest), String::new())
     } else if shippable.is_file() {
         (
             "the shippable set (MuseScore_General)".to_string(),
-            "your own General MIDI SoundFont can voice them: salt-lang setup soundfont <file.sf2>".to_string(),
+            "your own SoundFonts can play them: salt-lang setup map matches them to instruments".to_string(),
         )
     } else {
         ("salt's built-in synths".to_string(), "real instruments sound far better: salt-lang setup download shippable (140 MB)".to_string())
     };
-    json!({ "on": on, "tip": tip })
+    json!({ "on": on, "tip": tip, "palette": local.palette })
 }
 
 /// Keep this song, or let the songs change again.
@@ -436,7 +447,7 @@ fn is_next(next_name: Option<&str>, song: &Loaded) -> bool {
     next_name == Some(song.name.as_str())
 }
 
-fn loaded(number: u32, song: &Song) -> Loaded {
+fn loaded(number: u32, song: &Song, local: &compose::LocalSounds) -> Loaded {
     Loaded {
         name: format!("song{}", number),
         number,
@@ -446,6 +457,7 @@ fn loaded(number: u32, song: &Song) -> Loaded {
         source: Arc::from(song.source.as_str()),
         saved: None,
         made: Some(Arc::new(song.clone())),
+        local: local.clone(),
     }
 }
 
@@ -602,9 +614,9 @@ fn new_song_at(shared: &Arc<Shared>, brief: Brief, when: When, step: bool) {
     if wish.recent.len() > 200 {
         wish.recent.remove(0);
     }
-    // On the user's own SoundFont, when one is linked in setup.
-    let song = compose::on_linked_soundfont(song).0;
-    let next = loaded(number, &song);
+    // On the user's own SoundFonts: the sound map's palette for this song, or the linked font.
+    let (song, local) = compose::on_local_sounds(song, seed() ^ number as u64);
+    let next = loaded(number, &song, &local);
     // A newer song replaces one still being written: stop rendering that one.
     if let Some(old) = wish.next_name.take() {
         shared.music.unload_song(&old);
@@ -973,7 +985,7 @@ fn state_json(shared: &Shared) -> String {
         "reason": wish.reason,
         "resting": wish.resting.is_some(),
         "keep": wish.keep,
-        "sounds": sounds(),
+        "sounds": sounds(&wish.song.local),
         "hold": wish.brief.hold,
         "bar": s.bar,
         "moods": MOODS,
@@ -1090,7 +1102,8 @@ mod tests {
     #[test]
     fn a_song_on_the_way_is_known_by_its_name_not_its_title() {
         let song = compose::compose(&Brief::default(), 7);
-        let (first, second) = (loaded(1, &song), loaded(2, &song));
+        let none = compose::LocalSounds::default();
+        let (first, second) = (loaded(1, &song, &none), loaded(2, &song, &none));
         assert_eq!(first.title, second.title);
         // The first render finishing must not take the place of the second, asked later.
         assert!(!is_next(Some(second.name.as_str()), &first));
@@ -1101,7 +1114,8 @@ mod tests {
     fn keeping_a_song_drops_the_one_being_written_to_follow_it() {
         let music = GameMusic::new(48_000);
         let song = compose::compose(&Brief::default(), 7);
-        let (playing, next) = (loaded(1, &song), loaded(2, &song));
+        let none = compose::LocalSounds::default();
+        let (playing, next) = (loaded(1, &song, &none), loaded(2, &song, &none));
         music.load_song_with(&next.name, DEFAULT_SONG, None, false).unwrap();
         let now = Instant::now();
         let mut wish = Wish {

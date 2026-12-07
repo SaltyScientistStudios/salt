@@ -121,6 +121,7 @@ pub mod sampler;
 pub mod setup;
 pub mod snes;
 pub mod soundfont;
+pub mod soundmap;
 pub mod synth;
 
 // The compiler's stages and the CLI's tools. Public so the `salt-lang` binary

@@ -80,7 +80,7 @@ Kontakt, HALion, Spitfire LABS and Native Instruments' libraries lock their samp
 synthesizers (Alchemy, Wavetable, any VST synth) have no samples to read. To use one of those
 sounds, record a note every few semitones into WAV files named by note, and use the folder.
 
-## 5. Voice composed music with your own SoundFont
+## 5. Voice composed music with your own SoundFonts
 
 `compose_song`, `salt-lang mood` and salt-music's `/music` write songs for the shippable set. To hear
 them on a General MIDI SoundFont of yours instead, link it:
@@ -94,8 +94,36 @@ a flute) and its drum kit then come from it. The rest still come from the shippa
 reports which instruments the font covers. A font that numbers its presets its own way links, but
 it sounds wrong, so listen to a song or two. `salt-lang setup soundfont none` unlinks it.
 
-Songs written this way use your font, so they play only on your machine. Never put them inside a
-game.
+### Many SoundFonts: the sound map
+
+With many fonts, some of them whole General MIDI banks and others one instrument each, let salt
+match them to instruments:
+
+```bash
+salt-lang setup map                     # scan the own folders above and the linked SoundFont
+salt-lang setup map ~/Music/MyFonts     # or scan one folder
+```
+
+The scan reads every font in the folders, finds the instruments compose writes by preset and file
+name (a font named `Harp.sf2`, or a preset named `Pan Flute`), and measures each sound's tuning
+and range. It groups the sounds into palettes: one General MIDI bank, or one folder of single
+instruments. It prints the palettes and the instruments none of your fonts plays. The map goes in
+`sounds.json`, next to salt's `config.json`.
+
+Each composed song then picks one palette, so its instruments sound like they belong together. The
+instruments the palette lacks come from your other fonts, and the rest from the shippable set. A
+sound measured off pitch gets the `tune` that corrects it.
+
+To steer it, edit `sounds.json`:
+
+- `"pins": {"harp": "~/Documents/soundfonts/Harp.sf2#0:0"}` always plays that sound for the harp.
+- `"bans": ["~/Documents/soundfonts/Bad.sf2#0:0", "kingdom_hearts/KH2"]` leaves out a sound, or a
+  whole palette by the name the scan printed.
+
+`salt-lang setup map` again rescans and keeps your pins and bans. `salt-lang setup map none`
+removes the map. While there is a map, it is used in place of the linked SoundFont.
+
+Songs written with your fonts play only on your machine. Never put them inside a game.
 
 ## 6. Check how it sounds
 

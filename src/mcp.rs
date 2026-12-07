@@ -242,11 +242,12 @@ impl Server {
                     }
                     "choose" => crate::setup::choose(&sources),
                     "download" => crate::setup::download(&sources),
+                    "map" => crate::soundmap::make(args.get("path").and_then(|v| v.as_str()), &|_, _| {}),
                     "soundfont" => match args.get("path").and_then(|v| v.as_str()) {
                         Some(path) => crate::setup::link_soundfont(path),
                         None => Err("Pass the SoundFont as `path` (a .sf2 or .sf3 file), or \"none\" to unlink it".into()),
                     },
-                    other => Err(format!("Unknown action '{}': use status, choose, download or soundfont", other)),
+                    other => Err(format!("Unknown action '{}': use status, choose, download, map or soundfont", other)),
                 }
             }
             "play_song" => self.play_song(args),
@@ -924,15 +925,15 @@ fn compose_song(args: &Value) -> Result<String, String> {
         .get("seed")
         .and_then(|v| v.as_u64())
         .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1));
-    let (song, moved) = crate::compose::on_linked_soundfont(crate::compose::compose(&brief, seed));
+    let (song, local) = crate::compose::on_local_sounds(crate::compose::compose(&brief, seed), seed);
     let wrote = write_new_song(args, &song.source)?;
     let [focus, work, tension] = &song.genres;
     let mut unknown = if named.is_none() { format!("No genre in \"{}\", so it is {}. ", words, song.style) } else { String::new() };
     unknown.extend(song.notes.iter().map(|n| format!("{} ", n)));
-    if !moved.is_empty() {
+    if local.any() {
         unknown.push_str(&format!(
-            "{} play on the SoundFont linked in setup: this song stays on this machine, never inside a game (setup_samples action \"soundfont\" with path \"none\" writes songs on the shippable set). ",
-            moved.join(", ")
+            "It plays on your own SoundFonts ({}): this song stays on this machine, never inside a game (setup_samples action \"map\" or \"soundfont\" with path \"none\" writes songs on the shippable set). ",
+            local.describe()
         ));
     }
     Ok(format!(
@@ -1319,10 +1320,10 @@ fn tool_list() -> Value {
         {
             "name": "setup_samples",
             "title": "Set up sample libraries",
-            "description": "Which instrument samples salt uses. Call it first. action \"status\" (default): what is on this machine (Logic Pro's or GarageBand's library, Ableton Live's Sampler and Simpler instruments, Decent Sampler instruments, Reason, the free libraries: the shippable set (FreePats + MuseScore_General, 140 MB, made to go inside a game; VSCO and Salamander may ship too), VSCO 2, Salamander piano and Sonatina, the user's own SFZ files and SoundFonts), what is in use and which may ship in a game. action \"choose\" with `sources` (e.g. [\"shippable\", \"logic\"], or [\"builtin\"] for synthesized sounds only) saves the choice; instrument_catalog and find_instruments then offer only those. action \"download\" with `sources` fetches free libraries in the background (ask the user first, with the size). action \"soundfont\" with `path` (a General MIDI .sf2/.sf3 of the user's, or \"none\") links it for composed music: compose_song and the mood player take each instrument the font has from it; such songs stay on this machine, never inside a game. Never choose, download or link without the user's answer.",
+            "description": "Which instrument samples salt uses. Call it first. action \"status\" (default): what is on this machine (Logic Pro's or GarageBand's library, Ableton Live's Sampler and Simpler instruments, Decent Sampler instruments, Reason, the free libraries: the shippable set (FreePats + MuseScore_General, 140 MB, made to go inside a game; VSCO and Salamander may ship too), VSCO 2, Salamander piano and Sonatina, the user's own SFZ files and SoundFonts), what is in use and which may ship in a game. action \"choose\" with `sources` (e.g. [\"shippable\", \"logic\"], or [\"builtin\"] for synthesized sounds only) saves the choice; instrument_catalog and find_instruments then offer only those. action \"download\" with `sources` fetches free libraries in the background (ask the user first, with the size). action \"soundfont\" with `path` (a General MIDI .sf2/.sf3 of the user's, or \"none\") links it for composed music. action \"map\" (a minute or two) scans all the user's SoundFonts instead, by General MIDI program or by the instrument their names say, measures each and saves a sound map: each composed song then takes one palette (a game's fonts, or a General MIDI bank). compose_song and the mood player use either; such songs stay on this machine, never inside a game. Never choose, download, map or link without the user's answer.",
             "inputSchema": {"type": "object", "properties": {
-                "action": {"type": "string", "enum": ["status", "choose", "download", "soundfont"]},
-                "path": {"type": "string", "description": "For soundfont: the .sf2 or .sf3 file, or \"none\" to unlink it."},
+                "action": {"type": "string", "enum": ["status", "choose", "download", "map", "soundfont"]},
+                "path": {"type": "string", "description": "For soundfont: the .sf2 or .sf3 file, or \"none\" to unlink it. For map: a folder to scan instead of the usual ones, or \"none\" to remove the map."},
                 "sources": {"type": "array", "items": {"type": "string"}, "description": "Source ids: shippable, logic, garageband, ableton, decentsampler, vsco, salamander, sonatina, own, builtin."}
             }}
         },
