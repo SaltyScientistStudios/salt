@@ -74,7 +74,9 @@ impl Levels {
     }
 
     /// Render the song offline once and read its levels.
+    /// Measured at the rate the song will play at (see [`Performance::new`]).
     pub fn measure(engine: &MusicEngine, sample_rate: u32, looping: bool) -> Levels {
+        let sample_rate = sample_rate.clamp(*crate::driver::SAMPLE_RATES.start(), *crate::driver::SAMPLE_RATES.end());
         Levels::of_render(&engine.render_with(sample_rate, &RenderOptions { seamless_loop: looping, ..RenderOptions::default() }))
     }
 }
@@ -372,6 +374,8 @@ pub struct Performance {
     reverb: Option<(Convolver, f32)>,
     /// What the reverb is (amount, room), to tell whether a new version can keep its tail.
     reverb_kind: (u32, Option<String>),
+    /// Seconds (heard, whatever the speed) the hall and the echo ring past the song's end.
+    tail: f64,
     routing: Routing,
     echo: Option<Echo>,
     track_gain: Vec<Vec<f32>>,
@@ -484,6 +488,13 @@ impl Performance {
             last_kick: None,
             reverb,
             reverb_kind: (reverb_amount.to_bits(), engine.room.as_ref().map(|r| r.name.clone())),
+            tail: [
+                4.0,
+                if reverb_amount > 0.0 { crate::reverb::tail_for(reverb_amount, engine.room.as_deref()) } else { 0.0 },
+                routing.echo_beat.map_or(0.0, Echo::tail_seconds),
+            ]
+            .into_iter()
+            .fold(0.0, f64::max),
             routing,
             echo: routing.echo_beat.map(|beat| Echo::new(beat, sample_rate)),
             track_gain: vec![vec![1.0; BLOCK]; count],
@@ -963,7 +974,9 @@ impl Performance {
         }
         self.frame = end;
         self.prepare(false);
-        if !self.looping && self.cursor >= self.events.len() && self.voices.is_empty() && self.time_at(end as f64) > self.seconds + 4.0 {
+        // (The tail is heard time: at four times the speed the song ends sooner, its hall does not.)
+        let past_end = (end as f64 - self.frame_at(self.seconds)) / self.sample_rate as f64;
+        if !self.looping && self.cursor >= self.events.len() && self.voices.is_empty() && past_end > self.tail {
             self.finished = true;
         }
     }
@@ -1140,6 +1153,10 @@ impl Performance {
             self.echo = old.echo.take();
         }
         self.finished = false;
+        // A line with effects is one sound for its whole section: the old version's would
+        // play on to its end. Fade it, and join this version's partway, as a jump does.
+        self.fade_lines();
+        self.join_lines_at(position);
     }
 }
 
@@ -1558,11 +1575,13 @@ fn work(mut performance: Performance, shared: Arc<Shared>) {
         let latest = shared.wishes.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if adopted {
             // The new version hears every wish again (by track name).
+            // (The volume and the last jump carried over are those the old version
+            // applied: one asked for since, in the same block, still has to be heard.)
             let mut neutral = Wishes {
                 speed: performance.speed,
                 transpose: performance.transpose,
-                volume: latest.volume,
-                seek: latest.seek,
+                volume: seen.volume,
+                seek: seen.seek,
                 ..Wishes::default()
             };
             performance.apply(&latest, &mut neutral);
@@ -2032,6 +2051,74 @@ mod tests {
         assert!((next.time_at(bar) - 2.4).abs() < 1e-6, "{}", next.time_at(bar));
         next.next_block(&mut l, &mut r);
         assert!(next.voices.iter().any(|v| (v.start as f64 - bar).abs() < rate as f64 * 0.01), "bar 2 starts on the bar line");
+    }
+
+    #[test]
+    fn test_an_edit_to_a_line_with_effects_is_heard_at_the_swap() {
+        let rate = 22_050;
+        let song = |note: &str| {
+            compile(&format!("@salt 1\ntempo 120\nsection a\n  sine lowpass 5000 w{n} | w{n} | w{n} | w{n} |\nend\n", n = note))
+        };
+        let (first, second) = (song("A4"), song("C5"));
+        let levels = Levels::measure(&first, rate, true);
+        let mut playing = Performance::new(&first, rate, levels, true);
+        perform(&mut playing, rate as usize / 2);
+        let bar = playing.next_bar(playing.frame as f64);
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        while bar >= (playing.frame + BLOCK as u64) as f64 {
+            playing.next_block(&mut l, &mut r);
+        }
+        let mut next = Performance::new(&second, rate, levels, true);
+        next.take_over(playing, bar);
+        // Half a second past the swap, in bar 2: count the rises through zero.
+        let (left, _) = perform(&mut next, rate as usize);
+        let heard = &left[rate as usize / 2..];
+        let rises = heard.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f64;
+        let hz = rises * rate as f64 / heard.len() as f64;
+        assert!((hz - 523.25).abs() < 15.0, "the edited line plays C5 (523 Hz), heard {:.0} Hz", hz);
+    }
+
+    #[test]
+    fn test_a_jump_asked_for_with_a_new_version_is_not_lost() {
+        let rate = 22_050;
+        let engine = compile("@salt 1\ntempo 120\nsection a\n  sine wA4 | wA4 | wA4 | wA4 |\nend\n");
+        let levels = Levels::measure(&engine, rate, true);
+        let player = Player::with_levels(&engine, rate, levels, true);
+        // Listen for a while (the player renders ahead into its queue).
+        let listen = |seconds: f64| {
+            let mut out = vec![0.0f32; 512 * 2];
+            let mut heard = 0usize;
+            let deadline = std::time::Instant::now() + crate::test_limit(30.0);
+            while heard < (seconds * rate as f64) as usize && std::time::Instant::now() < deadline {
+                if player.shared.queue.queued() >= 512 {
+                    player.fill(&mut out, 2);
+                    heard += 512;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        };
+        listen(3.0);
+        player.replace(Performance::new(&engine, rate, levels, true), false);
+        player.seek(0.0);
+        listen(0.5);
+        let position = player.status().position;
+        assert!(position < 1.5, "the jump back to the start was heard: at {:.2} s", position);
+    }
+
+    #[test]
+    fn test_a_song_that_ends_lets_its_echo_ring_out() {
+        let rate = 8_000;
+        // One bar at 60 bpm (4 s), its echo a second long: repeats ring for ten seconds more.
+        let engine = compile("@salt 1\ntempo 60\nsection a\n  sine delay 1 qA4 q_ q_ q_ |\nend\nplay a\n");
+        let mut performance = Performance::new(&engine, rate, Levels::measure(&engine, rate, false), false);
+        perform(&mut performance, rate as usize * 9);
+        assert!(!performance.finished(), "the echoes still ring 5 s after the end");
+        // At four times the speed the bar takes a second, and its echoes as long as ever.
+        let mut fast = Performance::new(&engine, rate, Levels::measure(&engine, rate, false), false);
+        fast.set_speed(4.0);
+        perform(&mut fast, rate as usize * 6);
+        assert!(!fast.finished(), "5 s after a fast song's end its echoes still ring");
     }
 
     #[test]

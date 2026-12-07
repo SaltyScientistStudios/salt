@@ -212,6 +212,9 @@ fn load_kit_uncached(path: &Path, keys: &[i32]) -> Result<HashMap<i32, DrumLayer
 }
 /// Longest slice kept per zone; longer samples fade out at this point.
 const MAX_ZONE_SECONDS: f64 = 10.0;
+/// The longest slice of a looped zone kept: as far as its loop and a little past it
+/// (a held note never plays beyond the loop).
+const MAX_LOOPED_SECONDS: f64 = 60.0;
 /// The furthest a note is shifted from a zone's root, in semitones.
 const MAX_SHIFT: f64 = 128.0;
 /// The loudest a zone's own gain may be (+80 dB): beyond any real library.
@@ -225,6 +228,9 @@ const TARGET_PEAK: f32 = 0.4;
 pub struct ZoneAudio {
     state: Mutex<Option<LoadedAudio>>,
     file: Option<Source>,
+    /// One past the zone's loop, in frames (0: no loop, or not known yet). A looped
+    /// zone is kept as far as its loop, past the ten seconds of the others.
+    loop_end: std::sync::atomic::AtomicUsize,
 }
 
 /// Where a zone's audio lives on disk.
@@ -249,11 +255,11 @@ impl Source {
         }
     }
 
-    fn read(&self, limit: f64) -> Result<(Vec<f32>, u32, bool), String> {
+    fn read(&self, limit: f64, loop_end: Option<usize>) -> Result<(Vec<f32>, u32, bool), String> {
         match self {
-            Source::File(path, start, end) => zone_from_file(path, *start, *end, Some(limit)),
-            Source::Raw16 { path, offset, start, end, rate } => raw16_slice(path, *offset, *start, *end, *rate, limit),
-            Source::Ogg { path, offset, length } => ogg_vorbis_slice(path, *offset, *length, limit),
+            Source::File(path, start, end) => zone_from_file(path, *start, *end, Some(limit), loop_end),
+            Source::Raw16 { path, offset, start, end, rate } => raw16_slice(path, *offset, *start, *end, *rate, limit, loop_end),
+            Source::Ogg { path, offset, length } => ogg_vorbis_slice(path, *offset, *length, limit, loop_end),
         }
     }
 }
@@ -266,6 +272,8 @@ struct LoadedAudio {
     seconds: f64,
     /// The whole sample (or the longest slice kept) is in memory.
     complete: bool,
+    /// The loop end it was read for (0: none).
+    loop_end: usize,
 }
 
 fn to_i16(audio: &[f32]) -> Vec<i16> {
@@ -275,31 +283,33 @@ fn to_i16(audio: &[f32]) -> Vec<i16> {
 impl ZoneAudio {
     pub fn loaded(audio: Vec<f32>, rate: u32) -> Self {
         let seconds = audio.len() as f64 / rate.max(1) as f64;
-        let loaded = LoadedAudio { audio: Arc::new(to_i16(&audio)), rate, seconds, complete: true };
-        ZoneAudio { state: Mutex::new(Some(loaded)), file: None }
+        let loaded = LoadedAudio { audio: Arc::new(to_i16(&audio)), rate, seconds, complete: true, loop_end: 0 };
+        ZoneAudio { state: Mutex::new(Some(loaded)), file: None, loop_end: Default::default() }
     }
 
     fn lazy(path: PathBuf, start: u64, end: Option<u64>) -> Self {
-        ZoneAudio { state: Mutex::new(None), file: Some(Source::File(path, start, end)) }
+        ZoneAudio { state: Mutex::new(None), loop_end: Default::default(), file: Some(Source::File(path, start, end)) }
     }
 
     /// A compressed (Ogg Vorbis) sample: `length` bytes at byte `offset` of `path`.
     pub fn ogg(path: PathBuf, offset: u64, length: u64) -> Self {
-        ZoneAudio { state: Mutex::new(None), file: Some(Source::Ogg { path, offset, length }) }
+        ZoneAudio { state: Mutex::new(None), loop_end: Default::default(), file: Some(Source::Ogg { path, offset, length }) }
     }
 
     /// Frames `start..end` of raw 16-bit mono data at byte `offset` of `path`.
     pub fn raw16(path: PathBuf, offset: u64, start: u64, end: u64, rate: u32) -> Self {
-        ZoneAudio { state: Mutex::new(None), file: Some(Source::Raw16 { path, offset, start, end, rate }) }
+        ZoneAudio { state: Mutex::new(None), loop_end: Default::default(), file: Some(Source::Raw16 { path, offset, start, end, rate }) }
     }
 
     /// At least the first `seconds` of the sample (or all of it), and its rate.
     /// A file that cannot be read (checked to exist when the instrument loaded)
     /// plays as silence.
     pub fn get(&self, seconds: f64) -> (Arc<Vec<i16>>, u32) {
+        let loop_end = self.loop_end.load(std::sync::atomic::Ordering::Relaxed);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(l) = state.as_ref() {
-            if l.complete || l.seconds >= seconds {
+            // (Read whole before its loop was known, it was cut at ten seconds: read again.)
+            if (l.complete && l.loop_end == loop_end) || l.seconds >= seconds {
                 return (l.audio.clone(), l.rate);
             }
         }
@@ -307,12 +317,13 @@ impl ZoneAudio {
             return (Arc::new(Vec::new()), 44_100);
         };
         // Read a little more than asked, so slightly longer notes need no second read.
-        let want = (seconds * 1.25).max(seconds + 0.5).min(MAX_ZONE_SECONDS);
-        let loaded = match source.read(want) {
-            Ok((audio, rate, complete)) => LoadedAudio { audio: Arc::new(to_i16(&audio)), rate, seconds: want, complete },
+        let longest = if loop_end > 0 { MAX_LOOPED_SECONDS } else { MAX_ZONE_SECONDS };
+        let want = (seconds * 1.25).max(seconds + 0.5).min(longest);
+        let loaded = match source.read(want, (loop_end > 0).then_some(loop_end)) {
+            Ok((audio, rate, complete)) => LoadedAudio { audio: Arc::new(to_i16(&audio)), rate, seconds: want, complete, loop_end },
             Err(e) => {
                 eprintln!("warning: {}", e);
-                LoadedAudio { audio: Arc::new(Vec::new()), rate: 44_100, seconds: f64::INFINITY, complete: true }
+                LoadedAudio { audio: Arc::new(Vec::new()), rate: 44_100, seconds: f64::INFINITY, complete: true, loop_end }
             }
         };
         let out = (loaded.audio.clone(), loaded.rate);
@@ -322,7 +333,12 @@ impl ZoneAudio {
 
     /// All of the sample (up to the longest slice kept).
     pub fn all(&self) -> (Arc<Vec<i16>>, u32) {
-        self.get(MAX_ZONE_SECONDS)
+        self.get(MAX_LOOPED_SECONDS)
+    }
+
+    /// The zone loops up to `end` (one past its last frame): keep its audio that far.
+    pub fn set_loop(&self, end: Option<usize>) {
+        self.loop_end.store(end.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Bytes held in memory.
@@ -653,6 +669,9 @@ impl Sampler {
         // Read only as much of the sample as this note plays (a loop needs up to its end).
         let ratio = 2f64.powf(semitones / 12.0);
         let skip = if zone.pitched { envelope.offset.max(0.0) } else { 0.0 };
+        if zone.pitched {
+            zone.data.set_loop(zone.looping.map(|(_, end)| end));
+        }
         let (mut audio, mut rate) = zone.data.get(if total.is_finite() { total * ratio + skip } else { MAX_ZONE_SECONDS });
         if let Some((_, loop_end)) = zone.looping {
             if audio.len() < loop_end && (total * ratio * rate as f64) as usize > audio.len() {
@@ -1502,27 +1521,57 @@ fn trim_cache(dir: &Path, keep: &Path, most: u64) {
 
 /// Read a zone's slice of a file, at most `limit` seconds of it. Also returns
 /// whether that is the whole slice (or the longest kept).
-fn zone_from_file(path: &Path, start: u64, end: Option<u64>, limit: Option<f64>) -> Result<(Vec<f32>, u32, bool), String> {
-    let limit = limit.unwrap_or(MAX_ZONE_SECONDS).min(MAX_ZONE_SECONDS);
+fn zone_from_file(
+    path: &Path,
+    start: u64,
+    end: Option<u64>,
+    limit: Option<f64>,
+    loop_end: Option<usize>,
+) -> Result<(Vec<f32>, u32, bool), String> {
+    let longest = if loop_end.is_some() { MAX_LOOPED_SECONDS } else { MAX_ZONE_SECONDS };
+    let limit = limit.unwrap_or(longest).min(longest);
     let (mut audio, rate) = read_audio_limited(path, start, end, Some(limit))?;
-    let max = (MAX_ZONE_SECONDS * rate as f64) as usize;
     let wanted = (limit * rate as f64) as usize;
-    let complete = audio.len() < wanted || limit >= MAX_ZONE_SECONDS;
-    if audio.len() >= max {
-        audio.truncate(max);
-        let fade = (rate as usize / 5).min(audio.len());
-        let n = audio.len();
-        for k in 0..fade {
-            audio[n - fade + k] *= 1.0 - k as f32 / fade as f32;
-        }
+    let ended = audio.len() < wanted;
+    let cut = keep_longest(&mut audio, rate, loop_end);
+    Ok((audio, rate, ended || cut || limit >= longest))
+}
+
+/// Cut a zone's audio to the longest slice kept, fading out its last fifth of a second.
+/// That is ten seconds, or for a looped zone a little past its loop, so the fade never
+/// falls inside the loop (at most a minute). Returns whether it was cut.
+fn keep_longest(audio: &mut Vec<f32>, rate: u32, loop_end: Option<usize>) -> bool {
+    let plain = (MAX_ZONE_SECONDS * rate as f64) as usize;
+    let fade = rate as usize / 5;
+    let max = match loop_end {
+        Some(end) => (end + fade + 16).max(plain).min((MAX_LOOPED_SECONDS * rate as f64) as usize),
+        None => plain,
+    };
+    if audio.len() < max {
+        return false;
     }
-    Ok((audio, rate, complete))
+    audio.truncate(max);
+    let fade = fade.min(audio.len());
+    let n = audio.len();
+    for k in 0..fade {
+        audio[n - fade + k] *= 1.0 - k as f32 / fade as f32;
+    }
+    true
 }
 
 /// Up to `limit` seconds of raw 16-bit mono frames `start..end` at byte `offset`.
-fn raw16_slice(path: &Path, offset: u64, start: u64, end: u64, rate: u32, limit: f64) -> Result<(Vec<f32>, u32, bool), String> {
+fn raw16_slice(
+    path: &Path,
+    offset: u64,
+    start: u64,
+    end: u64,
+    rate: u32,
+    limit: f64,
+    loop_end: Option<usize>,
+) -> Result<(Vec<f32>, u32, bool), String> {
     use std::io::{Read, Seek, SeekFrom};
-    let limit = limit.min(MAX_ZONE_SECONDS);
+    let longest = if loop_end.is_some() { MAX_LOOPED_SECONDS } else { MAX_ZONE_SECONDS };
+    let limit = limit.min(longest);
     let wanted = (limit * rate as f64).ceil() as u64;
     let frames = (end.saturating_sub(start)).min(wanted);
     let mut file = open_file(path, MAX_MEDIA_BYTES)?;
@@ -1530,41 +1579,24 @@ fn raw16_slice(path: &Path, offset: u64, start: u64, end: u64, rate: u32, limit:
     let mut bytes = vec![0u8; frames as usize * 2];
     file.read_exact(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
     let mut audio: Vec<f32> = bytes.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
-    let max = (MAX_ZONE_SECONDS * rate as f64) as usize;
-    let complete = start + frames >= end || limit >= MAX_ZONE_SECONDS;
-    if audio.len() >= max {
-        audio.truncate(max);
-        let fade = (rate as usize / 5).min(audio.len());
-        let n = audio.len();
-        for k in 0..fade {
-            audio[n - fade + k] *= 1.0 - k as f32 / fade as f32;
-        }
-    }
-    Ok((audio, rate, complete))
+    let cut = keep_longest(&mut audio, rate, loop_end);
+    Ok((audio, rate, start + frames >= end || cut || limit >= longest))
 }
 
 /// Up to `limit` seconds of an Ogg Vorbis stream (an SF3 sample): `length` bytes
 /// at byte `offset` of `path`, decoded in memory.
-fn ogg_vorbis_slice(path: &Path, offset: u64, length: u64, limit: f64) -> Result<(Vec<f32>, u32, bool), String> {
+fn ogg_vorbis_slice(path: &Path, offset: u64, length: u64, limit: f64, loop_end: Option<usize>) -> Result<(Vec<f32>, u32, bool), String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     file.take(length).read_to_end(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
-    let limit = limit.min(MAX_ZONE_SECONDS);
+    let longest = if loop_end.is_some() { MAX_LOOPED_SECONDS } else { MAX_ZONE_SECONDS };
+    let limit = limit.min(longest);
     let (mut audio, rate, ended) =
         decode_ogg_vorbis(&bytes, limit).map_err(|e| format!("cannot decode a compressed sample in '{}': {}", path.display(), e))?;
-    let complete = ended || limit >= MAX_ZONE_SECONDS;
-    let max = (MAX_ZONE_SECONDS * rate as f64) as usize;
-    if audio.len() >= max {
-        audio.truncate(max);
-        let fade = (rate as usize / 5).min(audio.len());
-        let n = audio.len();
-        for k in 0..fade {
-            audio[n - fade + k] *= 1.0 - k as f32 / fade as f32;
-        }
-    }
-    Ok((audio, rate, complete))
+    let cut = keep_longest(&mut audio, rate, loop_end);
+    Ok((audio, rate, ended || cut || limit >= longest))
 }
 
 /// Decode an Ogg Vorbis stream to mono (channels averaged), stopping once `seconds`
@@ -1953,13 +1985,20 @@ fn load_sfz(path: &Path, selection: &Selection) -> Result<Vec<Zone>, String> {
         }
         let loop_start = number(r, "loop_start").or_else(|| number(r, "loopstart"));
         let loop_end = number(r, "loop_end").or_else(|| number(r, "loopend"));
-        let looping = match (r.get("loop_mode").or_else(|| r.get("loopmode")).map(|s| s.as_str()), loop_start, loop_end) {
-            (Some("loop_continuous" | "loop_sustain"), Some(a), Some(b)) if b > a => {
-                // Checked against the audio's length when it is read (render ignores a loop past the end).
-                Some(((a as u64).saturating_sub(start) as usize, (b as u64).saturating_sub(start) as usize))
-            }
+        // `loop_end` is the loop's last frame. Without loop points, the WAV file's own loop;
+        // with no `loop_mode`, SFZ loops a sample whose file holds a loop and plays the rest once.
+        let written = match (loop_start, loop_end) {
+            (Some(a), Some(b)) if b >= a && a >= 0.0 => Some((a as u64, b as u64 + 1)),
             _ => None,
         };
+        let looping = match r.get("loop_mode").or_else(|| r.get("loopmode")).map(|s| s.as_str()) {
+            Some("loop_continuous" | "loop_sustain") => written.or_else(|| crate::daw::wav_loop(&file)),
+            None => crate::daw::wav_loop(&file).map(|stored| written.unwrap_or(stored)),
+            _ => None,
+        }
+        // Checked against the audio's length when it is read (render ignores a loop past the end).
+        .map(|(a, b)| (a.saturating_sub(start) as usize, b.saturating_sub(start) as usize))
+        .filter(|(a, b)| b > a);
         // SFZ allows -144 to +6 dB; a little headroom past that, never an infinite gain.
         let gain = 10f32.powf(number(r, "volume").unwrap_or(0.0).clamp(-144.0, 24.0) as f32 / 20.0);
         let pitched = number(r, "pitch_keytrack") != Some(0.0);
@@ -3114,6 +3153,71 @@ pub(crate) mod tests {
             let sampler = Sampler::load(&folder).unwrap();
             let out = sampler.render(220.0, 0.3, 1.0, 80, Envelope::default(), 22_050);
             assert!(out.iter().all(|s| s.is_finite()) && out.iter().any(|s| s.abs() > 0.01), "{}", bad);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sfz_loops_end_on_their_last_frame_and_fall_back_to_the_file() {
+        let dir = std::env::temp_dir().join(format!("salt_sampler_sfz_loops_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("plain.wav"), 261.63, 1.0);
+        // The same tone with a loop in its `smpl` chunk, frames 1000 to 1999.
+        write_wav(&dir.join("looped.wav"), 261.63, 1.0);
+        let mut wav = std::fs::read(dir.join("looped.wav")).unwrap();
+        let mut smpl = [0u32; 15];
+        smpl[7] = 1;
+        (smpl[11], smpl[12]) = (1000, 1999);
+        wav.extend(b"smpl");
+        wav.extend(60u32.to_le_bytes());
+        wav.extend(smpl.iter().flat_map(|w| w.to_le_bytes()));
+        let riff = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff.to_le_bytes());
+        std::fs::write(dir.join("looped.wav"), &wav).unwrap();
+        let looping = |region: &str| {
+            std::fs::write(dir.join("t.sfz"), format!("<region> key=60 {}\n", region)).unwrap();
+            Sampler::load(&dir.join("t.sfz")).unwrap().zone(60).looping
+        };
+        assert_eq!(
+            looping("sample=plain.wav loop_mode=loop_continuous loop_start=100 loop_end=199"),
+            Some((100, 200)),
+            "loop_end is the last frame"
+        );
+        assert_eq!(looping("sample=plain.wav loop_mode=loop_continuous loop_start=100 loop_end=199 offset=50"), Some((50, 150)));
+        assert_eq!(looping("sample=looped.wav loop_mode=loop_continuous"), Some((1000, 2000)), "the file's own loop");
+        assert_eq!(looping("sample=looped.wav"), Some((1000, 2000)), "no loop_mode: a file with a loop loops");
+        assert_eq!(looping("sample=looped.wav loop_start=10 loop_end=99"), Some((10, 100)), "the written points win");
+        assert_eq!(looping("sample=looped.wav loop_mode=one_shot"), None);
+        assert_eq!(looping("sample=looped.wav loop_mode=no_loop"), None);
+        assert_eq!(looping("sample=plain.wav loop_start=100 loop_end=199"), None, "no loop_mode and no loop in the file: plays once");
+        assert_eq!(looping("sample=plain.wav loop_mode=loop_continuous"), None, "nothing to loop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_loop_near_or_past_ten_seconds_holds_a_long_note_steady() {
+        let dir = std::env::temp_dir().join(format!("salt_sampler_long_loop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("long.wav"), 261.63, 11.0);
+        // A loop ending in the last fifth of a second before the ten-second cut, and one past it.
+        for (from, to) in [(9.9, 9.95), (10.2, 10.9)] {
+            let (a, b) = ((from * 22_050.0) as usize, (to * 22_050.0) as usize);
+            std::fs::write(
+                dir.join("t.sfz"),
+                format!("<region> sample=long.wav key=60 loop_mode=loop_continuous loop_start={} loop_end={}\n", a, b),
+            )
+            .unwrap();
+            let sampler = Sampler::load(&dir.join("t.sfz")).unwrap();
+            let out = sampler.render(261.63, 16.0, 1.0, 100, Envelope::default(), 22_050);
+            let rms = |at: f64| {
+                let w = &out[(at * 22_050.0) as usize..((at + 0.05) * 22_050.0) as usize];
+                (w.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / w.len() as f64).sqrt()
+            };
+            let steady = rms(5.0);
+            for k in 0..100 {
+                let at = 9.0 + k as f64 * 0.06;
+                assert!(rms(at) > 0.8 * steady, "loop {}-{} s: {:.4} at {:.2} s, {:.4} at 5 s", from, to, rms(at), at, steady);
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
