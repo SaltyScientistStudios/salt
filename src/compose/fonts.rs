@@ -131,24 +131,39 @@ pub fn on_soundfont(source: &str, font: &str, presets: &[Preset]) -> (String, Ve
     (out, moved)
 }
 
+/// A song line that declares a sound by its path: `instrument NAME = "path"rest` or
+/// `drumkit "path"rest`, where `rest` is everything after the path (`or fallback ...`).
+/// An instrument's path is not kept: the sound in its place is new.
+pub(crate) enum Declared<'a> {
+    Instrument { name: &'a str, rest: &'a str },
+    Drumkit { path: &'a str, rest: &'a str },
+}
+
+/// What `line` declares, if it declares a sound by its path.
+pub(crate) fn declared(line: &str) -> Option<Declared<'_>> {
+    if let Some(after) = line.strip_prefix("instrument ") {
+        let (name, decl) = after.split_once('=')?;
+        let rest = decl.trim_start().strip_prefix('"')?.split_once('"')?.1;
+        return Some(Declared::Instrument { name: name.trim(), rest });
+    }
+    let (path, rest) = line.strip_prefix("drumkit \"")?.split_once('"')?;
+    Some(Declared::Drumkit { path, rest })
+}
+
 fn moved_line(line: &str, font: &str, presets: &[Preset], moved: &mut Vec<String>) -> Option<String> {
-    if let Some(rest) = line.strip_prefix("instrument ") {
-        let (name, decl) = rest.split_once('=')?;
-        let name = name.trim();
-        let program = gm_program(name).filter(|p| has(presets, 0, *p))?;
-        // `"path" or fallback ...`: keep everything after the path.
-        let after = decl.trim_start().strip_prefix('"')?.split_once('"')?.1;
-        moved.push(name.to_string());
-        return Some(format!("instrument {:<11} = \"{}#0:{}\"{}", name, font, program, after));
+    match declared(line)? {
+        Declared::Instrument { name, rest } => {
+            let program = gm_program(name).filter(|p| has(presets, 0, *p))?;
+            moved.push(name.to_string());
+            Some(format!("instrument {:<11} = \"{}#0:{}\"{}", name, font, program, rest))
+        }
+        Declared::Drumkit { path, rest } => {
+            let kit = path.rsplit_once('#')?.1;
+            let program = gm_kit(kit).filter(|p| has(presets, 128, *p)).or_else(|| has(presets, 128, 0).then_some(0))?;
+            moved.push("drums".to_string());
+            Some(format!("drumkit \"{}#128:{}\"{}", font, program, rest))
+        }
     }
-    if let Some(rest) = line.strip_prefix("drumkit \"") {
-        let (path, after) = rest.split_once('"')?;
-        let kit = path.rsplit_once('#')?.1;
-        let program = gm_kit(kit).filter(|p| has(presets, 128, *p)).or_else(|| has(presets, 128, 0).then_some(0))?;
-        moved.push("drums".to_string());
-        return Some(format!("drumkit \"{}#128:{}\"{}", font, program, after));
-    }
-    None
 }
 
 #[cfg(test)]

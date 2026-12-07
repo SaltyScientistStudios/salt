@@ -59,15 +59,16 @@ const WORDS: &[(&str, &[&str])] = &[
     ("mandolin", &["mandolin"]),
     ("banjo", &["banjo"]),
     ("sitar", &["sitar"]),
-    ("guitar", &["nylon", "guitar", "gtr"]),
-    ("harp", &["harp"]),
+    // Before the guitar: "Bass Guitar" is a bass.
     ("fretless", &["fretless"]),
     ("slapbass", &["slap"]),
     ("synthbass", &["synth bass", "synbass"]),
     ("upright", &["acoustic bass", "wood bass", "upright", "jazz bass"]),
     ("contrabass", &["contrabass", "double bass"]),
     ("pickbass", &["picked bass", "pick bass"]),
-    ("fbass", &["finger bass", "fingered bass", "electric bass", "elec. bass"]),
+    ("fbass", &["finger bass", "fingered bass", "electric bass", "elec. bass", "bass guitar"]),
+    ("guitar", &["nylon", "guitar", "gtr"]),
+    ("harp", &["harp"]),
     ("faststrings", &["staccato strings", "stacc. strings", "fast strings", "strings fast"]),
     ("celli", &["celli"]),
     ("strings", &["strings", "string ens"]),
@@ -80,12 +81,13 @@ const WORDS: &[(&str, &[&str])] = &[
     ("mutetrumpet", &["muted trumpet", "mute trumpet", "harmon"]),
     ("trumpet", &["trumpet"]),
     ("trombone", &["trombone"]),
+    // Before the horns: an English horn is a low oboe.
+    ("oboe", &["oboe", "english horn", "cor anglais"]),
     ("horns", &["french horn", "horns", "horn"]),
     ("brass", &["brass"]),
     ("altosax", &["alto sax"]),
     ("tenorsax", &["tenor sax"]),
     ("sopsax", &["soprano sax"]),
-    ("oboe", &["oboe"]),
     ("shenai", &["shenai", "shehnai"]),
     ("clarinet", &["clarinet"]),
     ("panflute", &["pan flute", "panflute", "pan pipe"]),
@@ -101,14 +103,15 @@ const WORDS: &[(&str, &[&str])] = &[
 ];
 
 /// Names that hold a phrase or effect rather than notes to play: a drum break, an
-/// arpeggio, sound effects.
+/// arpeggio, sound effects. Each is the start of a word ("Pizzicato", but not "Harpsichord").
 /// Plucked strings ("Pizz. Strings") cannot hold the long notes compose writes for strings.
-const NOT_AN_INSTRUMENT: &[&str] = &["arpeggio", "break", "sfx", " fx", "loop", "riff", "phrase", "chord", "noise", "hit", "pizz"];
+const NOT_AN_INSTRUMENT: &[&str] = &["arpeggio", "break", "sfx", "fx", "loop", "riff", "phrase", "chord", "noise", "hit", "pizz"];
 
 /// The instrument compose writes that a preset or file name holds, if any.
 pub fn instrument_for(name: &str) -> Option<&'static str> {
     let n = format!(" {}", name.to_ascii_lowercase());
-    if NOT_AN_INSTRUMENT.iter().any(|w| n.contains(w)) {
+    let mut words = n.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
+    if words.any(|w| NOT_AN_INSTRUMENT.iter().any(|x| w.starts_with(x))) {
         return None;
     }
     // Two instruments layered in one preset ("Bassoon+Strings") are neither; "Strings+ 2"
@@ -177,7 +180,12 @@ pub struct SoundMap {
 
 /// Where the map is kept: `sounds.json` beside the config.
 pub fn map_path() -> PathBuf {
-    crate::setup::catalog_path().with_file_name("sounds.json")
+    map_beside(&crate::setup::config_path())
+}
+
+/// The sound map that goes with the config file `config`.
+pub(crate) fn map_beside(config: &Path) -> PathBuf {
+    config.with_file_name("sounds.json")
 }
 
 /// The palette a font belongs to: the folder of fonts under a scanned folder (two
@@ -186,12 +194,16 @@ pub fn map_path() -> PathBuf {
 fn collection_of(root: &Path, file: &Path) -> String {
     let rel = file.strip_prefix(root).unwrap_or(file);
     let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    let stem = || file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     match parts.len() {
-        0 | 1 => stem(),
+        0 | 1 => stem(file),
         2 => parts[0].clone(),
         _ => format!("{}/{}", parts[0], parts[1]),
     }
+}
+
+/// A file's name without its extension.
+pub(crate) fn stem(file: &Path) -> String {
+    file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// A palette's name to show: its last folder, with underscores as spaces ("KH2",
@@ -241,13 +253,17 @@ fn superseded(file: &Path) -> bool {
 
 /// What one font offers, before measuring: (instrument, candidate) pairs, and its kits.
 fn offers(root: &Path, file: &Path) -> (Vec<(&'static str, Candidate)>, Vec<Kit>) {
-    let Ok(presets) = crate::soundfont::presets(file) else { return (Vec::new(), Vec::new()) };
     let shown = crate::setup::tilde(file);
+    // A song names a sound in quotes, on one line.
+    if !crate::setup::nameable(&shown) {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(presets) = crate::soundfont::presets(file) else { return (Vec::new(), Vec::new()) };
     let at = |p: &Preset| format!("{}#{}:{}", shown, p.bank, p.program);
     let mut found = Vec::new();
     let mut kits = Vec::new();
     if is_gm_bank(&presets) {
-        let collection = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let collection = stem(file);
         for (name, program) in crate::compose::fonts::PROGRAMS.iter() {
             if let Some(p) = presets.iter().find(|p| p.bank == 0 && p.program == *program) {
                 found.push((*name, Candidate { path: at(p), collection: collection.clone(), gm: true, tune: 0, roots: 0 }));
@@ -260,7 +276,7 @@ fn offers(root: &Path, file: &Path) -> (Vec<(&'static str, Candidate)>, Vec<Kit>
     }
     let collection = collection_of(root, file);
     // A font of one or a few presets is often named for what it holds, its presets not.
-    let by_file = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let by_file = stem(file);
     let by_file = by_file.split('(').next().unwrap_or("").trim().to_string();
     for p in &presets {
         let inst = instrument_for(&p.name).or_else(|| if presets.len() <= 3 { instrument_for(&by_file) } else { None });
@@ -301,7 +317,7 @@ pub fn scan(roots: &[PathBuf], progress: &(dyn Fn(usize, usize) + Sync)) -> Soun
                     if i >= total {
                         break;
                     }
-                    let path = expand(&pending[i].1.path);
+                    let path = crate::setup::expand_home(&pending[i].1.path);
                     let result = crate::analysis::measure_instrument(&path).ok().filter(|m| m.hi - m.lo + 1 >= MIN_KEYS).map(|m| {
                         // Off by more than a few cents: retune it, within what `tune` takes.
                         let tune = m.cents.filter(|c| c.abs() >= 6.0).map(|c| (-c).round().clamp(-100.0, 100.0) as i32).unwrap_or(0);
@@ -327,13 +343,6 @@ pub fn scan(roots: &[PathBuf], progress: &(dyn Fn(usize, usize) + Sync)) -> Soun
         list.sort_by(|a, b| b.roots.cmp(&a.roots).then_with(|| a.path.cmp(&b.path)));
     }
     map
-}
-
-fn expand(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => crate::setup::home().join(rest),
-        None => PathBuf::from(path),
-    }
 }
 
 impl SoundMap {
@@ -414,16 +423,8 @@ impl SoundMap {
 
     /// The palettes, each with how many instruments it plays, most first.
     pub fn collections(&self) -> Vec<(String, usize)> {
-        let mut count: BTreeMap<&str, usize> = BTreeMap::new();
-        for list in self.instruments.values() {
-            let mut seen: Vec<&str> = list.iter().map(|c| c.collection.as_str()).collect();
-            seen.sort_unstable();
-            seen.dedup();
-            for c in seen {
-                *count.entry(c).or_default() += 1;
-            }
-        }
-        let mut out: Vec<(String, usize)> = count.into_iter().map(|(c, n)| (c.to_string(), n)).collect();
+        let mut out: Vec<(String, usize)> =
+            per_collection(self.instruments.values()).into_iter().map(|(c, n)| (c.to_string(), n)).collect();
         out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out
     }
@@ -455,24 +456,59 @@ impl SoundMap {
         out
     }
 
-    fn banned(&self, c: &Candidate) -> bool {
-        self.bans.iter().any(|b| *b == c.path || *b == c.collection)
+    /// Whether a sound (its path and palette) is banned: by its path, or its palette's
+    /// name as the scan prints it or as songs show it.
+    fn banned(&self, path: &str, collection: &str) -> bool {
+        self.bans.iter().any(|b| *b == path || *b == collection || *b == display_name(collection))
     }
 }
 
-/// The saved map, if there is one.
+/// Each palette with how many of `lists` (one per instrument) have a sound in it.
+fn per_collection<'a>(lists: impl IntoIterator<Item = impl IntoIterator<Item = &'a Candidate>>) -> BTreeMap<&'a str, usize> {
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for list in lists {
+        let mut seen: Vec<&str> = list.into_iter().map(|c| c.collection.as_str()).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        for c in seen {
+            *count.entry(c).or_default() += 1;
+        }
+    }
+    count
+}
+
+/// The saved map, if there is one and it reads.
 pub fn load() -> Option<SoundMap> {
-    let text = std::fs::read_to_string(map_path()).ok()?;
-    serde_json::from_str::<Value>(&text).ok().map(|v| SoundMap::from_json(&v))
+    load_at(&map_path())
+}
+
+/// The map saved at `file`, if there is one and it reads.
+pub(crate) fn load_at(file: &Path) -> Option<SoundMap> {
+    read_at(file).ok().flatten()
+}
+
+/// The map saved at `file`: `None` when there is none, an error when it does not read.
+pub(crate) fn read_at(file: &Path) -> Result<Option<SoundMap>, String> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("The sound map {} cannot be read ({})", file.display(), e)),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v) if v.is_object() => Ok(Some(SoundMap::from_json(&v))),
+        Ok(_) => Err(format!("The sound map {} is not a JSON object", file.display())),
+        Err(e) => Err(format!("The sound map {} is not valid JSON ({})", file.display(), e)),
+    }
 }
 
 /// Scan the user's SoundFont folders (and the SoundFont linked in setup) and save the
 /// map, keeping the pins and bans of the last one. "none" deletes the map.
 pub fn make(arg: Option<&str>, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<String, String> {
-    make_at(&map_path(), arg, progress)
+    make_at(&map_path(), arg, crate::setup::soundfont(), progress)
 }
 
-fn make_at(file: &Path, arg: Option<&str>, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<String, String> {
+/// [`make`] saving to `file`, with `linked` (the linked SoundFont) scanned too.
+fn make_at(file: &Path, arg: Option<&str>, linked: Option<PathBuf>, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<String, String> {
     if matches!(arg.map(str::trim), Some("none" | "off")) {
         return match std::fs::remove_file(file) {
             Ok(()) => Ok(format!("Removed the sound map ({}): composed music plays on the shippable set again.", file.display())),
@@ -480,11 +516,20 @@ fn make_at(file: &Path, arg: Option<&str>, progress: &(dyn Fn(usize, usize) + Sy
             Err(e) => Err(format!("Cannot remove {}: {}", file.display(), e)),
         };
     }
+    // A map that does not read holds pins and bans a rescan would lose.
+    let old = read_at(file).map_err(|e| format!("{}: fix or remove it before rescanning, so its pins and bans are not lost", e))?;
     let mut roots: Vec<PathBuf> = match arg.map(str::trim).filter(|a| !a.is_empty()) {
-        Some(folder) => vec![expand(folder)],
+        Some(folder) => {
+            let folder = crate::setup::expand_home(folder);
+            let folder = std::path::absolute(&folder).unwrap_or(folder);
+            if !folder.exists() {
+                return Err(format!("{} is not here: name a folder of SoundFonts, or one .sf2 or .sf3", folder.display()));
+            }
+            vec![folder]
+        }
         None => crate::setup::own_folders().into_iter().filter(|f| f.exists()).collect(),
     };
-    if let Some(font) = crate::setup::soundfont() {
+    if let Some(font) = linked {
         if !roots.iter().any(|r| font.starts_with(r)) {
             roots.push(font);
         }
@@ -499,16 +544,12 @@ fn make_at(file: &Path, arg: Option<&str>, progress: &(dyn Fn(usize, usize) + Sy
             map.folders.join(", ")
         ));
     }
-    let old = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| SoundMap::from_json(&v));
     if let Some(old) = old {
         map.pins = old.pins;
         map.bans = old.bans;
     }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
-    }
     let text = serde_json::to_string_pretty(&map.to_json()).unwrap_or_default();
-    std::fs::write(file, text).map_err(|e| format!("Cannot write {}: {}", file.display(), e))?;
+    crate::setup::write_atomic(file, &text)?;
     Ok(format!(
         "Saved the sound map to {}.\n{}Each composed song takes one palette for the instruments it has. Pin or ban sounds in that file; \
          `salt-lang setup map` again after adding fonts. Songs on it play only on this machine: never put them inside a game.",
@@ -537,6 +578,8 @@ pub struct Dressed {
     pub palette: Option<String>,
     /// Instruments (and "drums") the palette plays.
     pub from_palette: Vec<String>,
+    /// Instruments the user pinned to a sound.
+    pub pinned: Vec<String>,
     /// Instruments other fonts play.
     pub from_others: Vec<String>,
 }
@@ -544,26 +587,26 @@ pub struct Dressed {
 /// `source`, a composed song, played on the map: one palette, chosen by `seed` among
 /// those that play the song's instruments (the more they play, the likelier), for every
 /// instrument it has; then a General MIDI bank; then any font; else the line stays.
-/// Drums come from the palette's bank, else any bank's kit.
+/// Drums come from the palette's bank, else any bank's kit. A pinned instrument plays
+/// its pin.
 pub fn dress(source: &str, map: &SoundMap, seed: u64) -> Dressed {
-    let names: Vec<String> = source
+    use crate::compose::fonts::{declared, Declared};
+    let names: Vec<&str> = source
         .lines()
-        .filter_map(|l| l.strip_prefix("instrument "))
-        .filter_map(|rest| rest.split_once('=').map(|(n, _)| n.trim().to_string()))
+        .filter_map(|l| match declared(l)? {
+            Declared::Instrument { name, .. } => Some(name),
+            Declared::Drumkit { .. } => None,
+        })
         .collect();
+    let nameable = crate::setup::nameable;
     let usable = |inst: &str| -> Vec<&Candidate> {
-        map.instruments.get(inst).map(|l| l.iter().filter(|c| !map.banned(c)).collect()).unwrap_or_default()
+        map.instruments
+            .get(inst)
+            .map(|l| l.iter().filter(|c| !map.banned(&c.path, &c.collection) && nameable(&c.path)).collect())
+            .unwrap_or_default()
     };
     // Palettes and how many of this song's instruments each plays.
-    let mut cover: BTreeMap<&str, usize> = BTreeMap::new();
-    for name in &names {
-        let mut seen: Vec<&str> = usable(name).iter().map(|c| c.collection.as_str()).collect();
-        seen.sort_unstable();
-        seen.dedup();
-        for c in seen {
-            *cover.entry(c).or_default() += 1;
-        }
-    }
+    let cover = per_collection(names.iter().map(|name| usable(name)));
     let mut pick = Pick(seed ^ 0x5A17_5A17);
     let weights: Vec<(&str, usize)> = cover.into_iter().collect();
     let total: usize = weights.iter().map(|(_, w)| w).sum();
@@ -585,39 +628,33 @@ pub fn dress(source: &str, map: &SoundMap, seed: u64) -> Dressed {
     let mut out = Dressed { palette: palette.clone(), ..Dressed::default() };
     let mut text = String::with_capacity(source.len());
     for line in source.split_inclusive('\n') {
-        let replaced = line
-            .strip_prefix("instrument ")
-            .and_then(|rest| {
-                let (name, decl) = rest.split_once('=')?;
-                let name = name.trim();
-                let after = decl.trim_start().strip_prefix('"')?.split_once('"')?.1;
+        let replaced = declared(line).and_then(|d| match d {
+            Declared::Instrument { name, rest } => {
+                // A pin a song cannot name (a `"` or a line break in it) is left alone.
+                if let Some(pin) = map.pins.get(name).filter(|p| nameable(p)) {
+                    out.pinned.push(name.to_string());
+                    return Some(format!("instrument {:<11} = \"{}\"{}", name, pin, with_tune(rest, 0)));
+                }
                 let list = usable(name);
-                let pinned = map.pins.get(name).map(|p| (Candidate { path: p.clone(), ..Candidate::default() }, true));
                 let in_palette: Vec<&&Candidate> = list.iter().filter(|c| Some(&c.collection) == palette.as_ref()).collect();
-                let chosen = pinned.or_else(|| {
-                    if in_palette.is_empty() {
-                        None
-                    } else {
-                        // Among the palette's best few, so one game's many harps all get heard.
-                        let best = in_palette.len().min(3);
-                        Some(((*in_palette[pick.below(best)]).clone(), true))
-                    }
-                });
-                let chosen = chosen.or_else(|| list.iter().find(|c| c.gm).or(list.first()).map(|c| ((*c).clone(), false)))?;
-                let (c, ours) = chosen;
+                let (c, ours) = if in_palette.is_empty() {
+                    (*list.iter().find(|c| c.gm).or(list.first())?, false)
+                } else {
+                    // Among the palette's best few, so one game's many harps all get heard.
+                    let best = in_palette.len().min(3);
+                    (*in_palette[pick.below(best)], true)
+                };
                 if ours {
                     out.from_palette.push(name.to_string());
                 } else {
                     out.from_others.push(name.to_string());
                 }
-                Some(format!("instrument {:<11} = \"{}\"{}", name, c.path, with_tune(after, c.tune)))
-            })
-            .or_else(|| {
-                let rest = line.strip_prefix("drumkit \"")?;
-                let (path, after) = rest.split_once('"')?;
+                Some(format!("instrument {:<11} = \"{}\"{}", name, c.path, with_tune(rest, c.tune)))
+            }
+            Declared::Drumkit { path, rest } => {
                 let kit_name = path.rsplit_once('#').map(|(_, k)| k).unwrap_or("");
                 let wanted = crate::compose::fonts::gm_kit(kit_name).unwrap_or(0);
-                let kits: Vec<&Kit> = map.kits.iter().filter(|k| !map.bans.iter().any(|b| *b == k.path || *b == k.collection)).collect();
+                let kits: Vec<&Kit> = map.kits.iter().filter(|k| !map.banned(&k.path, &k.collection) && nameable(&k.path)).collect();
                 let best = |from: &[&Kit]| -> Option<Kit> {
                     from.iter()
                         .find(|k| k.program == wanted)
@@ -635,8 +672,9 @@ pub fn dress(source: &str, map: &SoundMap, seed: u64) -> Dressed {
                 } else {
                     out.from_others.push("drums".to_string());
                 }
-                Some(format!("drumkit \"{}\"{}", kit.path, after))
-            });
+                Some(format!("drumkit \"{}\"{}", kit.path, rest))
+            }
+        });
         text.push_str(&replaced.unwrap_or_else(|| line.to_string()));
     }
     out.source = text;
@@ -654,12 +692,11 @@ fn with_tune(after: &str, tune: i32) -> String {
     if let Some(i) = words.iter().position(|w| *w == "tune") {
         words.drain(i..(i + 2).min(words.len()));
     }
+    let text = format!("tune {:+}", tune);
     if tune != 0 {
         // After `or fallback` when there is one, so the line still reads as salt.
         let at = words.iter().position(|w| *w == "or").map(|i| (i + 2).min(words.len())).unwrap_or(words.len());
-        let text = format!("tune {:+}", tune);
         words.insert(at, &text);
-        return format!("{}{}", words.join(" "), line_end);
     }
     format!("{}{}", words.join(" "), line_end)
 }
@@ -685,6 +722,18 @@ mod tests {
         assert_eq!(instrument_for("Drum Break A [128 BPM]"), None);
         assert_eq!(instrument_for("SFX Set A"), None);
         assert_eq!(instrument_for("Snare"), None);
+        assert_eq!(instrument_for("Pizzicato Strings"), None);
+        assert_eq!(instrument_for("Chord Pad"), None);
+        // An exclusion starts a word: "chord" is no reason to leave out a harpsichord.
+        assert_eq!(instrument_for("Harpsichord"), Some("harpsichord"));
+        // A bass guitar is a bass.
+        assert_eq!(instrument_for("Bass Guitar"), Some("fbass"));
+        assert_eq!(instrument_for("Electric Bass Guitar"), Some("fbass"));
+        assert_eq!(instrument_for("Fretless Bass Guitar"), Some("fretless"));
+        assert_eq!(instrument_for("Acoustic Bass Guitar"), Some("upright"));
+        assert_eq!(instrument_for("Nylon Guitar"), Some("guitar"));
+        // An English horn is a reed, the oboe's kin, not a brass horn.
+        assert_eq!(instrument_for("English Horn"), Some("oboe"));
     }
 
     #[test]
@@ -751,6 +800,44 @@ mod tests {
         m.pins.insert("flute".into(), "~/my/Flute.sf2#0:0".into());
         let d = dress(SONG, &m, 1);
         assert!(d.source.contains("instrument flute       = \"~/my/Flute.sf2#0:0\" or flute\n"), "{}", d.source);
+        // A pin is told apart from the palette.
+        assert_eq!(d.from_palette, ["harp"]);
+        assert_eq!(d.pinned, ["flute"]);
+        // A palette is banned by the name songs show for it too.
+        let mut m = map();
+        m.bans.push("KH2".into());
+        m.instruments.get_mut("harp").unwrap()[0].collection = "Archive/KH2".into();
+        for seed in 0..10 {
+            assert_eq!(dress(SONG, &m, seed).palette.as_deref(), Some("GM"));
+        }
+    }
+
+    #[test]
+    fn a_pin_a_song_cannot_name_is_left_alone() {
+        let mut m = SoundMap::default();
+        m.pins.insert("flute".into(), "~/my \"best\" Flute.sf2#0:0".into());
+        m.pins.insert("harp".into(), "~/my\nHarp.sf2#0:0".into());
+        let d = dress(SONG, &m, 1);
+        assert!(d.source.contains("instrument flute       = \"~/MSG.sf3#Flute\" or flute\n"), "{}", d.source);
+        assert!(d.source.contains("instrument harp        = \"~/MSG.sf3#Harp\" or harp volume 0.8\n"), "{}", d.source);
+        assert!(d.pinned.is_empty());
+    }
+
+    #[test]
+    fn songs_on_pins_alone_say_so() {
+        let mut m = SoundMap::default();
+        m.pins.insert("flute".into(), "~/my/Flute.sf2#0:0".into());
+        let d = dress(SONG, &m, 1);
+        assert_eq!(d.palette, None);
+        let local = crate::compose::LocalSounds {
+            palette: None,
+            from_palette: d.from_palette,
+            pinned: d.pinned,
+            from_others: d.from_others,
+            mapped: true,
+        };
+        assert!(local.any());
+        assert_eq!(local.describe(), "your pinned sounds for flute");
     }
 
     #[test]
@@ -782,7 +869,12 @@ mod tests {
         crate::soundfont::tests::tiny_soundfont(&game.join("Drum Break (Song).sf2"));
         let file = dir.join("sounds.json");
         std::fs::write(&file, r#"{"pins": {"harp": "~/mine.sf2#0:0"}, "bans": ["X"]}"#).unwrap();
-        let said = make_at(&file, Some(dir.to_str().unwrap()), &|_, _| {}).unwrap();
+        // A font a song cannot name (a `"` in its path) is left out. Windows names hold no `"`.
+        if cfg!(unix) {
+            crate::soundfont::tests::tiny_soundfont(&game.join("Flute \"Bad\" (Song).sf2"));
+        }
+        // No linked font is taken in: the test does not depend on this machine's setup.
+        let said = make_at(&file, Some(dir.to_str().unwrap()), None, &|_, _| {}).unwrap();
         assert!(said.contains("Saved the sound map"), "{}", said);
         let map = SoundMap::from_json(&serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap());
         let harp = &map.instruments["harp"];
@@ -795,8 +887,38 @@ mod tests {
         assert_eq!(map.instruments.len(), 2, "a drum break is no instrument");
         assert_eq!(map.pins["harp"], "~/mine.sf2#0:0");
         assert_eq!(map.bans, ["X"]);
-        assert!(make_at(&file, Some("none"), &|_, _| {}).unwrap().contains("Removed"));
+        assert!(flute.iter().chain(harp).all(|c| !c.path.contains('"')));
+        // A map that does not read is not scanned over: its pins and bans would be lost.
+        std::fs::write(&file, r#"{"pins": {"harp": "~/mine.sf2#0:0"},"#).unwrap();
+        let err = make_at(&file, Some(dir.to_str().unwrap()), None, &|_, _| {}).unwrap_err();
+        assert!(err.contains("not valid JSON") && err.contains("pins and bans"), "{}", err);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"pins": {"harp": "~/mine.sf2#0:0"},"#);
+        assert!(load_at(&file).is_none());
+        assert!(make_at(&file, Some("none"), None, &|_, _| {}).unwrap().contains("Removed"));
         assert!(!file.exists());
+        // A folder that is not there is named, not scanned.
+        let err = make_at(&file, Some(dir.join("gone").to_str().unwrap()), None, &|_, _| {}).unwrap_err();
+        assert!(err.contains("is not here"), "{}", err);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_named_from_here_is_kept_by_its_full_path() {
+        let dir = std::env::temp_dir().join(format!("salt_soundmap_rel_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        crate::soundfont::tests::tiny_soundfont(&dir.join("fonts/Harp.sf2"));
+        // The same folder, named from the current folder.
+        let here = std::env::current_dir().unwrap();
+        let up = "../".repeat(here.components().count() - 1);
+        let relative = format!("{}{}", up, dir.join("fonts").to_str().unwrap().trim_start_matches('/'));
+        let file = dir.join("sounds.json");
+        make_at(&file, Some(&relative), None, &|_, _| {}).unwrap();
+        let map = load_at(&file).unwrap();
+        let full = |p: &str| p.starts_with('/') || p.starts_with("~/");
+        assert!(map.folders.iter().all(|f| full(f)), "{:?}", map.folders);
+        assert!(map.instruments["harp"].iter().all(|c| full(&c.path)), "{:?}", map.instruments);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
