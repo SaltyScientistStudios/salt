@@ -539,6 +539,7 @@ async function soundsHelp($: Api): Promise<string> {
     '2. Get the shippable set, real instruments and drum kits (140 MB): salt-lang setup download shippable',
     '3. Use your own libraries too (Logic, GarageBand, your SoundFonts and SFZ files in ~/Documents/soundfonts or ~/Music/Samples): salt-lang setup use shippable,logic,own',
     '4. Voice the songs with a General MIDI SoundFont of yours: /music soundfont /path/to/font.sf2 (/music soundfont none undoes it). It takes the instruments the font has; the rest stay as they were.',
+    '5. Or let every song pick from all your SoundFonts: salt-lang setup map. It matches each font to the instruments it plays and gives every song one font as its palette (salt-lang setup map none undoes it).',
     'New songs use the change. The full guide: docs/SOUNDS.md in the salt repository.',
   ].join('\n')
 }

@@ -517,7 +517,7 @@ impl Sampler {
         Ok(sampler)
     }
 
-    fn load_uncached(path: &Path) -> Result<Sampler, String> {
+    pub(crate) fn load_uncached(path: &Path) -> Result<Sampler, String> {
         let (file, preset) = crate::soundfont::split(path);
         if !file.exists() {
             return Err(format!("'{}' does not exist", file.display()));

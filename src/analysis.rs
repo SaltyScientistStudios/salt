@@ -772,6 +772,31 @@ fn instrument_cents(sampler: &SamplerRef) -> Option<f64> {
     Some(found[found.len() / 2])
 }
 
+/// What a measurement of an instrument found: the keys it covers, how many notes it
+/// was sampled at, and how far off it plays (cents, None when it has no clear pitch).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measured {
+    pub lo: i32,
+    pub hi: i32,
+    pub roots: usize,
+    pub cents: Option<f64>,
+}
+
+/// Measure an instrument without keeping it loaded: for scanning many at once.
+pub fn measure_instrument(path: &Path) -> Result<Measured, String> {
+    let sampler = Arc::new(Sampler::load_uncached(path)?);
+    if sampler.zones.is_empty() {
+        return Err(format!("{} has no zones", path.display()));
+    }
+    let lo = sampler.zones.iter().map(|z| z.lo).min().unwrap_or(0);
+    let hi = sampler.zones.iter().map(|z| z.hi).max().unwrap_or(0);
+    let mut roots: Vec<i32> = sampler.zones.iter().map(|z| z.root).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let cents = instrument_cents(&SamplerRef(sampler, 0.0));
+    Ok(Measured { lo, hi, roots: roots.len(), cents })
+}
+
 /// Measure an instrument file's tuning and say what `tune` fixes it.
 pub fn check_tuning(path: &Path) -> Result<String, String> {
     let sampler = Sampler::load(path)?;

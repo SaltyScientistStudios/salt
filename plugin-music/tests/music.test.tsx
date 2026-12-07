@@ -288,6 +288,7 @@ test('the pane says what the songs play on, and /music sounds gives the steps', 
   const text = JSON.stringify(said)
   expect(text).toContain('salt-lang setup download shippable')
   expect(text).toContain('/music soundfont')
+  expect(text).toContain('salt-lang setup map')
 })
 
 test('the row says what happened to the tests in words that read right', async ($, on) => {

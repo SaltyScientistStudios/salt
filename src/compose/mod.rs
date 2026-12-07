@@ -1029,15 +1029,64 @@ fn make_voice(rng: &mut Rng, g: &'static Genre, brief: &Brief, energy: f64, brig
     }
 }
 
-/// The song with its instruments on the SoundFont linked in setup (`salt-lang setup
-/// soundfont`), where the font has them; and the instruments that moved. A song that
-/// uses it plays only on this machine: never put it inside a game.
-pub fn on_linked_soundfont(mut song: Song) -> (Song, Vec<String>) {
-    let Some(font) = crate::setup::soundfont() else { return (song, Vec::new()) };
-    let Ok(presets) = crate::soundfont::presets(&font) else { return (song, Vec::new()) };
-    let (source, moved) = fonts::on_soundfont(&song.source, &crate::setup::tilde(&font), &presets);
+/// Where a composed song's sounds come from on this machine.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocalSounds {
+    /// The palette the song took from the sound map, or the linked SoundFont's name.
+    pub palette: Option<String>,
+    /// Instruments (and "drums") the palette plays.
+    pub from_palette: Vec<String>,
+    /// Instruments other fonts of the map play.
+    pub from_others: Vec<String>,
+}
+
+impl LocalSounds {
+    /// Whether any of the song plays on the user's own fonts.
+    pub fn any(&self) -> bool {
+        !self.from_palette.is_empty() || !self.from_others.is_empty()
+    }
+
+    /// In words: "Archive/KH2 for harp, flute and drums; your other fonts for strings".
+    pub fn describe(&self) -> String {
+        let list = |names: &[String]| match names {
+            [] => String::new(),
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{} and {}", rest.join(", "), last),
+        };
+        let mut parts = Vec::new();
+        if let (Some(palette), false) = (&self.palette, self.from_palette.is_empty()) {
+            parts.push(format!("{} for {}", palette, list(&self.from_palette)));
+        }
+        if !self.from_others.is_empty() {
+            parts.push(format!("your other fonts for {}", list(&self.from_others)));
+        }
+        parts.join("; ")
+    }
+}
+
+/// The song on this machine's own sounds: the sound map (`salt-lang setup map`), one
+/// palette per song chosen by `seed`, or else the SoundFont linked in setup. A song
+/// that uses either plays only on this machine: never put it inside a game.
+pub fn on_local_sounds(mut song: Song, seed: u64) -> (Song, LocalSounds) {
+    let (source, sounds) = source_on_local_sounds(&song.source, seed);
     song.source = source;
-    (song, moved)
+    (song, sounds)
+}
+
+/// [`on_local_sounds`] for any song's source whose instruments are named as compose
+/// names them.
+pub fn source_on_local_sounds(source: &str, seed: u64) -> (String, LocalSounds) {
+    if let Some(map) = crate::soundmap::load() {
+        let dressed = crate::soundmap::dress(source, &map, seed);
+        let palette = dressed.palette.as_deref().map(crate::soundmap::display_name);
+        let sounds = LocalSounds { palette, from_palette: dressed.from_palette, from_others: dressed.from_others };
+        return (dressed.source, sounds);
+    }
+    let Some(font) = crate::setup::soundfont() else { return (source.to_string(), LocalSounds::default()) };
+    let Ok(presets) = crate::soundfont::presets(&font) else { return (source.to_string(), LocalSounds::default()) };
+    let (source, moved) = fonts::on_soundfont(source, &crate::setup::tilde(&font), &presets);
+    let palette = font.file_stem().map(|s| s.to_string_lossy().into_owned());
+    (source, LocalSounds { palette, from_palette: moved, from_others: Vec::new() })
 }
 
 /// Write a song from a brief; `seed` decides everything the brief leaves open.

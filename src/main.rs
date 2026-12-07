@@ -85,6 +85,8 @@ Usage:
   salt-lang setup use logic,vsco,salamander  choose the sample sources to use (builtin: none)
   salt-lang setup download shippable,vsco   download free libraries: shippable (FreePats and MuseScore_General,
                                              may ship in a game), vsco (VSCO 2), salamander (piano), sonatina
+  salt-lang setup map [folder]               match all your SoundFonts to the instruments composed music
+                                             (compose, mood) plays; each song takes one game's palette (none: off)
   salt-lang setup soundfont <file.sf2>       play composed music (compose, mood) on your own General MIDI
                                              SoundFont where it has the instrument (none: unlink it)
   salt-lang catalog                          recommended sampled instruments that are installed
@@ -180,6 +182,17 @@ fn cmd_setup(args: &[String]) -> i32 {
     let result = match args.first().map(|s| s.as_str()) {
         None | Some("status") => Ok(setup::status()),
         Some("use") | Some("choose") => setup::choose(&list(1)),
+        Some("map") => {
+            let shown = std::sync::atomic::AtomicUsize::new(0);
+            salt::soundmap::make(args.get(1).map(String::as_str), &|done, total| {
+                // A line every tenth of the way: a few thousand fonts take a minute or two.
+                let step = (total / 10).max(1);
+                if done == total || done / step > shown.load(std::sync::atomic::Ordering::Relaxed) {
+                    shown.store(done / step, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("Measured {} of {} sounds", done, total);
+                }
+            })
+        }
         Some("soundfont") => match args.get(1) {
             Some(path) => setup::link_soundfont(path),
             None => Err("Name the SoundFont: salt-lang setup soundfont <file.sf2>, or none to unlink it".into()),
@@ -203,9 +216,10 @@ fn cmd_setup(args: &[String]) -> i32 {
                 }
             }
         }),
-        Some(other) => {
-            Err(format!("Unknown setup command '{}': use status, use <sources>, download <libraries> or soundfont <file.sf2>", other))
-        }
+        Some(other) => Err(format!(
+            "Unknown setup command '{}': use status, use <sources>, download <libraries>, map [folder] or soundfont <file.sf2>",
+            other
+        )),
     };
     match result {
         Ok(text) => {

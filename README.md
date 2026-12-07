@@ -259,11 +259,12 @@ salt-lang setup                              # what is on this machine, and what
 salt-lang setup use shippable,vsco,logic     # choose the sources (builtin: synthesized only)
 salt-lang setup download shippable,vsco      # fetch free libraries into ~/Music/salt-samples
 salt-lang setup soundfont ~/Documents/soundfonts/MyGM.sf2   # voice composed music with your own General MIDI SoundFont
+salt-lang setup map                          # or match all your SoundFonts to instruments, a palette per song
 ```
 
 The MCP tool `setup_samples` does the same, and asks you before choosing, downloading or linking
 anything. [docs/SOUNDS.md](docs/SOUNDS.md) walks through the setup step by step: where to put your
-own instruments, linking a SoundFont, checking tuning and levels, and what to do when something
+own instruments, linking a SoundFont or mapping all of them, checking tuning and levels, and what to do when something
 sounds wrong.
 
 | Source | What it is | License | May ship inside a game |
@@ -328,6 +329,7 @@ salt-lang setup                              which sample libraries are here and
 salt-lang setup use <sources>                choose the sample sources (builtin: none)
 salt-lang setup download <libraries>         download free libraries
 salt-lang setup soundfont <file.sf2>         voice composed music with your own General MIDI SoundFont (none: unlink)
+salt-lang setup map [folder]                 match your SoundFonts to instruments for composed music (none: remove)
 salt-lang mcp                                run the MCP server (stdio) with the live player
 salt-lang                                    interactive prompt (a blank line plays what you typed)
 ```
