@@ -144,7 +144,7 @@ enemies are near". The agent's tools:
 | --- | --- |
 | `salt_reference` | The language reference, with advice on writing songs that sound good |
 | `song_examples` | Complete example songs by genre, to use as templates |
-| `setup_samples` | Which sample libraries are here and in use; choose them, download the free ones, or link your own General MIDI SoundFont for composed music (asks you first) |
+| `setup_samples` | Which sample libraries are here and in use; choose them, download the free ones, link your own General MIDI SoundFont for composed music, or map all your SoundFonts to its instruments (asks you first) |
 | `instrument_catalog` | Recommended sampled instruments that are installed, with roles, measured tuning, a declaration to copy, and which may ship in a game |
 | `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets, Decent Sampler and Ableton presets) |
 | `plan_song` | Turn your description of a song into a brief the song is then checked against |
@@ -262,8 +262,8 @@ salt-lang setup soundfont ~/Documents/soundfonts/MyGM.sf2   # voice composed mus
 salt-lang setup map                          # or match all your SoundFonts to instruments, a palette per song
 ```
 
-The MCP tool `setup_samples` does the same, and asks you before choosing, downloading or linking
-anything. [docs/SOUNDS.md](docs/SOUNDS.md) walks through the setup step by step: where to put your
+The MCP tool `setup_samples` does the same, and asks you before choosing, downloading, linking or
+mapping anything. [docs/SOUNDS.md](docs/SOUNDS.md) walks through the setup step by step: where to put your
 own instruments, linking a SoundFont or mapping all of them, checking tuning and levels, and what to do when something
 sounds wrong.
 
@@ -277,7 +277,7 @@ sounds wrong.
 | `garageband` | GarageBand's smaller library (macOS; Logic's covers it) | Apple's license | No: rendered music only |
 | `ableton` | Ableton Live's Sampler and Simpler presets (`.adv`) and the Instrument Racks built on them (`.adg`), in the User Library, installed Packs and the Core Library (macOS and Windows) | Ableton's license | No: rendered music only |
 | `decentsampler` | Decent Sampler instruments (`.dspreset`), such as Pianobook's free libraries, in `~/Documents/Decent Sampler`, `~/Music/Decent Sampler` or your own sample folders | Each library's own | No: rendered music only |
-| `own` | Your own `.sfz` files, SoundFonts (`.sf2`, `.sf3`) or folders of samples named by note, in `~/Music/Samples`, `~/Samples`, `~/Documents/soundfonts`, `~/Library/Audio/Sounds/Banks` (macOS), or `/usr/share/sounds/sf2`, `/usr/share/soundfonts` and `~/.local/share/soundfonts` (Linux) | Yours to check | No: rendered music only |
+| `own` | Your own `.sfz` files, SoundFonts (`.sf2`, `.sf3`) or folders of samples named by note, in `~/Music/Samples`, `~/Samples`, `~/Documents/soundfonts`, `~/Library/Audio/Sounds/Banks` (macOS), `/usr/share/sounds/sf2`, `/usr/share/soundfonts`, `/usr/share/sounds/sfz`, `/usr/local/share/soundfonts`, `~/.local/share/soundfonts`, `~/.local/share/sounds/sf2` and `~/.sfz` (Linux), or `C:/soundfonts` (Windows) | Yours to check | No: rendered music only |
 | `builtin` | Salt's synthesized sounds | Part of salt | Yes |
 
 The rule: **music a game plays live ships the raw samples.** A game that plays songs as scripts
@@ -321,16 +321,26 @@ salt-lang perform <song.slt> [--bench]       play in real time and change it as 
 salt-lang export <song.slt> [-o dir] [--rate 48000]
                                              render each section and layer for a game to ship
 salt-lang tuning <instrument file>           measure how far an instrument is from A440
-salt-lang listen <audio> [-o sketch.slt]     hear a recording (tempo, key, chords, drums, parts) and sketch it in salt
-salt-lang listen <audio> --melody [--bpm N]  follow one voice (a hum, a sung line, a solo, a vocal stem) note by note
+salt-lang listen <audio> [--lines] [-o sketch.slt] [--from S] [--to S]
+                                             hear a recording (tempo, key, chords, drums, parts) and sketch it in salt
+                                             (--lines: the lead, bass and chords bar for bar)
+salt-lang listen <audio> --melody [--bpm N] [--instrument name] [-o tune.slt]
+                                             follow one voice (a hum, a sung line, a solo, a vocal stem) note by note
 salt-lang instruments [query] [--check]      list sampled instruments; --check loads each
 salt-lang catalog                            recommended sampled instruments that are installed
+salt-lang reference                          the language reference, with advice on writing songs that sound good
+salt-lang examples [name]                    example songs by genre; with a name, the song itself
+salt-lang plan <words>                       turn a description of a song into a brief to start from
 salt-lang setup                              which sample libraries are here and in use
 salt-lang setup use <sources>                choose the sample sources (builtin: none)
 salt-lang setup download <libraries>         download free libraries
 salt-lang setup soundfont <file.sf2>         voice composed music with your own General MIDI SoundFont (none: unlink)
 salt-lang setup map [folder]                 match your SoundFonts to instruments for composed music (none: remove)
+salt-lang mood [song.slt] [--style WORDS] [--port 7879]
+                                             background music with moods (focus, work, tension), switched over HTTP;
+                                             `salt-lang mood --help` for the controls
 salt-lang mcp                                run the MCP server (stdio) with the live player
+salt-lang --version                          which version this is
 salt-lang                                    interactive prompt (a blank line plays what you typed)
 ```
 
@@ -350,15 +360,15 @@ render to Ogg Vorbis at a tenth of the size, still looping seamlessly.
 | Variable | What it does |
 | --- | --- |
 | `SALT_SAMPLES` | Where free libraries are downloaded and found. Default `~/Music/salt-samples` |
-| `SALT_CONFIG` | The config file (the chosen sample sources). Default `~/.config/salt/config.json`; your own `catalog.json` sits beside it |
-| `SALT_NO_SAMPLES` | Set (to anything but `0`) for the samples-free version, like `--no-samples` |
+| `SALT_CONFIG` | The config file (the chosen sample sources and the linked SoundFont). Default `~/.config/salt/config.json`; your own `catalog.json` and the sound map `sounds.json` sit beside it |
+| `SALT_NO_SAMPLES` | Set (to anything but empty or `0`) for the samples-free version, like `--no-samples` |
 | `SALT_PROFILE` | Set to print where render time goes (`render --profile` sets it) |
 | `SALT_LOGIC_LIBRARY` | A Logic Pro library bundle somewhere other than `~/Music` or the root of a drive (macOS) |
 | `SALT_PORT` | The live player's port. Default 7878 |
+| `SALT_NO_BROWSER` | Set to keep `record_melody` from opening the player page in your browser |
 | `NO_COLOR` | Turn off coloured error messages |
 
-The defaults are under `$HOME`. On Windows, where `HOME` is often not set, set `SALT_SAMPLES`
-and `SALT_CONFIG`.
+The defaults are under your home folder: `HOME`, or `USERPROFILE` on Windows when `HOME` is not set.
 
 ## Performance
 
@@ -401,14 +411,20 @@ The `salt` library (`src/lib.rs`) and the `salt-lang` binary (`src/main.rs`):
 | `game` | The game music player (`GameMusic`): sections, layers, stingers, export and streaming |
 | `ffi` | The C API behind `include/salt.h` |
 | `analysis` | `analyze_song`, `mix_levels`, tuning, the instrument catalog |
+| `brief` | A song's brief: a description in words turned into what the song should be, and the check against it |
+| `compose` | Writes whole songs from a brief, in about a hundred genres (`compose_song`, `salt-lang mood`) |
+| `listen` | Hears recordings (tempo, key, chords, drums, a hummed melody) and writes them down as a salt sketch |
 | `score` | MusicXML sheet music |
 | `midi` | Standard MIDI files: a song out to a DAW, and a MIDI file in as a salt song |
 | `synth` | Synth patches: oscillators with unison, a filter and its envelope, envelopes and LFOs |
 | `upgrade` | Moves songs to the current language version |
-| `setup` | Sample sources, the config file and downloads |
+| `setup` | Sample sources, the config file, the linked SoundFont and downloads |
+| `soundmap` | The sound map: your SoundFonts matched to the instruments compose writes (`salt-lang setup map`) |
+| `wasm` | Salt in a web page (`bindings/web`): compile and render with the built-in sounds |
 | `live` | The looping live player with hot swapping (`playback` feature) |
 | `web` | The live player's web page (`playback` feature) |
 | `mcp` | The MCP server (`playback` feature) |
+| `mood` | `salt-lang mood`, background music that follows what you are doing (in the binary) |
 
 ## Contributing
 

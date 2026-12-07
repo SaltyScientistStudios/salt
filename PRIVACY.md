@@ -1,8 +1,8 @@
 # Privacy policy
 
-Last updated: 4 December 2026
+Last updated: 7 December 2026
 
-salt (the `salt-lang` program, its MCP server, the Rust crate and the Claude Code plugin) is
+salt (the `salt-lang` program, its MCP server, the Rust crate and the Claude Code plugins) is
 made by Salty Scientist Studios, a trade name of Scientific Insights in the Netherlands.
 
 ## What salt collects
@@ -18,9 +18,16 @@ you, your machine or your songs to us or to anyone else.
   `http://127.0.0.1:7878` (or the next free port). It listens on this computer only, and it
   refuses requests from other websites.
 - `salt-lang mood` listens on `http://127.0.0.1:7879`, on this computer only, and refuses
-  requests from other websites. Saving a song writes it to `~/Music/salt`.
+  requests from other websites. Saving a song writes it to `~/Music/salt` (or the folder you
+  name with `--save-dir`).
 - It plays audio through your sound card.
-- It remembers which sample libraries you chose in `~/.config/salt/config.json`.
+- The live player's page has a Record button. It records only when you press it: your browser
+  asks you for the microphone, and the take goes to salt on this computer. `record_melody` opens
+  the page in your browser if it is not open, and saves the take as a WAV file: the one you
+  name, or else one in a private temporary folder.
+- It remembers which sample libraries you chose, and the SoundFont you linked, in
+  `~/.config/salt/config.json`. The sound map (`salt-lang setup map`) is kept in `sounds.json`
+  beside it.
 
 ## The salt-music plugin for Claude Code
 

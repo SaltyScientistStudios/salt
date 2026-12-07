@@ -31,7 +31,7 @@ tempo 92               // quarter notes per minute (10-1000); `bpm 92` is the sa
 time_signature 6/8     // a bar holds N*4/M quarter notes: 4/4 = 4, 3/4 = 3, 6/8 = 3, 7/8 = 3.5
 key A minor            // the key: spelling, scale degrees, the analysis (`scale A_minor` is the same)
 transpose 3            // move every note up 3 semitones (also per section or per line, -48..48)
-swing 0.66             // 0.5 is straight, 0.66 triplet swing (also per section)
+swing 0.66             // 0.5 is straight, 0.66 triplet swing, 0.8 the most (also per section)
 reverb 0.3             // 0..1, the song's hall; each line sends this much unless it sets its own
 loop 2                 // outside a section: repeat the whole song
 
@@ -77,18 +77,21 @@ A note is a length, an optional `.` (dotted, ×1.5), then a note name or `_` (re
 | beats | 4 | 2 | 1 | ½ | ¼ |
 
 - Note names: a letter, an optional `#` or `b`, an octave: `C4` is middle C, `A4` 440 Hz, `F#3`, `Bb2`.
+  Notes go from C0 to C9.
   They are absolute: changing `key` does not move them. To play a song in another key,
   use `transpose N` (D minor to F minor is `transpose 3`).
 - Write the length only when it changes: in `q.A4 eD5 _ F5 qE5` the `_` and `F5` are eighths.
   A line (and a phrase) gives its first note a length.
 - Chords: `q{Dm7}` is a chord symbol, its root in the line's `octave` and its tones above (`{C/E}`
   puts the E below); `h[F3 A3 C4 E4]` is an exact voicing; `qD5 & F5 & A5` stacks tones on a note.
-  Chord kinds: m, 7, maj7, m7, m7b5, dim, dim7, aug, sus2, sus4, 6, m6, 6/9, add9, 9, m9, maj9,
-  11, 13, 7b9, 7#9.
+  Chord kinds: m, 5, 7, maj7, m7, mmaj7, m7b5, dim, dim7, aug, sus2, sus4, 7sus4, 6, m6, 6/9, m6/9,
+  add9, madd9, 9, m9, maj9, 11, m11, 13, m13, maj13, 7b9, 7#9, 7#11, maj7#11, 7b13. The usual other
+  spellings work too (`min`, `-`, `M7`, `o`, `o7`, `ø`, `+`, `sus`).
 - Scale degrees still work and suit phrases you move around: `q5` is the key's 5th degree in the
   line's `octave` (1 the root, 8 the root an octave up, 0 the step below; `q7b` flat, `e4s` sharp).
   `hook+2` moves a phrase two steps up the key, written in degrees or in note names.
-- `|` is a bar line. Bars between two `|` are checked against the time signature.
+- `|` is a bar line. Each bar a `|` closes (the first one on a line too) is checked against the
+  time signature.
 - Each instrument line starts at the top of the section, so lines play together.
 - `then ...` continues the previous instrument line on a new line. A long line can also wrap:
   a line of notes indented further than the instrument's name carries on the line above it.
@@ -117,8 +120,11 @@ Melodic instruments: piano, epiano, guitar, overdrive, upright, sax, harpsichord
 bass, sub, 808, lead, pad, strings, brass, flute, harp, pluck, celesta, bell, organ, choir, saw, square,
 sine, triangle. Settings after the instrument name apply to that line: `octave N` (0-8),
 `volume N` (0-2). Each instrument has a natural default octave (bass 2, guitar 3, celesta 5, …).
-The statements `scale`, `octave`, `wave <instrument>` and `volume` set the default for the lines
-after them (inside a section until `end_section`, outside for the whole song).
+The statements `scale`, `octave`, `transpose`, `wave <instrument>` and `volume` set the default for
+the lines after them (inside a section until `end_section`, outside for the whole song). `wave` is
+what a plain `synth q1 q3` line plays (piano by default), and what a line of bare notes with no
+instrument name plays; bare note lines carry on where the bare line before them ended.
+`synth flute q1 q3` is the same as `flute q1 q3`.
 
 ## Expression
 
@@ -138,7 +144,8 @@ end_section
 - Dynamic marks `ppp pp p mp mf f ff fff` set how hard the following notes are played; each line
   starts at `mf`. Sampled instruments switch to their recorded soft or loud layer.
 - `<` and `>` are hairpins: the notes up to the next mark get gradually louder or softer.
-- `attack N` and `release N` (seconds) go after the instrument, like `octave` and `volume`.
+  That mark goes on the same line, and is louder than where `<` starts (softer for `>`).
+- `attack N` and `release N` (seconds, 0-4) go after the instrument, like `octave` and `volume`.
   Without them, sampled notes ring on with the library's own release.
 - `humanize N` (0 to 1) varies timing and touch slightly; song-wide or per section.
 - Songs render in stereo. Instruments sit where they usually do (violins left, cellos
@@ -318,10 +325,12 @@ General MIDI way (kick 36, snare 38, hats 42/46, toms 43/47/48, crash 49, ride 5
 
 **Catalog names.** A name from the catalog (`salt-lang catalog`, the MCP's `instrument_catalog`,
 and your own `~/.config/salt/catalog.json`) stands for its path, built-in fallback and measured
-`tune`: `instrument flute = ship_flute volume 0.8`. Settings written after it (`volume`, `octave`,
-`attack`, `release`, `pan`, `layer`, and the line effects `drive`, `crush`, `snes`, `lowpass`,
-`highpass`, `eq`, `compress`, `reverb`, `delay`) start every line of that instrument, so the lines themselves hold
-only music. A catalog name that is not installed is an error.
+`tune`: `instrument flute = ship_flute volume 0.8`. Settings written after it, or after a path's
+`or` and `tune` (`volume`, `octave`, `transpose`, `attack`, `release`, `pan`, `layer`, and the line
+effects `drive`, `crush`, `snes`, `lowpass`, `highpass`, `eq`, `compress`, `reverb`, `delay`),
+start every line of that instrument, so the lines themselves hold only music. A name that is not in
+the catalog is an error, and so is one from your own `catalog.json` whose file is missing. One of
+salt's own catalog instruments that is not installed plays its built-in fallback, with a warning.
 
 **Audio formats.** WAV, AIFF, uncompressed CAF, FLAC and Ogg Vorbis are read by salt itself on every
 platform, as are `.sf3` SoundFonts. On macOS, other compressed files (ALAC CAF, AAC, MP3) are
@@ -336,7 +345,8 @@ instruments are cached, so live editing stays fast.
 
 **Tuning.** Some libraries are not tuned to A440 (Logic's Steinway is about 12 cents sharp, the
 Salamander piano 7 cents sharp, the VSCO harp 10 cents flat). `tune N` retunes an instrument by
-N cents so it sits in tune with salt's own instruments; `salt-lang tuning <file>` measures it.
+N cents (-100 to 100) so it sits in tune with salt's own instruments; `salt-lang tuning <file>`
+measures it. It goes after `or <builtin>` and before the other settings.
 
 **Fallbacks.** Sample libraries are always optional. `or <builtin>` names the built-in instrument
 to use when the samples are not there (with a warning instead of an error), and `--no-samples`
@@ -353,7 +363,7 @@ shaker, tambourine, cowbell (aliases such as `tom1`, `floor_tom`, `hi_hat`, `ope
 @salt 1
 section groove
   kick   "x...x...|x..xx..."     // pattern: one character per step; | between bars
-  snare  "....X.......X..o"      // x hit, X accent, o ghost note, . rest
+  snare  "....X.......X..o"      // x hit, X accent, o ghost note, . rest (- and _ rest too)
   division 16                    // steps per bar for following @ lines
   hihat  @ 1:16                  // or beat numbers; ranges with :, lists with , or &
 end
@@ -365,9 +375,11 @@ A pattern's steps divide its bar evenly: 8 characters are eighth notes in 4/4, 1
 
 Your own sounds: `sample gong = "/path/to/gong.wav"`, then `gong @ 1` or `gong "x..."`.
 Built-in drum names can be overridden the same way, e.g. `sample kick = "kick-1.wav"`. Missing
-files fall back to the synthesized kit with a warning.
+files for built-in drums fall back to the synthesized kit with a warning; a sound of your own whose
+file is missing is an error.
 
-`sidechain 0.2` (0 to 1) ducks the rest of the music under the kick, so the kick and bass stay clear.
+`sidechain 0.2` (0 to 1, outside sections: it is song-wide) ducks the rest of the music under the
+kick, so the kick and bass stay clear.
 With a sampled `drumkit`, `X` and `o` play the kit's own loud and soft recordings.
 
 ## Game music: layers and stingers

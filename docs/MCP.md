@@ -79,11 +79,11 @@ for testing the server or for agents that cannot load MCP servers.
 | --- | --- |
 | `salt_reference` | The language reference, with advice on writing songs that sound good. Read it first. |
 | `song_examples` | Complete example songs to use as templates: game themes (adventure, village, battle) and genres (lofi, rock, orchestral, chiptune, trap, funk, jazz). |
-| `setup_samples` | Which sample libraries are on this machine and in use; choose them, download the free ones, or link the user's own General MIDI SoundFont for composed music (it asks the user first). See [SOUNDS.md](SOUNDS.md). |
+| `setup_samples` | Which sample libraries are on this machine and in use; choose them, download the free ones, link the user's own General MIDI SoundFont for composed music (`soundfont`), or match all their SoundFonts to instruments in a sound map (`map`), so each composed song takes one palette (a folder of fonts, or a General MIDI bank). It asks the user first. The map wins over a linked font, and composed songs on either stay on this machine. See [SOUNDS.md](SOUNDS.md). |
 | `instrument_catalog` | Recommended sampled instruments that are installed, grouped by role, with measured tuning, a declaration to copy, and `[ships]` on those whose license lets them go inside a game. |
-| `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets), filtered by a query. |
+| `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets, Decent Sampler presets, Ableton Live Sampler and Simpler presets), filtered by a query. |
 | `plan_song` | Turn the user's description of a song into a brief: their words, what they asked for (tempo, key, form, climax, lead, parts, length, game or track) and what the agent chose, for the top of the song. Also what salt read from the words: a matching example, and the composer's genres part by part. |
-| `compose_song` | salt's composer writes a whole song in a genre (about a hundred, in twelve families) or a mix of genres by part ("bossa nova verses with a rock chorus"): its own grooves, harmony, bass lines, shippable instruments and effects, in focus, work and tension sections with `layer N` parts and a `done` stinger. A starting point to edit; the same words and `seed` write the same song. |
+| `compose_song` | salt's composer writes a whole song in a genre (about a hundred, in twelve families) or a mix of genres by part ("bossa nova verses with a rock chorus"): its own grooves, harmony, bass lines, shippable instruments and effects, in focus, work and tension sections with `layer N` parts and a `done` stinger. A starting point to edit; the same words and `seed` write the same song. With a sound map or a linked SoundFont (`setup_samples`) it plays on the user's own fonts, and the song stays on this machine. |
 | `check_song` | Compile without playing: errors with line numbers and suggestions, or the arrangement and length, and which lines of the song's brief it meets. |
 | `analyze_song` | How the song sounds, for writers who cannot hear it: loudness of each section (the arc), the key and the chords that sound in each bar, semitone clashes, sour melody notes, the melody's range, steps, rests and recurring figures, registers, measured tuning, built-in sounds that listening tests rated grating, and the balance of the mix. |
 | `show_notes` | One section bar by bar: every part's notes by name with beat and length, and the chord. |
@@ -103,9 +103,10 @@ for testing the server or for agents that cannot load MCP servers.
 Songs can be passed as `source` text, as a `path` to a `.slt` file, or both (the source is
 written to the file, which the player then watches, so you can edit it too). A `path` on its own
 is read only if it is a `.slt` file of at most 4 MB that reads as salt: errors quote the faulty
-lines of a song, never the lines of some other file named like one. `check_song`, `analyze_song`, `mix_levels`, `play_song` and `render_song` take
-`samples: false` for the samples-free version. salt never writes through a symbolic link: a
-`path` or `output` that is one is refused, so a link named like a song cannot replace another file.
+lines of a song, never the lines of some other file named like one. Every tool that takes a song
+also takes `samples: false` for the samples-free version. salt never writes through a symbolic
+link: a `path` or `output` that is one is refused, so a link named like a song cannot replace
+another file.
 
 The same checks are on the command line: `salt-lang check`, `analyze`, `levels`, `notes`,
 `tuning` and `catalog`.
@@ -123,10 +124,10 @@ The same checks are on the command line: `salt-lang check`, `analyze`, `levels`,
    are no errors, no `Arrangement:` notes and no `!` in `BRIEF`.
 5. **Listen through the analysis.** `analyze_song` after every significant change; fix the clashes,
    sour notes, tuning and balance it flags. `show_notes` and `mix_levels` look closer.
-6. **Play.** `play_song` opens the live player at `http://127.0.0.1:7878/` (set `SALT_PORT` for
-   another port): play/stop, a section timeline, the source with an Apply button, and errors. Each
-   edit swaps in at the next bar line; an edit with errors is not applied and the previous version
-   keeps playing.
+6. **Play.** `play_song` opens the live player at `http://127.0.0.1:7878/`, or the next free port
+   (set `SALT_PORT` for another one): play/stop, a section timeline, the source with an Apply
+   button, and errors. Each edit swaps in at the next bar line; an edit with errors is not applied
+   and the previous version keeps playing.
 7. **Render.** When you are happy, `render_song` with no source exports exactly what is playing.
 8. **For a game,** `game_music` plays the song as the game will: start it at intensity 0, raise the
    intensity, switch sections and fire stingers, and listen to each change. `export_song` then writes

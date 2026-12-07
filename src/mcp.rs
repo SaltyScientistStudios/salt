@@ -1320,7 +1320,7 @@ fn tool_list() -> Value {
         {
             "name": "setup_samples",
             "title": "Set up sample libraries",
-            "description": "Which instrument samples salt uses. Call it first. action \"status\" (default): what is on this machine (Logic Pro's or GarageBand's library, Ableton Live's Sampler and Simpler instruments, Decent Sampler instruments, Reason, the free libraries: the shippable set (FreePats + MuseScore_General, 140 MB, made to go inside a game; VSCO and Salamander may ship too), VSCO 2, Salamander piano and Sonatina, the user's own SFZ files and SoundFonts), what is in use and which may ship in a game. action \"choose\" with `sources` (e.g. [\"shippable\", \"logic\"], or [\"builtin\"] for synthesized sounds only) saves the choice; instrument_catalog and find_instruments then offer only those. action \"download\" with `sources` fetches free libraries in the background (ask the user first, with the size). action \"soundfont\" with `path` (a General MIDI .sf2/.sf3 of the user's, or \"none\") links it for composed music. action \"map\" (a minute or two) scans all the user's SoundFonts instead, by General MIDI program or by the instrument their names say, measures each and saves a sound map: each composed song then takes one palette (a game's fonts, or a General MIDI bank). compose_song and the mood player use either; such songs stay on this machine, never inside a game. Never choose, download, map or link without the user's answer.",
+            "description": "Which instrument samples salt uses. Call it first. action \"status\" (default): what is on this machine (Logic Pro's or GarageBand's library, Ableton Live's Sampler and Simpler instruments, Decent Sampler instruments, Reason, the free libraries: the shippable set (FreePats + MuseScore_General, 140 MB, made to go inside a game; VSCO and Salamander may ship too), VSCO 2, Salamander piano and Sonatina, the user's own SFZ files and SoundFonts), what is in use and which may ship in a game. action \"choose\" with `sources` (e.g. [\"shippable\", \"logic\"], or [\"builtin\"] for synthesized sounds only) saves the choice; instrument_catalog and find_instruments then offer only those. action \"download\" with `sources` fetches free libraries in the background (ask the user first, with the size). action \"soundfont\" with `path` (a General MIDI .sf2/.sf3 of the user's, or \"none\") links it for composed music. action \"map\" (seconds) scans all the user's SoundFonts instead, by General MIDI program or by the instrument their names say, measures each and saves a sound map: each composed song then takes one palette (a folder of fonts, or a General MIDI bank). compose_song and the mood player use either; such songs stay on this machine, never inside a game. Never choose, download, map or link without the user's answer.",
             "inputSchema": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["status", "choose", "download", "map", "soundfont"]},
                 "path": {"type": "string", "description": "For soundfont: the .sf2 or .sf3 file, or \"none\" to unlink it. For map: a folder to scan instead of the usual ones, or \"none\" to remove the map."},
@@ -1536,15 +1536,16 @@ play intro, groove*2, intro             // name*N repeats; without `play`, secti
   To move a song (or a section or line) to another key, use `transpose N` in semitones
   (D minor to F minor: `transpose 3`); changing `key` alone does not move note names.
 - Chords: `q{{Dm7}}` plays a chord symbol for a quarter note, the root in the line's `octave` and the
-  other tones above it (`{{C/E}}` puts E below). Kinds: m, 7, maj7, m7, m7b5, dim, dim7, aug, sus2, sus4,
-  6, m6, 6/9, add9, 9, m9, maj9, 11, 13, 7b9, 7#9. For an exact voicing write the notes:
+  other tones above it (`{{C/E}}` puts E below). Kinds: m, 5, 7, maj7, m7, mmaj7, m7b5, dim, dim7, aug,
+  sus2, sus4, 7sus4, 6, m6, 6/9, m6/9, add9, madd9, 9, m9, maj9, 11, m11, 13, m13, maj13, 7b9, 7#9,
+  7#11, maj7#11, 7b13 (and the usual other spellings: min, -, M7, o, ø, +, sus). For an exact voicing write the notes:
   `h[F3 A3 C4 E4]`, or stack them on a note: `qD5 & F5 & A5`.
 - Scale degrees still work and are best for phrases you move around: `q5` is the 5th degree of the key
   in the line's `octave` (1 the root, 8 the root an octave up, 0 the step below; `q7b` flat, `e4s`
   sharp; in chords `q1 & 3b & 5`). `hook+2` moves a phrase 2 steps up the key, whether it is written
   in degrees or note names; `hook-1` one step down.
-- `|` marks a bar line. Optional, but bars between two `|` are checked against the time signature,
-  so use them: they catch rhythm mistakes.
+- `|` marks a bar line. Optional, but each bar a `|` closes (the first on a line too) is checked against
+  the time signature, so use them: they catch rhythm mistakes.
 - `~` between two notes slides from the first into the second: `qA4 ~ hA5` glides up an octave,
   `eC2 ~ eF2` slides a bass into the next chorus. Use slides on 808s, basses, leads and string sweeps,
   sparingly: one per phrase reads as an expressive bend, every note reads as out of tune.
@@ -1595,7 +1596,7 @@ brief "a calm loop for a rainy village, a bit like an old RPG"
   form intro a b a         // the sections in the order they play
   climax b                 // the loudest section (measured)
   quiet intro              // quieter than most of the song (measured)
-  lead flute               // carries the tune in most sections (measured)
+  lead flute               // carries the tune in at least half the sections that have one (measured)
   parts flute harp bass    // must play; avoid lists ones that must not
   layers 2                 // the highest intensity layer
   character "a bar of rain-like plucks before each return of the tune"   // chosen

@@ -86,7 +86,7 @@ Usage:
   salt-lang setup download shippable,vsco   download free libraries: shippable (FreePats and MuseScore_General,
                                              may ship in a game), vsco (VSCO 2), salamander (piano), sonatina
   salt-lang setup map [folder]               match all your SoundFonts to the instruments composed music
-                                             (compose, mood) plays; each song takes one game's palette (none: off)
+                                             (compose, mood) plays; each song takes one palette (none: off)
   salt-lang setup soundfont <file.sf2>       play composed music (compose, mood) on your own General MIDI
                                              SoundFont where it has the instrument (none: unlink it)
   salt-lang catalog                          recommended sampled instruments that are installed
@@ -185,7 +185,7 @@ fn cmd_setup(args: &[String]) -> i32 {
         Some("map") => {
             let shown = std::sync::atomic::AtomicUsize::new(0);
             salt::soundmap::make(args.get(1).map(String::as_str), &|done, total| {
-                // A line every tenth of the way: a few thousand fonts take a minute or two.
+                // A line every tenth of the way: a few thousand fonts can take a few seconds.
                 let step = (total / 10).max(1);
                 if done == total || done / step > shown.load(std::sync::atomic::Ordering::Relaxed) {
                     shown.store(done / step, std::sync::atomic::Ordering::Relaxed);

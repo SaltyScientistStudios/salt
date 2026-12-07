@@ -51,7 +51,8 @@ Put your own instruments in one of these folders:
 | --- | --- |
 | Any | `~/Music/Samples`, `~/Samples`, `~/Documents/soundfonts` |
 | macOS | `~/Library/Audio/Sounds/Banks` |
-| Linux | `/usr/share/sounds/sf2`, `/usr/share/soundfonts`, `~/.local/share/soundfonts` |
+| Linux | `/usr/share/sounds/sf2`, `/usr/share/soundfonts`, `/usr/share/sounds/sfz`, `/usr/local/share/soundfonts`, `~/.local/share/soundfonts`, `~/.local/share/sounds/sf2`, `~/.sfz` |
+| Windows | `C:/soundfonts` |
 
 Salt reads these formats:
 

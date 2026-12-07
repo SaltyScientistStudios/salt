@@ -3,8 +3,9 @@
 0. CI on pull requests and on main runs Linux and Windows only, since macOS runners cost ten
    times as much. Before tagging, run it by hand on main once, which adds the macOS job (tests
    and the C smoke test): `gh workflow run ci.yml --ref main`.
-1. Set the new version in `Cargo.toml` (the npm package takes its version from the tag, so
-   `bindings/web/package.json` can stay as it is), commit, and push a tag such as `v1.0.4`.
+1. Set the new version in `Cargo.toml` and in both `version` fields of `server.json` (the MCP
+   Registry lists the version `server.json` names). The npm package takes its version from the
+   tag, so `bindings/web/package.json` can stay as it is. Commit, and push a tag such as `v1.0.4`.
 2. The Release workflow (`.github/workflows/release.yml`) then:
    - builds the `salt-lang` program for macOS (Apple silicon and Intel), Linux and Windows;
    - builds `salt.wasm`, runs `examples/wasm_smoke.mjs` against it, and packs
@@ -13,7 +14,8 @@
    - creates the GitHub release with all of these attached;
    - stages the web zip's folder on npm as `salt-lang`.
 3. Approve the staged npm version (below).
-4. Publish the crate with `cargo publish`, then run the MCP Registry workflow by hand.
+4. Publish the crate with `cargo publish`, then run the MCP Registry workflow by hand:
+   `gh workflow run mcp-registry.yml --ref v1.0.4` (the tag you pushed).
 
 ## npm
 

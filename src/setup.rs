@@ -528,13 +528,19 @@ pub fn status() -> String {
             map.summary().replace('\n', " ").trim_end()
         ));
     } else if own.instruments > 0 {
-        out.push_str("- map: `salt-lang setup map` matches all your SoundFonts to the instruments composed music plays (compose_song, salt-lang mood), one game's palette per song.\n");
+        out.push_str("- map: `salt-lang setup map` matches all your SoundFonts to the instruments composed music plays (compose_song, salt-lang mood), one palette per song.\n");
     }
+    let mapped = crate::soundmap::map_path().is_file();
     match soundfont() {
+        Some(font) if mapped => out.push_str(&format!(
+            "- soundfont: {} is linked, but the sound map is used in place of it (the scan took its sounds in). `salt-lang setup map none` goes back to the font alone.\n",
+            tilde(&font)
+        )),
         Some(font) => {
             let (found, drums) = crate::soundfont::presets(&font).map(|p| crate::compose::fonts::coverage(&p)).unwrap_or_default();
             out.push_str(&format!("- soundfont: composed music plays on {}, linked. {}\n", tilde(&font), soundfont_report(&found, drums)));
         }
+        None if mapped => {}
         None => out.push_str(
             "- soundfont: composed music (compose_song, salt-lang mood) plays on the shippable set. To hear it on a General MIDI SoundFont of your own, link it: `salt-lang setup soundfont <file.sf2>`.\n",
         ),
@@ -613,9 +619,12 @@ pub fn link_soundfont(path: &str) -> Result<String, String> {
 
 fn link_soundfont_in(config: &Path, path: &str) -> Result<String, String> {
     let path = path.trim();
+    // The sound map lies beside the config (crate::soundmap::map_path), and wins over a linked font.
+    let mapped = config.with_file_name("sounds.json").is_file();
     if ["", "none", "off"].contains(&path) {
         let file = save_config(config, "soundfont", None)?;
-        return Ok(format!("Unlinked: composed music plays on the shippable set again ({}).", file.display()));
+        let now = if mapped { "the sound map" } else { "the shippable set" };
+        return Ok(format!("Unlinked ({}): composed music plays on {}.", file.display(), now));
     }
     let font = expand(path);
     let font = std::path::absolute(&font).unwrap_or(font);
@@ -638,7 +647,12 @@ fn link_soundfont_in(config: &Path, path: &str) -> Result<String, String> {
         ));
     }
     let file = save_config(config, "soundfont", Some(serde_json::json!(tilde(&font))))?;
-    Ok(format!("Linked {} ({}).\n{}", tilde(&font), file.display(), soundfont_report(&found, drums)))
+    let map = if mapped {
+        "\nWhile there is a sound map it is used in place of this font: `salt-lang setup map` rescans to take the font in, `salt-lang setup map none` plays the font alone."
+    } else {
+        ""
+    };
+    Ok(format!("Linked {} ({}).\n{}{}", tilde(&font), file.display(), soundfont_report(&found, drums), map))
 }
 
 /// What a linked font plays in composed songs.
@@ -1080,7 +1094,12 @@ mod tests {
         std::fs::rename(&font, &moved).unwrap();
         assert_eq!(soundfont_in(&config), None);
         link_soundfont_in(&config, moved.to_str().unwrap()).unwrap();
-        assert!(link_soundfont_in(&config, "none").unwrap().contains("Unlinked"));
+        assert!(link_soundfont_in(&config, "none").unwrap().contains("plays on the shippable set"));
+        // With a sound map beside the config, the map wins, and both messages say so.
+        std::fs::write(dir.join("sounds.json"), "{}").unwrap();
+        let said = link_soundfont_in(&config, moved.to_str().unwrap()).unwrap();
+        assert!(said.contains("used in place of this font"), "{}", said);
+        assert!(link_soundfont_in(&config, "none").unwrap().contains("plays on the sound map"));
         assert_eq!(soundfont_in(&config), None);
         let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!(value["sources"][0], "shippable");
