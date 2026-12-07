@@ -186,6 +186,8 @@ section a
   piano   reverb 0.5 volume 1.6 mf q1 q3 q5 q3 |   // the melody further into the hall
   epiano  delay 0.25 h{Dm7} h{G7} |                // an echo a beat later, left then right
   bass    reverb 0 lowpass 900 hD2 hG1 |           // dry and dark
+  pad     eq 300 -4 eq high 8000 -2 h{Dm7} h{G7} | // less mud, softer highs
+  lead    compress 0.5 q1 q3 q5 q3 |               // its quiet notes come up
   guitar  crush 0.3 drive 0.6 e1 & 5 e1 & 5 q_ h_ | // bit-crushed, then through the amp
   snare   reverb 0.7 volume 0.8 "....x.......x..."  // a drum line takes them too
   hihat   highpass 6000 pan 0.4 "x.x.x.x.x.x.x.x."
@@ -199,6 +201,9 @@ end
 | `snes N` (0-1) | The Super Nintendo's sound chip |
 | `lowpass N` (20-20000 Hz) | Cuts what is above N: darker, further away |
 | `highpass N` (20-20000 Hz) | Cuts what is below N: thinner, out of the bass's way |
+| `eq N dB` (20-20000 Hz, -24 to 24 dB) | Louder or softer around N, about an octave and a half wide: `eq 300 -4` takes out mud, `eq 3000 2` brings a tune forward |
+| `eq low N dB`, `eq high N dB` | Louder or softer below N (`eq low 120 3`: more weight) or above it (`eq high 8000 -2`: less fizz) |
+| `compress N` (0-1) | Evens the line out at the same overall loudness: the loud parts go down and the quiet notes come forward. More is a lower threshold and a higher ratio |
 | `reverb N` (0-1) | How much of the line goes to the song's hall (0: dry) |
 | `delay N` (0-1) | How much goes to the echo: one beat later on the left, then softer and darker repeats right and left |
 
@@ -213,9 +218,14 @@ end
 - `snes` first on a line plays the chip on each note, as the console does; after another
   effect, it runs at that point of the chain.
 - Each effect appears once in a chain: written again, it moves to the end with its new amount,
-  and `drive 0`, `crush 0` or `snes 0` take it out (so a line can undo a song-wide setting).
-- Outside sections, `drive`, `crush`, `lowpass`, `highpass` and `delay` start every
-  instrument line's chain; drum lines keep their own.
+  and `drive 0`, `crush 0`, `snes 0` or `compress 0` take it out (so a line can undo a song-wide
+  setting). EQ bands are the exception: a line can carry several, and a band written again with
+  the same shape and frequency replaces the old one (`eq 300 0` takes it out).
+- `compress` measures against the line's own peak, so a quiet line is evened out as much as a
+  loud one. On a drum line it runs on each hit, like the other effects, and brings up the hit's
+  body and tail: `snare compress 0.5 "..."` is a fuller snare.
+- Outside sections, `drive`, `crush`, `lowpass`, `highpass`, `eq`, `compress` and `delay` start
+  every instrument line's chain; drum lines keep their own.
 - Game stems and the real-time player use the same chains and sends: an exported stem
   carries its lines' reverb and echo.
 
@@ -310,7 +320,7 @@ General MIDI way (kick 36, snare 38, hats 42/46, toms 43/47/48, crash 49, ride 5
 and your own `~/.config/salt/catalog.json`) stands for its path, built-in fallback and measured
 `tune`: `instrument flute = ship_flute volume 0.8`. Settings written after it (`volume`, `octave`,
 `attack`, `release`, `pan`, `layer`, and the line effects `drive`, `crush`, `snes`, `lowpass`,
-`highpass`, `reverb`, `delay`) start every line of that instrument, so the lines themselves hold
+`highpass`, `eq`, `compress`, `reverb`, `delay`) start every line of that instrument, so the lines themselves hold
 only music. A catalog name that is not installed is an error.
 
 **Audio formats.** WAV, AIFF, uncompressed CAF, FLAC and Ogg Vorbis are read by salt itself on every

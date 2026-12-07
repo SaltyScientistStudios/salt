@@ -218,6 +218,7 @@ pub fn check_for_typo(word: &str) -> Option<String> {
         "crush",
         "lowpass",
         "highpass",
+        "compress",
         "swing",
         "then",
         "sidechain",

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 /// Statement words that are not reserved by the scanner but mean something
 /// at the start of a line.
 /// Settings an instrument's declaration may carry.
-const INSTRUMENT_SETTINGS: [&str; 14] = [
+const INSTRUMENT_SETTINGS: [&str; 16] = [
     "octave",
     "volume",
     "attack",
@@ -20,17 +20,20 @@ const INSTRUMENT_SETTINGS: [&str; 14] = [
     "crush",
     "lowpass",
     "highpass",
+    "eq",
+    "compress",
     "reverb",
     "delay",
 ];
 
 /// Settings an instrument line may carry after the instrument (`piano reverb 0.4 ...`).
-const LINE_SETTINGS: [&str; 14] = INSTRUMENT_SETTINGS;
+const LINE_SETTINGS: [&str; 16] = INSTRUMENT_SETTINGS;
 
 /// Settings a drum line may carry (`snare volume 0.8 crush 0.3 reverb 0.5 "..."`).
-const DRUM_LINE_SETTINGS: [&str; 10] = ["layer", "volume", "pan", "drive", "crush", "snes", "lowpass", "highpass", "reverb", "delay"];
+const DRUM_LINE_SETTINGS: [&str; 12] =
+    ["layer", "volume", "pan", "drive", "crush", "snes", "lowpass", "highpass", "eq", "compress", "reverb", "delay"];
 
-const CONTEXTUAL_KEYWORDS: [&str; 19] = [
+const CONTEXTUAL_KEYWORDS: [&str; 21] = [
     "octave",
     "wave",
     "volume",
@@ -49,6 +52,8 @@ const CONTEXTUAL_KEYWORDS: [&str; 19] = [
     "crush",
     "lowpass",
     "highpass",
+    "eq",
+    "compress",
     "delay",
 ];
 
@@ -1979,6 +1984,50 @@ impl<'a> Parser<'a> {
                     ),
                 }
             }
+            "compress" => {
+                let value = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
+                match value {
+                    Some(Ok(amount)) if (0.0..=1.0).contains(&amount) => {
+                        chunk.add_compress(amount, line);
+                    }
+                    _ => self.error_at(
+                        line,
+                        "Expected an amount from 0 to 1 after 'compress', like: compress 0.4 (evens the line out: its quiet notes come up, its loud ones stay put)"
+                            .to_string(),
+                    ),
+                }
+            }
+            "eq" => {
+                use crate::effects::EqShape;
+                let shape = match self.peek().lexeme {
+                    "low" if self.check(TokenType::Identifier) => {
+                        self.advance();
+                        EqShape::Low
+                    }
+                    "high" if self.check(TokenType::Identifier) => {
+                        self.advance();
+                        EqShape::High
+                    }
+                    _ => EqShape::Bell,
+                };
+                let hz = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
+                // `eq 300 -4` scans the change as one number; `eq 300 - 4` and `eq 300 +4` as a sign and a number.
+                let negative = self.match_token(TokenType::Minus);
+                let signed = negative || self.match_token(TokenType::Plus);
+                // One sign only: `eq 300 +-4` and `eq 300 - -4` are mistakes.
+                let db = (self.check(TokenType::Number) && !(signed && self.peek().lexeme.starts_with('-')))
+                    .then(|| self.advance().lexeme.parse::<f64>());
+                match (hz, db) {
+                    (Some(Ok(hz)), Some(Ok(db))) if (20.0..=20_000.0).contains(&hz) && (-24.0..=24.0).contains(&db) => {
+                        chunk.add_eq(shape, hz, if negative { -db } else { db }, line);
+                    }
+                    _ => self.error_at(
+                        line,
+                        "Expected a frequency in Hz (20 to 20000) and a change in dB (-24 to 24) after 'eq', like: eq 300 -4 (less mud around 300 Hz), eq low 120 3 (more weight below 120 Hz) or eq high 8000 -2 (softer highs)"
+                            .to_string(),
+                    ),
+                }
+            }
             "lowpass" | "highpass" => {
                 let value = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
                 match value {
@@ -2464,7 +2513,7 @@ impl<'a> Parser<'a> {
             "end_section" => self.parse_end_section(chunk),
             "play" => self.parse_play_section(chunk),
             "octave" | "volume" | "wave" | "swing" | "reverb" | "attack" | "release" | "humanize" | "layer" | "drive" | "pan" | "room"
-            | "crush" | "lowpass" | "highpass" | "delay" => {
+            | "crush" | "lowpass" | "highpass" | "eq" | "compress" | "delay" => {
                 let errors_before = self.error_reporter.count();
                 self.parse_voice_setting(chunk, keyword);
                 if self.error_reporter.count() > errors_before {
@@ -3581,6 +3630,19 @@ mod tests {
         assert!(errors.is_empty(), "{:?}", errors);
         assert_eq!(count_opcode_occurrences(&chunk, 0x8c), 4, "two drum lines opened and closed");
         // Out of range.
+        for bad in [
+            "pad eq 30000 -4 q1",
+            "pad eq 300 30 q1",
+            "pad eq low q1",
+            "pad eq 300 q1",
+            "pad eq 300 +-4 q1",
+            "pad eq 300 - -4 q1",
+            "bass compress 2 q1",
+        ] {
+            let (_, errors) = parse_source(&format!("section a\n{}\nend_section", bad));
+            let word = if bad.contains("compress") { "after 'compress'" } else { "after 'eq'" };
+            assert!(errors.iter().any(|e| e.contains(word)), "{}: {:?}", bad, errors);
+        }
         let (_, errors) = parse_source("section a\npiano lowpass 5 q1\nend_section");
         assert!(errors.iter().any(|e| e.contains("after 'lowpass'")), "{:?}", errors);
         let (_, errors) = parse_source("section a\nsnare crush 2 \"x...\"\nend_section");

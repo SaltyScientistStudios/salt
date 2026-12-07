@@ -1648,7 +1648,17 @@ mod tests {
     #[test]
     fn test_line_effects_and_sends_match_the_offline_render() {
         // Lines with their own chains and sends, drums too, in a looping song.
-        let song = "@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nsidechain 0.5\nsection a\n  piano reverb 0.7 delay 0.3 octave 4 qD4 qF4 qA4 qC5 | h{Dm7} h{Gm7} |\n  bass reverb 0 crush 0.4 lowpass 900 octave 2 hD2 hA1 | hG1 hA1 |\n  kick \"x...x...x...x...\"\n  snare reverb 0.8 volume 0.7 highpass 200 \"....x.......x...\"\n  hihat delay 0.2 \"x.x.x.x.x.x.x.x.\"\nend\nplay a\n";
+        live_matches_render("@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nsidechain 0.5\nsection a\n  piano reverb 0.7 delay 0.3 octave 4 qD4 qF4 qA4 qC5 | h{Dm7} h{Gm7} |\n  bass reverb 0 crush 0.4 lowpass 900 octave 2 hD2 hA1 | hG1 hA1 |\n  kick \"x...x...x...x...\"\n  snare reverb 0.8 volume 0.7 highpass 200 \"....x.......x...\"\n  hihat delay 0.2 \"x.x.x.x.x.x.x.x.\"\nend\nplay a\n");
+    }
+
+    #[test]
+    fn test_eq_and_compress_match_the_offline_render() {
+        // EQ bands and compressors on note lines and drum lines, mixed with the other effects.
+        live_matches_render("@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nsection a\n  piano eq 300 -4 eq high 6000 3 compress 0.6 reverb 0.5 octave 4 mp qD4 qF4 ff qA4 qC5 | h{Dm7} h{Gm7} |\n  bass compress 0.8 eq low 120 4 drive 0.3 octave 2 hD2 hA1 | hG1 hA1 |\n  kick eq 60 3 \"x...x...x...x...\"\n  snare compress 0.5 eq high 5000 -6 \"....x.......x...\"\nend\nplay a\n");
+    }
+
+    /// The live player plays `song` as the offline render does, once and looping.
+    fn live_matches_render(song: &str) {
         let engine = compile(song);
         let rate = 22_050;
         for looping in [false, true] {

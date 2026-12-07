@@ -73,7 +73,8 @@ does the same as the command beside it.
   `filter_envelope`, `envelope`, `pitch_envelope`, `lfo`, `drive`, `end_patch`; the reference has the
   words). Salt makes the sound itself, so a patch needs no samples and ships in any game.
 - Each line can carry its own effects after the instrument (or a drum, before its pattern), run in the
-  order written: `drive`, `crush`, `snes`, `lowpass`, `highpass`, then the sends `reverb N` (how much
+  order written: `drive`, `crush`, `snes`, `lowpass`, `highpass`, `eq` (`eq 300 -4`, `eq low 120 3`,
+  `eq high 8000 -2`), `compress`, then the sends `reverb N` (how much
   of the line goes to the song's hall; `reverb 0` keeps it dry) and `delay N` (a beat-long echo):
   `piano reverb 0.5 volume 1.6 mf ...`, `bass reverb 0 lowpass 900 ...`, `snare reverb 0.7 "..."`.
 - Hear it as the game will before calling it done: play it as game music at intensity 0 (is layer 0

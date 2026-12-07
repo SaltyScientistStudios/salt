@@ -792,6 +792,15 @@ impl VM {
                     let hz = Self::number(chunk, arg).clamp(20.0, 20_000.0) as f32;
                     self.add_effect(Effect::HighPass(hz));
                 }
+                x if x == OpCode::OpEq as u8 => {
+                    let [shape, hz, db] = Self::operands::<3>(chunk, chunk.read_index(arg));
+                    let shape = crate::effects::EqShape::from_code(shape);
+                    self.add_effect(Effect::Equalizer { shape, hz: hz.clamp(20.0, 20_000.0) as f32, db: db.clamp(-24.0, 24.0) as f32 });
+                }
+                x if x == OpCode::OpCompress as u8 => {
+                    let amount = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
+                    self.add_effect(Effect::Compress(amount));
+                }
                 x if x == OpCode::OpDelay as u8 => {
                     let amount = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
                     self.change_effects(|e| e.delay = amount);
@@ -1236,6 +1245,32 @@ mod tests {
         let song = "@salt 1\ntranspose 3\nsection a\n  transpose 0\n  piano wD4 |\n  bass transpose 12 wD2 |\nend\nsection b\n  piano wD4 |\nend\nplay a, b\n";
         assert_eq!(midis(song, "a"), vec![62, 50]);
         assert_eq!(midis(song, "b"), vec![65]);
+    }
+
+    #[test]
+    fn test_eq_and_compress_join_the_chain_in_the_order_written() {
+        use crate::effects::{Effect, EqShape};
+        let compiled = crate::driver::compile_with(
+            "@salt 1\nsection a\n  pad eq 300 -4 eq low 120 +3 compress 0.5 eq high 8000 - 2 wD4 |\n  snare compress 0.4 eq 200 6 \"x...\"\nend\nplay a\n",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        let members = compiled.song.section_members("a");
+        let pad = members.iter().find(|m| m.label.as_deref() == Some("pad")).unwrap().notes[0].effects.clone();
+        assert_eq!(
+            pad.chain,
+            vec![
+                Effect::Equalizer { shape: EqShape::Bell, hz: 300.0, db: -4.0 },
+                Effect::Equalizer { shape: EqShape::Low, hz: 120.0, db: 3.0 },
+                Effect::Compress(0.5),
+                Effect::Equalizer { shape: EqShape::High, hz: 8000.0, db: -2.0 },
+            ]
+        );
+        let snare = compiled.song.sections["a"].hit_lines.values().next().unwrap().effects.clone();
+        assert_eq!(snare.chain, vec![Effect::Compress(0.4), Effect::Equalizer { shape: EqShape::Bell, hz: 200.0, db: 6.0 }]);
     }
 
     #[test]

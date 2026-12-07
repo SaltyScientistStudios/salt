@@ -388,7 +388,7 @@ The `salt` library (`src/lib.rs`) and the `salt-lang` binary (`src/main.rs`):
 | `daw` | Other samplers' instruments: Decent Sampler (`.dspreset`) and Ableton Live (`.adv`, `.adg`) presets |
 | `ext_audio` | Compressed audio through macOS AudioToolbox (macOS only) |
 | `reverb` | The hall reverb and recorded rooms (impulse responses) |
-| `effects` | A line's effect chain (`drive`, `crush`, `lowpass`, `highpass`) and its sends to the hall and the echo (`reverb`, `delay`) |
+| `effects` | A line's effect chain (`drive`, `crush`, `lowpass`, `highpass`, `eq`, `compress`) and its sends to the hall and the echo (`reverb`, `delay`) |
 | `snes` | The Super Nintendo sound chip (`snes N`) |
 | `realtime` | Note-by-note playback with live changes (`Player`, `Performance`) |
 | `game` | The game music player (`GameMusic`): sections, layers, stingers, export and streaming |

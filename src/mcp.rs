@@ -1610,11 +1610,16 @@ end_brief
   church, chamber or plate; `reverb` then sets how much of it is heard. instrument_catalog lists them.
 - Effects on a line go after the instrument (or a drum, before its pattern), like `volume`, and run in
   the order written: `drive N` (amp), `crush N` (bit crusher), `snes N`, `lowpass N` / `highpass N`
-  (Hz, 20-20000). `guitar crush 0.3 drive 0.6 ...` crushes, then distorts. Then two sends:
+  (Hz, 20-20000), `eq N dB` (a band around N Hz, -24 to 24 dB; `eq low N dB` and `eq high N dB` are
+  shelves; a line can carry several), `compress N` (0-1: evens the line out, its quiet notes come up).
+  `guitar crush 0.3 drive 0.6 ...` crushes, then distorts. Then two sends:
   `reverb N` (how much of the line goes to the song's hall; `reverb 0` keeps it dry) and `delay N`
   (an echo one beat later, ping-ponging left and right). `piano reverb 0.5 volume 1.6 mf ...` puts the
   tune in the hall while `bass reverb 0 lowpass 900 ...` stays dry and dark; `snare reverb 0.7 "..."`.
   With no song-wide `reverb`, only lines that ask for it are in the hall.
+- Mix with EQ before volume: `pad eq 300 -4` clears mud under the tune, `eq 2500 3` brings a melody
+  forward without making it louder, `bass eq low 80 3` adds weight, `eq high 8000 -3` softens a harsh
+  sample. `compress 0.4-0.6` holds a bass or a lead steady; on a drum line it fattens each hit.
 - `drive N` (0-1) after an instrument runs the line through a guitar amp: use it on a sampled clean
   guitar (Logic's Vintage Strat) for rock: `strat octave 3 drive 0.65 e1 & 5 e1 & 5 ...` (power chords),
   `drive 0.4` for a lead. Prefer it to the built-in `overdrive`, which sounds harsher.
