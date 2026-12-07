@@ -41,7 +41,7 @@ Or without a build step, from a CDN:
 import { SaltMusicPlugin } from "https://cdn.jsdelivr.net/npm/salt-lang@1/salt-phaser.js";
 ```
 
-Or download `salt-lang-<version>-web.zip` from a
+Or download `salt-lang-v<version>-web.zip` from a
 [release](https://github.com/SaltyScientistStudios/salt/releases) and copy its files into the game.
 
 `loadRendered` works from all of these. `loadSong` starts a worker, and a browser only starts
@@ -67,7 +67,7 @@ cp target/wasm32-unknown-unknown/release/salt.wasm bindings/web/
 node examples/wasm_smoke.mjs bindings/web/salt.wasm
 ```
 
-It is about 780 KB (about 240 KB compressed) and imports nothing.
+It is about 1 MB (about 320 KB with gzip, 250 KB with Brotli) and imports nothing.
 
 The server must send `.wasm` files as `application/wasm` (the worker falls back to a slower load
 otherwise). With a Content-Security-Policy, the worker's script needs `'wasm-unsafe-eval'`, and
@@ -92,7 +92,7 @@ music.stop(1);                         // fade out over a second
 | --- | --- |
 | `loadSong(name, source)` | render `.slt` text in the browser; resolves with the song's info, rejects with salt's errors |
 | `loadRendered(name, url)` | load an exported folder; resolves with the song's info |
-| `isReady(name)`, `songInfo(name)`, `unloadSong(name)` | info is `{ sections: [{ name, layers, bpm, bars, seconds }], order, warnings }` |
+| `isReady(name)`, `songInfo(name)`, `unloadSong(name)` | info is `{ name, sections: [{ name, layers, bpm, bars, seconds }], order, warnings }` |
 | `play(name)` | start a song at its first section and follow its `play` order, starting over at the end |
 | `goTo(section, when = "bar", fade = 0)` | switch at `"now"`, `"beat"`, `"bar"` or `"end"` (of the playing section) and repeat it. `section` may be `"song/section"` to change songs |
 | `then(section)` | play `section` once the current one ends; queued sections play in turn, the last repeats |

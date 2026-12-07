@@ -92,6 +92,11 @@ let song = compose(&brief, seed); // the same brief and seed write the same song
 // song.source is salt; song.title, song.summary and song.genres say what it is.
 ```
 
+`compose` always writes on the shippable set. `compose_song` and `salt-lang mood` do not when
+you have a sound map (`salt-lang setup map`) or a linked SoundFont (`salt-lang setup soundfont`):
+they move the song onto your own SoundFonts, whose files stay on your machine. For music a game
+plays live, turn both off first: `salt-lang setup map none` and `salt-lang setup soundfont none`.
+
 ## The player
 
 ```rust
@@ -148,8 +153,8 @@ salt_music_fill(music, out, frames, channels);
 
 Functions returning `int` give 0 on success and -1 on failure (`salt_music_last_error` says
 why), except `salt_music_is_ready`, which answers 1 when the song is ready and 0 while it
-renders, or -1 when its rendering failed (`salt_music_last_error` says why; loading it again
-retries). See [`include/salt.h`](../include/salt.h)
+renders, or -1 when its rendering failed and no earlier version is loaded
+(`salt_music_last_error` says why; loading it again retries). See [`include/salt.h`](../include/salt.h)
 and [`examples/c_smoke.c`](../examples/c_smoke.c).
 
 ### Bevy
@@ -225,7 +230,14 @@ There are two ways to ship music:
   Sonatina, your own SoundFonts, most commercial libraries): their licenses generally cover
   music you make with them, not the sample files. Check each library's license.
 
-An orchestral song of about 100 s exports to about 10 MB of WAV. Convert the WAVs to
-your engine's compressed format if needed; the manifest only names the files.
+Each stem is named `<section>-layer<N>.wav`. `song.json` (`"format": "salt-rendered-song"`,
+`"version": 1`) holds the `sample_rate`, the song's `gain`, the `order` its sections play in,
+and for each section its `name`, `bpm`, `bars`, `level`, its `body`, `bar` and `beat` lengths
+in samples, and its `stems` (`layer` and `file`).
+
+An orchestral song of about 100 s exports to about 10 MB of WAV. `GameMusic` (and so the C and
+C# libraries) reads the stems only as mono WAV files (`load_streamed` only as 16-bit ones). An
+engine that plays the stems itself can convert them to its compressed format; the manifest
+only names the files.
 
 Never ship ripped game audio, in either form.

@@ -11,7 +11,7 @@
 //! the user may pin an instrument to a sound or ban one.
 //!
 //! [`dress`] then plays a composed song on the map. Each song takes one palette, a
-//! collection (a game's fonts, or one General MIDI bank), for every instrument the
+//! collection (a folder of fonts, or one General MIDI bank), for every instrument the
 //! palette has; the rest come from a General MIDI bank, then any font, then stay on the
 //! shippable set. The next song may take another palette.
 //!
@@ -287,7 +287,7 @@ pub fn scan(roots: &[PathBuf], progress: &(dyn Fn(usize, usize) + Sync)) -> Soun
         pending.extend(found);
         kits.extend(k);
     }
-    // Measure on every core: a few thousand small fonts take a minute or two.
+    // Measure on every core: a few thousand small fonts take a second or two.
     let total = pending.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
     let next = std::sync::atomic::AtomicUsize::new(0);

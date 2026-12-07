@@ -23,6 +23,10 @@ machine. A fun extra: it is off until you start it, and one button turns it off 
 - `/music soundfont ~/Documents/soundfonts/MyGM.sf2`: play the songs on a General MIDI SoundFont
   of yours, for every instrument it has (salt 1.5.4 or later). `/music soundfont none` undoes it.
   Songs on your font stay on your machine.
+- Many SoundFonts? Run `salt-lang setup map` in a terminal (salt 1.5.4 or later): it matches all
+  of them to the instruments the songs play, and each song then takes one font, or one folder of
+  fonts, as its palette. `salt-lang setup map none` undoes it. While there is a map, it is used in
+  place of a font linked with `/music soundfont`.
 - `/music off` (or **Turn off salt music** in the pane): music stops, the row above the prompt
   goes and nothing more is sent anywhere. `/music` turns it on again.
 
@@ -91,12 +95,14 @@ Moods change at the end of a section and parts fade in and out, so it moves slow
 Sounds: salt's shippable set: its own synthesizer (supersaws, analog and glass pads, plucks,
 bells, a Moog-style bass, saw leads) and FreePats and MuseScore_General samples where you have
 them, with salt's built-in sounds where you do not. A SoundFont you link with `/music soundfont`
-plays every instrument it has. The setup guide, from downloading the shippable set to using your
+plays every instrument it has. With a sound map (`salt-lang setup map`), each new song picks one
+palette from your SoundFonts for the instruments it has; the rest come from your other fonts, then
+the shippable set. The setup guide, from downloading the shippable set to using your
 own libraries, is [docs/SOUNDS.md](https://github.com/SaltyScientistStudios/salt/blob/main/docs/SOUNDS.md). Every part plays through an effect chain that
 fits the style: dusty filters and a bit crusher in lofi, echoes on leads, an amp on rock guitars.
 
 Song briefs: at most every five minutes, and when you talk about music, the mod asks a small
-model (Haiku, about 300 tokens) for a song that fits your taste, your latest message and what
+model (Haiku, about a thousand tokens) for a song that fits your taste, your latest message and what
 Claude is doing (the names of files edited, the commands run, whether tests fail). That counts
 toward the session's cost. Without an answer the player varies the last song by itself.
 
@@ -129,4 +135,4 @@ program answers on that port, it says so and starts nothing.
 
 Your own song works too: any salt song whose sections are `focus`, `work` and `tension` (8 bars or
 longer) with `layer N` parts and a short `done` stinger. Run `salt-lang mood your_song.slt` before
-starting Claude Code and the mod drives it.
+starting Claude Code and the mod drives it. It plays as you wrote it, not on the sound map.

@@ -16,7 +16,7 @@ does the same as the command beside it.
 
 | Step | Tool, if available | Command line |
 | --- | --- | --- |
-| Samples | `setup_samples` | `salt-lang setup`, `salt-lang setup use <sources>`, `salt-lang setup download <libraries>`, `salt-lang setup soundfont <file.sf2>`, `salt-lang setup map` |
+| Samples | `setup_samples` | `salt-lang setup`, `salt-lang setup use <sources>`, `salt-lang setup download <libraries>`, `salt-lang setup soundfont <file.sf2>`, `salt-lang setup map [folder]` |
 | Language | `salt_reference` | `salt-lang reference` |
 | Examples | `song_examples` | `salt-lang examples`, then `salt-lang examples <name> > song.slt` |
 | Plan | `plan_song` | `salt-lang plan "<the user's words>"` |
@@ -41,8 +41,9 @@ does the same as the command beside it.
    to use. Download only with their OK, and say the size. Built-in synthesized sounds always work.
    A user with a General MIDI SoundFont of their own can link it for composed music
    (`setup_samples` action `soundfont`, or `salt-lang setup soundfont <file.sf2>`), or map all their
-   SoundFonts to instruments (action `map`, or `salt-lang setup map`); ask first, and
-   keep songs on it out of games. docs/SOUNDS.md in the salt repository is the step-by-step guide.
+   SoundFonts to instruments (action `map`, or `salt-lang setup map`; the map is used in place of a
+   linked font, and `none` undoes either); ask first, and keep songs on them out of games.
+   docs/SOUNDS.md in the salt repository is the step-by-step guide.
 2. **Learn the language.** Read the reference once, and the example closest to the request (game
    themes: adventure, village, battle; or lofi, rock, orchestral, chiptune, trap, funk, jazz) as a
    template.

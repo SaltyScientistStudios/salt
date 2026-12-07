@@ -24,8 +24,8 @@ macOS, Linux and Windows are on the [releases page](https://github.com/SaltyScie
 
 ## What it runs and connects to
 
-The plugin itself contains only text: this README, the skill, and its manifest. It runs nothing on
-its own. Claude runs `salt-lang` when you ask for music, and salt then:
+The plugin itself contains only text: this README, the skill, its manifest and its icon. It runs
+nothing on its own. Claude runs `salt-lang` when you ask for music, and salt then:
 
 - reads the songs and sample libraries you name, and writes the WAV files you ask for;
 - serves the live player page at `http://127.0.0.1:7878` (or the next free port), reachable from
