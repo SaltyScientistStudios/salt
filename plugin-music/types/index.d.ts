@@ -20,6 +20,9 @@ export type PlayerState = {
   /** The style new songs keep to. */
   style: string
   version: string
+  /** What the songs play on, and the next step to a better sound (empty when there is none).
+   * Players before salt 1.5.4 leave it out. */
+  sounds?: { on: string; tip: string }
 }
 
 /** Whether this session reaches the player. */
@@ -50,6 +53,8 @@ declare module 'claude-code' {
       /** What Claude is doing, in a few words, for the band. */
       doing: Shaped<string>
       stats: Shaped<Stats>
+      /** Whether the band shows why the music sounds as it does (its Why? button). */
+      why: Shaped<boolean>
     }
   }
 }

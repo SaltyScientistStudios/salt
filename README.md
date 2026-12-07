@@ -144,7 +144,7 @@ enemies are near". The agent's tools:
 | --- | --- |
 | `salt_reference` | The language reference, with advice on writing songs that sound good |
 | `song_examples` | Complete example songs by genre, to use as templates |
-| `setup_samples` | Which sample libraries are here and in use; choose them, or download the free ones (asks you first) |
+| `setup_samples` | Which sample libraries are here and in use; choose them, download the free ones, or link your own General MIDI SoundFont for composed music (asks you first) |
 | `instrument_catalog` | Recommended sampled instruments that are installed, with roles, measured tuning, a declaration to copy, and which may ship in a game |
 | `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets, Decent Sampler and Ableton presets) |
 | `plan_song` | Turn your description of a song into a brief the song is then checked against |
@@ -258,9 +258,13 @@ back to its own synthesized sounds for anything missing. Choose once:
 salt-lang setup                              # what is on this machine, and what is in use
 salt-lang setup use shippable,vsco,logic     # choose the sources (builtin: synthesized only)
 salt-lang setup download shippable,vsco      # fetch free libraries into ~/Music/salt-samples
+salt-lang setup soundfont ~/Documents/soundfonts/MyGM.sf2   # voice composed music with your own General MIDI SoundFont
 ```
 
-The MCP tool `setup_samples` does the same, and asks you before choosing or downloading anything.
+The MCP tool `setup_samples` does the same, and asks you before choosing, downloading or linking
+anything. [docs/SOUNDS.md](docs/SOUNDS.md) walks through the setup step by step: where to put your
+own instruments, linking a SoundFont, checking tuning and levels, and what to do when something
+sounds wrong.
 
 | Source | What it is | License | May ship inside a game |
 | --- | --- | --- | --- |
@@ -323,6 +327,7 @@ salt-lang catalog                            recommended sampled instruments tha
 salt-lang setup                              which sample libraries are here and in use
 salt-lang setup use <sources>                choose the sample sources (builtin: none)
 salt-lang setup download <libraries>         download free libraries
+salt-lang setup soundfont <file.sf2>         voice composed music with your own General MIDI SoundFont (none: unlink)
 salt-lang mcp                                run the MCP server (stdio) with the live player
 salt-lang                                    interactive prompt (a blank line plays what you typed)
 ```

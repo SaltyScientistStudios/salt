@@ -514,8 +514,21 @@ pub fn status() -> String {
             folders.join(", "),
             in_use("own")
         ));
+        if let Some(c) = config.as_ref().filter(|c| !c.sources.iter().any(|s| s == "own")) {
+            let with: Vec<&str> = c.sources.iter().map(String::as_str).filter(|s| *s != "builtin").chain(["own"]).collect();
+            out.push_str(&format!("    To offer them in the catalog and searches: `salt-lang setup use {}`.\n", with.join(",")));
+        }
     } else {
         out.push_str("- own: put your own .sfz instruments, SoundFonts (.sf2) or folders of samples named by note (\"Piano C4.wav\"), in ~/Music/Samples or ~/Documents/soundfonts.\n");
+    }
+    match soundfont() {
+        Some(font) => {
+            let (found, drums) = crate::soundfont::presets(&font).map(|p| crate::compose::fonts::coverage(&p)).unwrap_or_default();
+            out.push_str(&format!("- soundfont: composed music plays on {}, linked. {}\n", tilde(&font), soundfont_report(&found, drums)));
+        }
+        None => out.push_str(
+            "- soundfont: composed music (compose_song, salt-lang mood) plays on the shippable set. To hear it on a General MIDI SoundFont of your own, link it: `salt-lang setup soundfont <file.sf2>`.\n",
+        ),
     }
     out.push_str("- builtin: salt's own synthesized sounds, always available (songs fall back to them when a sample is missing).\n");
     out.push_str("\nMusic a game plays live (salt::realtime::Player) carries its samples inside the game, so it may use only\nsources marked \"may ship\" (\"shippable\" is the small set made for this). Logic's and GarageBand's libraries,\nSonatina, sample CDs and your own SoundFonts stay on this machine: use them for music rendered to WAV,\nsuch as a menu theme. Never ship ripped game audio.\n");
@@ -538,13 +551,107 @@ pub fn choose(sources: &[String]) -> Result<String, String> {
             return Err(format!("Unknown sample source '{}'. Sources: {}", s, known.join(", ")));
         }
     }
-    let path = config_path();
+    let path = save_config(&config_path(), "sources", Some(serde_json::json!(sources)))?;
+    Ok(format!("Saved to {}. Sample sources in use: {}.", path.display(), sources.join(", ")))
+}
+
+/// Set one setting in the config file (or remove it, with `None`), keeping the others.
+fn save_config(path: &Path, key: &str, value: Option<serde_json::Value>) -> Result<PathBuf, String> {
+    let mut settings = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    match value {
+        Some(v) => settings.insert(key.to_string(), v),
+        None => settings.remove(key),
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
-    let text = serde_json::to_string_pretty(&serde_json::json!({ "sources": sources })).unwrap();
-    std::fs::write(&path, text).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
-    Ok(format!("Saved to {}. Sample sources in use: {}.", path.display(), sources.join(", ")))
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(settings)).unwrap();
+    std::fs::write(path, text).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
+    Ok(path.to_path_buf())
+}
+
+/// `~/...` with the home folder in place of the `~`.
+fn expand(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => home().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// The General MIDI SoundFont linked for composed music ([`link_soundfont`]), if it is
+/// still there.
+pub fn soundfont() -> Option<PathBuf> {
+    soundfont_in(&config_path())
+}
+
+fn soundfont_in(config: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(config).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let path = expand(value["soundfont"].as_str()?);
+    path.is_file().then_some(path)
+}
+
+/// Play composed music (compose_song, `salt-lang mood`, the salt-music plugin) on a
+/// General MIDI SoundFont of the user's: each instrument the font has comes from it,
+/// the rest from the shippable set. "none" unlinks it. The font stays on this machine.
+pub fn link_soundfont(path: &str) -> Result<String, String> {
+    link_soundfont_in(&config_path(), path)
+}
+
+fn link_soundfont_in(config: &Path, path: &str) -> Result<String, String> {
+    let path = path.trim();
+    if ["", "none", "off"].contains(&path) {
+        let file = save_config(config, "soundfont", None)?;
+        return Ok(format!("Unlinked: composed music plays on the shippable set again ({}).", file.display()));
+    }
+    let font = expand(path);
+    let font = std::path::absolute(&font).unwrap_or(font);
+    let ext = font.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext != "sf2" && ext != "sf3" {
+        return Err(format!("{} is not a SoundFont: link a .sf2 or .sf3 file", font.display()));
+    }
+    if !font.is_file() {
+        return Err(format!("{} is not here", font.display()));
+    }
+    if font.to_string_lossy().contains('"') {
+        return Err(format!("{}: a song cannot name a path with a \" in it; rename the file or its folder", font.display()));
+    }
+    let presets = crate::soundfont::presets(&font)?;
+    let (found, drums) = crate::compose::fonts::coverage(&presets);
+    if found.is_empty() && !drums {
+        return Err(format!(
+            "{} has no General MIDI presets (bank 0, programs 0 to 127, or drum kits in bank 128): composed songs could not use it",
+            font.display()
+        ));
+    }
+    let file = save_config(config, "soundfont", Some(serde_json::json!(tilde(&font))))?;
+    Ok(format!("Linked {} ({}).\n{}", tilde(&font), file.display(), soundfont_report(&found, drums)))
+}
+
+/// What a linked font plays in composed songs.
+fn soundfont_report(found: &[(&str, String)], drums: bool) -> String {
+    let total = crate::compose::fonts::PROGRAMS.len();
+    let mut shown: Vec<String> = Vec::new();
+    for (name, preset) in found {
+        // Instruments sharing a program play the same preset: show it once.
+        if !shown.iter().any(|s| s.ends_with(&format!("\"{}\"", preset))) {
+            shown.push(format!("{} \"{}\"", name, preset));
+        }
+    }
+    let shown = if shown.len() > 12 { format!("{}, ...", shown[..12].join(", ")) } else { shown.join(", ") };
+    format!(
+        "Composed music (compose_song, salt-lang mood) takes {} of its {} instruments{} from it: {}. The rest come from the shippable set.\n\
+         Check that the presets are numbered as General MIDI (program 0 a piano, 24 a nylon guitar, 73 a flute): a font numbered its own way sounds wrong. \
+         Songs on it play only on this machine: never put them inside a game.",
+        found.len(),
+        total,
+        if drums { " and its drums" } else { "" },
+        if shown.is_empty() { "drums only".to_string() } else { shown }
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -936,6 +1043,38 @@ mod tests {
         assert_eq!(value["sources"][1], "vsco");
         assert!(choose(&["nonsense".to_string()]).unwrap_err().contains("Unknown sample source"));
         assert!(choose(&[]).unwrap_err().contains("at least one"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_soundfont_is_linked_beside_the_sources_and_unlinked() {
+        let dir = std::env::temp_dir().join(format!("salt_setup_font_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(&config, r#"{"sources": ["shippable"]}"#).unwrap();
+        let font = dir.join("My GM.sf2");
+        crate::soundfont::tests::tiny_soundfont(&font);
+        // Its one preset is program 5, General MIDI's FM electric piano.
+        let said = link_soundfont_in(&config, font.to_str().unwrap()).unwrap();
+        assert!(said.contains("1 of its") && said.contains("fmep \"Test Lead\""), "{}", said);
+        assert_eq!(soundfont_in(&config), Some(font.clone()));
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(value["sources"][0], "shippable", "the sources stay");
+        // Not a SoundFont, not there, or no General MIDI preset: refused, nothing written.
+        let wav = dir.join("a.wav");
+        std::fs::write(&wav, b"RIFF").unwrap();
+        assert!(link_soundfont_in(&config, wav.to_str().unwrap()).unwrap_err().contains("not a SoundFont"));
+        assert!(link_soundfont_in(&config, dir.join("gone.sf2").to_str().unwrap()).unwrap_err().contains("not here"));
+        assert_eq!(soundfont_in(&config), Some(font.clone()));
+        // A font moved away is no longer used.
+        let moved = dir.join("Moved.sf2");
+        std::fs::rename(&font, &moved).unwrap();
+        assert_eq!(soundfont_in(&config), None);
+        link_soundfont_in(&config, moved.to_str().unwrap()).unwrap();
+        assert!(link_soundfont_in(&config, "none").unwrap().contains("Unlinked"));
+        assert_eq!(soundfont_in(&config), None);
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(value["sources"][0], "shippable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

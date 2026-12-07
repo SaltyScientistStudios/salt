@@ -405,7 +405,7 @@ pub fn load(path: &Path, velocities: &[u8], keys: Option<&[i32]>) -> Result<Vec<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A tiny SoundFont: one preset, one instrument, one looped 440 Hz sample.

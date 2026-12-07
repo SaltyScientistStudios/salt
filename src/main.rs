@@ -85,6 +85,8 @@ Usage:
   salt-lang setup use logic,vsco,salamander  choose the sample sources to use (builtin: none)
   salt-lang setup download shippable,vsco   download free libraries: shippable (FreePats and MuseScore_General,
                                              may ship in a game), vsco (VSCO 2), salamander (piano), sonatina
+  salt-lang setup soundfont <file.sf2>       play composed music (compose, mood) on your own General MIDI
+                                             SoundFont where it has the instrument (none: unlink it)
   salt-lang catalog                          recommended sampled instruments that are installed
   salt-lang reference                        the language reference, with advice on writing songs that sound good
   salt-lang examples [name]                  example songs by genre; with a name, the song itself (> song.slt)
@@ -178,6 +180,10 @@ fn cmd_setup(args: &[String]) -> i32 {
     let result = match args.first().map(|s| s.as_str()) {
         None | Some("status") => Ok(setup::status()),
         Some("use") | Some("choose") => setup::choose(&list(1)),
+        Some("soundfont") => match args.get(1) {
+            Some(path) => setup::link_soundfont(path),
+            None => Err("Name the SoundFont: salt-lang setup soundfont <file.sf2>, or none to unlink it".into()),
+        },
         Some("download") => setup::download(&list(1)).map(|started| {
             println!("{}", started);
             // Wait here, showing progress, until the downloads finish.
@@ -197,7 +203,9 @@ fn cmd_setup(args: &[String]) -> i32 {
                 }
             }
         }),
-        Some(other) => Err(format!("Unknown setup command '{}': use status, use <sources> or download <libraries>", other)),
+        Some(other) => {
+            Err(format!("Unknown setup command '{}': use status, use <sources>, download <libraries> or soundfont <file.sf2>", other))
+        }
     };
     match result {
         Ok(text) => {
