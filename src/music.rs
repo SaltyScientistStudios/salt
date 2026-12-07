@@ -2635,8 +2635,8 @@ pub fn render_note(note: &NoteEvent, seconds: f64, sample_rate: u32) -> Vec<f32>
             _ => raw,
         };
         // The rise and the fall multiply, so a note shorter than its `attack` still fades
-        // out from wherever it got to instead of being cut off mid-rise.
-        let rise = (t / attack).min(1.0);
+        // out from wherever it got to instead of being cut off mid-rise (or rising on).
+        let rise = (t.min(hold) / attack).min(1.0);
         let fall = if t < hold {
             1.0
         } else if t < hold + release + ring {
@@ -3607,6 +3607,21 @@ mod tests {
         let last = song.left.iter().rposition(|x| x.abs() > 1e-4 * peak).unwrap();
         let before_end = song.left[last.saturating_sub(110)..=last].iter().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!(before_end < 0.1 * peak, "the last 5 ms are at {:.2} of the peak: a cut, not a fade", before_end / peak);
+    }
+
+    #[test]
+    fn test_a_note_shorter_than_its_attack_gets_no_louder_after_it_is_let_go() {
+        // A quarter note (0.5 s) with a 2 s attack and a 3 s release.
+        let song = raw_render("@salt 1\ntempo 120\nsection a\n  sine attack 2 release 3 qA4 q_ q_ q_ | w_ |\nend\nplay a\n");
+        let level = |at: f64| {
+            let from = (at * 22_050.0) as usize;
+            song.left[from..from + 2205].iter().fold(0.0f32, |m, x| m.max(x.abs()))
+        };
+        let let_go = level(0.4);
+        assert!(let_go > 0.0);
+        for at in [0.8, 1.3, 1.8, 2.5] {
+            assert!(level(at) <= 1.05 * let_go, "at {} s: {:.3}, let go at {:.3}", at, level(at), let_go);
+        }
     }
 
     #[test]

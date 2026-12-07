@@ -215,6 +215,41 @@ const MAX_ZONE_SECONDS: f64 = 10.0;
 /// The longest slice of a looped zone kept: as far as its loop and a little past it
 /// (a held note never plays beyond the loop).
 const MAX_LOOPED_SECONDS: f64 = 60.0;
+
+/// The longest slice of a zone kept, in seconds: [`MAX_LOOPED_SECONDS`] for a looped one.
+fn longest_seconds(looped: bool) -> f64 {
+    if looped {
+        MAX_LOOPED_SECONDS
+    } else {
+        MAX_ZONE_SECONDS
+    }
+}
+
+/// The longest slice of a zone kept, in frames at `rate` (see [`keep_longest`]): ten
+/// seconds, or for a looped zone a little past its loop (at most a minute).
+fn kept_frames(rate: u32, loop_end: Option<usize>) -> usize {
+    let plain = (MAX_ZONE_SECONDS * rate as f64) as usize;
+    match loop_end {
+        Some(end) => (end + rate as usize / 5 + 16).max(plain).min((MAX_LOOPED_SECONDS * rate as f64) as usize),
+        None => plain,
+    }
+}
+
+/// How much of a zone's recording to read: at most `seconds`, and never past what is
+/// kept of it (a loop never plays past its end).
+#[derive(Clone, Copy)]
+struct Limit {
+    seconds: f64,
+    loop_end: Option<usize>,
+}
+
+impl Limit {
+    /// The frame to stop reading at, for a slice from frame `start` at `rate`.
+    fn stop(&self, start: u64, rate: u32) -> u64 {
+        start + ((self.seconds * rate as f64).ceil() as u64 + 1).min(kept_frames(rate, self.loop_end) as u64)
+    }
+}
+
 /// The furthest a note is shifted from a zone's root, in semitones.
 const MAX_SHIFT: f64 = 128.0;
 /// The loudest a zone's own gain may be (+80 dB): beyond any real library.
@@ -317,7 +352,7 @@ impl ZoneAudio {
             return (Arc::new(Vec::new()), 44_100);
         };
         // Read a little more than asked, so slightly longer notes need no second read.
-        let longest = if loop_end > 0 { MAX_LOOPED_SECONDS } else { MAX_ZONE_SECONDS };
+        let longest = longest_seconds(loop_end > 0);
         let want = (seconds * 1.25).max(seconds + 0.5).min(longest);
         let loaded = match source.read(want, (loop_end > 0).then_some(loop_end)) {
             Ok((audio, rate, complete)) => LoadedAudio { audio: Arc::new(to_i16(&audio)), rate, seconds: want, complete, loop_end },
@@ -737,7 +772,9 @@ impl Reading<'_> {
             let frac = (position - index as f64) as f32;
             let (a, b) = (audio[index] as f32, audio[index + 1] as f32);
             let value = (a + (b - a) * frac) / 32768.0;
-            let attack = (t / attack_time).min(1.0) * zone.shape.map_or(1.0, |s| s.level(t + skip)) as f64;
+            // (A note let go before its attack is done stays where it got to as it fades.)
+            let rising = if zone.pitched { t.min(seconds) } else { t };
+            let attack = (rising / attack_time).min(1.0) * zone.shape.map_or(1.0, |s| s.level(t + skip)) as f64;
             // After release: an exponential fade (as a room or a string dies away), cut to 0 at the end.
             let env = if zone.pitched && t > seconds {
                 let x = (t - seconds) / release;
@@ -974,11 +1011,11 @@ pub fn read_audio(path: &Path, start: u64, end: Option<u64>) -> Result<(Vec<f32>
     read_audio_limited(path, start, end, None)
 }
 
-/// Like [`read_audio`], reading at most `seconds` (from `start`).
-fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option<f64>) -> Result<(Vec<f32>, u32), String> {
-    let limit_end = |layout: &PcmLayout| match seconds {
-        Some(s) => {
-            let cap = start + (s * layout.rate as f64).ceil() as u64 + 1;
+/// Like [`read_audio`], reading at most as much as `limit` says (from `start`).
+fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, limit: Option<Limit>) -> Result<(Vec<f32>, u32), String> {
+    let limit_end = |layout: &PcmLayout| match limit {
+        Some(limit) => {
+            let cap = limit.stop(start, layout.rate);
             Some(end.map_or(cap, |e| e.min(cap)))
         }
         None => end,
@@ -1002,7 +1039,7 @@ fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option
         }
         Err(_) => {
             // FLAC and Ogg Vorbis: decoded by salt itself, on every platform.
-            if let Some(decoded) = decode_portable(path, &magic, start, end, seconds) {
+            if let Some(decoded) = decode_portable(path, &magic, start, end, limit) {
                 let (channels, rate) = decoded?;
                 let count = channels.len().max(1) as f32;
                 let frames = channels.iter().map(|c| c.len()).min().unwrap_or(0);
@@ -1010,7 +1047,7 @@ fn read_audio_limited(path: &Path, start: u64, end: Option<u64>, seconds: Option
             }
             // Compressed (ALAC, AAC, MP3): on macOS decode just this slice.
             #[cfg(target_os = "macos")]
-            if let Ok((channels, rate)) = crate::ext_audio::read_slice(path, start, end, seconds) {
+            if let Ok((channels, rate)) = crate::ext_audio::read_slice(path, start, end, limit.map(|l| l.seconds)) {
                 let count = channels.len().max(1) as f32;
                 let frames = channels.first().map_or(0, |c| c.len());
                 return Ok(((0..frames).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / count).collect(), rate));
@@ -1314,10 +1351,10 @@ fn decode_portable(
     magic: &[u8],
     start: u64,
     end: Option<u64>,
-    seconds: Option<f64>,
+    limit: Option<Limit>,
 ) -> Option<Result<(Vec<Vec<f32>>, u32), String>> {
     let slice = |channels: Vec<Vec<f32>>, rate: u32| {
-        let cap = seconds.map(|s| start + (s * rate as f64).ceil() as u64 + 1);
+        let cap = limit.map(|l| l.stop(start, rate));
         let stop = match (end, cap) {
             (Some(e), Some(c)) => Some(e.min(c)),
             (e, c) => e.or(c),
@@ -1337,10 +1374,10 @@ fn decode_portable(
     // A FLAC file may start with an ID3 tag (some taggers write one).
     let tag = flac_after_id3(path, magic);
     if let Some(offset) = tag {
-        return Some(read_flac(path, offset, start, end, seconds).map(|(c, rate)| (slice(c, rate), rate)));
+        return Some(read_flac(path, offset, start, end, limit).map(|(c, rate)| (slice(c, rate), rate)));
     }
     match magic.get(..4)? {
-        b"fLaC" => Some(read_flac(path, 0, start, end, seconds).map(|(c, rate)| (slice(c, rate), rate))),
+        b"fLaC" => Some(read_flac(path, 0, start, end, limit).map(|(c, rate)| (slice(c, rate), rate))),
         b"OggS" => Some(
             read_file(path, MAX_MEDIA_BYTES)
                 .and_then(|bytes| decode_ogg_vorbis(&bytes, f64::INFINITY))
@@ -1374,7 +1411,7 @@ pub(crate) const MAX_DECODED_SAMPLES: usize = 1 << 26;
 
 /// Decode a FLAC stream (at `offset` in the file) from its start up to frame `end` (or
 /// `start` plus `seconds`), every channel.
-fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, seconds: Option<f64>) -> Result<(Vec<Vec<f32>>, u32), String> {
+fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, limit: Option<Limit>) -> Result<(Vec<Vec<f32>>, u32), String> {
     use std::io::{Seek, SeekFrom};
     let fail = |e: claxon::Error| format!("cannot decode '{}': {}", path.display(), e);
     let mut file = open_file(path, MAX_MEDIA_BYTES)?;
@@ -1385,7 +1422,7 @@ fn read_flac(path: &Path, offset: u64, start: u64, end: Option<u64>, seconds: Op
     if rate == 0 || count == 0 || !(4..=32).contains(&bits) {
         return Err(format!("unsupported FLAC layout in '{}'", path.display()));
     }
-    let cap = seconds.map(|s| start + (s * rate as f64).ceil() as u64 + 1);
+    let cap = limit.map(|l| l.stop(start, rate));
     let stop = match (end, cap) {
         (Some(e), Some(c)) => Some(e.min(c)),
         (e, c) => e.or(c),
@@ -1528,9 +1565,9 @@ fn zone_from_file(
     limit: Option<f64>,
     loop_end: Option<usize>,
 ) -> Result<(Vec<f32>, u32, bool), String> {
-    let longest = if loop_end.is_some() { MAX_LOOPED_SECONDS } else { MAX_ZONE_SECONDS };
+    let longest = longest_seconds(loop_end.is_some());
     let limit = limit.unwrap_or(longest).min(longest);
-    let (mut audio, rate) = read_audio_limited(path, start, end, Some(limit))?;
+    let (mut audio, rate) = read_audio_limited(path, start, end, Some(Limit { seconds: limit, loop_end }))?;
     let wanted = (limit * rate as f64) as usize;
     let ended = audio.len() < wanted;
     let cut = keep_longest(&mut audio, rate, loop_end);
@@ -1541,12 +1578,8 @@ fn zone_from_file(
 /// That is ten seconds, or for a looped zone a little past its loop, so the fade never
 /// falls inside the loop (at most a minute). Returns whether it was cut.
 fn keep_longest(audio: &mut Vec<f32>, rate: u32, loop_end: Option<usize>) -> bool {
-    let plain = (MAX_ZONE_SECONDS * rate as f64) as usize;
     let fade = rate as usize / 5;
-    let max = match loop_end {
-        Some(end) => (end + fade + 16).max(plain).min((MAX_LOOPED_SECONDS * rate as f64) as usize),
-        None => plain,
-    };
+    let max = kept_frames(rate, loop_end);
     if audio.len() < max {
         return false;
     }
@@ -1570,9 +1603,9 @@ fn raw16_slice(
     loop_end: Option<usize>,
 ) -> Result<(Vec<f32>, u32, bool), String> {
     use std::io::{Read, Seek, SeekFrom};
-    let longest = if loop_end.is_some() { MAX_LOOPED_SECONDS } else { MAX_ZONE_SECONDS };
+    let longest = longest_seconds(loop_end.is_some());
     let limit = limit.min(longest);
-    let wanted = (limit * rate as f64).ceil() as u64;
+    let wanted = ((limit * rate as f64).ceil() as u64).min(kept_frames(rate, loop_end) as u64);
     let frames = (end.saturating_sub(start)).min(wanted);
     let mut file = open_file(path, MAX_MEDIA_BYTES)?;
     file.seek(SeekFrom::Start(offset + start * 2)).map_err(|e| e.to_string())?;
@@ -1591,10 +1624,10 @@ fn ogg_vorbis_slice(path: &Path, offset: u64, length: u64, limit: f64, loop_end:
     file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     file.take(length).read_to_end(&mut bytes).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
-    let longest = if loop_end.is_some() { MAX_LOOPED_SECONDS } else { MAX_ZONE_SECONDS };
+    let longest = longest_seconds(loop_end.is_some());
     let limit = limit.min(longest);
-    let (mut audio, rate, ended) =
-        decode_ogg_vorbis(&bytes, limit).map_err(|e| format!("cannot decode a compressed sample in '{}': {}", path.display(), e))?;
+    let (mut audio, rate, ended) = decode_ogg_vorbis_frames(&bytes, |rate| ceil_frames(limit, rate).min(kept_frames(rate, loop_end)))
+        .map_err(|e| format!("cannot decode a compressed sample in '{}': {}", path.display(), e))?;
     let cut = keep_longest(&mut audio, rate, loop_end);
     Ok((audio, rate, ended || cut || limit >= longest))
 }
@@ -1602,6 +1635,16 @@ fn ogg_vorbis_slice(path: &Path, offset: u64, length: u64, limit: f64, loop_end:
 /// Decode an Ogg Vorbis stream to mono (channels averaged), stopping once `seconds`
 /// are decoded. Returns the audio, its rate, and whether the stream ended.
 pub(crate) fn decode_ogg_vorbis(bytes: &[u8], seconds: f64) -> Result<(Vec<f32>, u32, bool), String> {
+    decode_ogg_vorbis_frames(bytes, |rate| ceil_frames(seconds, rate))
+}
+
+/// Frames in `seconds` at `rate`, rounded up.
+fn ceil_frames(seconds: f64, rate: u32) -> usize {
+    (seconds.max(0.0) * rate as f64).ceil().min(usize::MAX as f64) as usize
+}
+
+/// [`decode_ogg_vorbis`], stopping once `frames(rate)` frames are decoded.
+fn decode_ogg_vorbis_frames(bytes: &[u8], frames: impl Fn(u32) -> usize) -> Result<(Vec<f32>, u32, bool), String> {
     if !bytes.starts_with(b"OggS") {
         return Err("not an Ogg Vorbis stream".to_string());
     }
@@ -1610,7 +1653,7 @@ pub(crate) fn decode_ogg_vorbis(bytes: &[u8], seconds: f64) -> Result<(Vec<f32>,
     if rate == 0 {
         return Err("the stream has no sample rate".to_string());
     }
-    let wanted = ((seconds.max(0.0) * rate as f64).ceil().min(usize::MAX as f64) as usize).min(MAX_DECODED_SAMPLES);
+    let wanted = frames(rate).min(MAX_DECODED_SAMPLES);
     let mut audio: Vec<f32> = Vec::new();
     loop {
         if audio.len() >= wanted {
@@ -3219,6 +3262,48 @@ pub(crate) mod tests {
                 assert!(rms(at) > 0.8 * steady, "loop {}-{} s: {:.4} at {:.2} s, {:.4} at 5 s", from, to, rms(at), at, steady);
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_note_shorter_than_its_attack_gets_no_louder_after_it_is_let_go() {
+        let dir = std::env::temp_dir().join(format!("salt_sampler_short_attack_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("tone.wav"), 261.63, 4.0);
+        std::fs::write(dir.join("t.sfz"), "<region> sample=tone.wav key=60\n").unwrap();
+        let sampler = Sampler::load(&dir.join("t.sfz")).unwrap();
+        // Let go after half a second of a two-second attack, with a three-second release.
+        let envelope = Envelope { attack: Some(2.0), release: Some(3.0), ..Envelope::default() };
+        let out = sampler.render(261.63, 0.5, 1.0, 100, envelope, 22_050);
+        let level = |at: f64| out[(at * 22_050.0) as usize..((at + 0.1) * 22_050.0) as usize].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let let_go = level(0.4);
+        assert!(let_go > 0.0);
+        for at in [0.6, 0.8, 1.0, 1.5] {
+            assert!(level(at) <= let_go, "at {} s: {:.3}, let go at {:.3}", at, level(at), let_go);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_looped_zone_reads_no_further_than_it_keeps() {
+        let dir = std::env::temp_dir().join(format!("salt_sampler_loop_read_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("long.wav"), 261.63, 40.0);
+        let (a, b) = (22_050, 33_075);
+        std::fs::write(
+            dir.join("t.sfz"),
+            format!("<region> sample=long.wav key=60 loop_mode=loop_continuous loop_start={} loop_end={}\n", a, b),
+        )
+        .unwrap();
+        let sampler = Sampler::load(&dir.join("t.sfz")).unwrap();
+        let zone = sampler.zone(60);
+        sampler.render(261.63, 30.0, 1.0, 100, Envelope::default(), 22_050);
+        // The same as reading it all and cutting it to what is kept.
+        let (mut whole, rate) = read_audio(&dir.join("long.wav"), 0, None).unwrap();
+        let end = zone.looping.unwrap().1;
+        keep_longest(&mut whole, rate, Some(end));
+        assert_eq!(whole.len(), kept_frames(rate, Some(end)));
+        assert_eq!(*zone.data.get(30.0).0, to_i16(&whole));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

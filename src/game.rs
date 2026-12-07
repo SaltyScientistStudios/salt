@@ -356,7 +356,7 @@ impl Instance {
     }
 
     /// This instance's output at its position, with the layers' gains.
-    fn sample(&mut self, layer_gains: &[f64; 10], all_layers: bool, underruns: &mut u64) -> f32 {
+    fn sample(&mut self, layer_gains: &[f32; 10], all_layers: bool, underruns: &mut u64) -> f32 {
         let mut sum = 0.0f32;
         let pos = self.pos;
         for ((layer, stem), cursor) in self.section.stems.iter().zip(self.cursors.iter_mut()) {
@@ -366,7 +366,7 @@ impl Instance {
                 (Stem::Stream(_), None) => 0,
             };
             // (A layer above 9, from a song built in code, plays with layer 9.)
-            sum += value as f32 * if all_layers { 1.0 } else { layer_gains[(*layer as usize).min(9)] as f32 };
+            sum += value as f32 * if all_layers { 1.0 } else { layer_gains[(*layer as usize).min(9)] };
         }
         sum
     }
@@ -555,7 +555,10 @@ impl GameMusic {
             if state.loading.get(&name) == Some(&generation) {
                 state.loading.remove(&name);
                 match data {
-                    Ok(data) => old = state.songs.insert(name, Arc::new(data)),
+                    Ok(data) => {
+                        old = state.songs.insert(name.clone(), Arc::new(data));
+                        state.forget_missing(&name);
+                    }
                     Err(panic) => {
                         let why = panic
                             .downcast_ref::<&str>()
@@ -679,20 +682,6 @@ impl GameMusic {
                     let head = head_bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                     Stem::Stream(Arc::new(StreamSource { path: file, data_offset, frames, head }))
                 } else {
-                    // In memory a stem plays at its own rate, resampled: a rate salt plays, so a
-                    // header claiming 1 Hz cannot make it grow 48000 times.
-                    let file_rate = hound::WavReader::open(&file)
-                        .map(|r| r.spec().sample_rate)
-                        .map_err(|e| format!("Cannot read {}: {}", file.display(), e))?;
-                    if !rates.contains(&file_rate) {
-                        return Err(format!(
-                            "{} is at {} Hz: stems run from {} to {} Hz",
-                            file.display(),
-                            file_rate,
-                            rates.start(),
-                            rates.end()
-                        ));
-                    }
                     Stem::Memory(Arc::new(read_wav_i16(&file, target)?))
                 };
                 layers.push(layer);
@@ -723,6 +712,7 @@ impl GameMusic {
         state.failed.remove(name);
         state.infos.insert(name.to_string(), info.clone());
         let old = state.songs.insert(name.to_string(), Arc::new(SongData { sections, order, gain })).and_then(|old| state.retire(old));
+        state.forget_missing(name);
         let swept = state.sweep();
         drop(guard);
         // The audio of a version replaced is freed here, not while the audio thread waits.
@@ -979,6 +969,18 @@ impl State {
         self.queue.retain(|(s, _)| s != song);
     }
 
+    /// Forget the switch, queued sections and stingers naming a section `song` no
+    /// longer has (its new version, just loaded, left it out).
+    fn forget_missing(&mut self, song: &str) {
+        let Some(data) = self.songs.get(song) else { return };
+        let gone = |s: &str, section: &str| s == song && !data.sections.contains_key(section);
+        if self.pending.as_ref().is_some_and(|p| gone(&p.song, &p.section)) {
+            self.pending = None;
+        }
+        self.pending_stingers.retain(|(s, section, _)| !gone(s, section));
+        self.queue.retain(|(s, section)| !gone(s, section));
+    }
+
     /// Music asked for after a stop that is still fading: the level comes back up
     /// (quickly, without a click).
     fn wake(&mut self) {
@@ -1090,6 +1092,15 @@ impl State {
         // (for its moment, or for its song to finish rendering) leaves the music going.
         let reached_end = self.current.as_ref().is_some_and(|c| c.pos >= c.section.body && !c.ended);
         if reached_end {
+            // A queued section that is not there and is not coming (its song is not
+            // loading) is dropped, not waited for.
+            while self
+                .queue
+                .front()
+                .is_some_and(|(song, section)| self.section(song, section).is_none() && !self.loading.contains_key(song))
+            {
+                self.queue.pop_front();
+            }
             let current = self.current.as_ref().unwrap();
             let queued = self.queue.front().cloned();
             let next = if let Some((song, section)) = queued.clone() {
@@ -1137,7 +1148,7 @@ impl State {
             }
         }
 
-        let layer_gains = self.layer_gains;
+        let layer_gains = self.layer_gains.map(|g| g as f32);
         let mut sum = 0.0f32;
         let mut underruns = 0u64;
         for instance in self.current.iter_mut().chain(self.tails.iter_mut()) {
@@ -1185,12 +1196,14 @@ impl State {
 fn read_wav_i16(file: &Path, target: u32) -> Result<Vec<i16>, String> {
     let mut reader = hound::WavReader::open(file).map_err(|e| format!("Cannot read {}: {}", file.display(), e))?;
     let spec = reader.spec();
+    // It plays at its own rate, resampled: a rate salt plays, so a header claiming 1 Hz
+    // cannot make it grow 48000 times.
+    let (rate, rates) = (spec.sample_rate, crate::driver::SAMPLE_RATES);
+    if !rates.contains(&rate) {
+        return Err(format!("{} is at {} Hz: stems run from {} to {} Hz", file.display(), rate, rates.start(), rates.end()));
+    }
     if spec.channels != 1 {
         return Err(format!("{} has {} channels; exported stems are mono", file.display(), spec.channels));
-    }
-    let rate = spec.sample_rate;
-    if rate == 0 {
-        return Err(format!("{} has no sample rate", file.display()));
     }
     Ok(match (spec.sample_format, spec.bits_per_sample) {
         (hound::SampleFormat::Int, 16) if rate == target => reader.samples::<i16>().filter_map(Result::ok).collect(),
@@ -1829,6 +1842,35 @@ play calm, duel
         assert!(music.status().playing);
         assert_eq!(music.state.lock().unwrap().queue.len(), 1, "the queued section still waits its turn");
         let _ = go.send(());
+    }
+
+    #[test]
+    fn test_a_reload_that_drops_a_queued_section_lets_the_music_move_on() {
+        let music = player();
+        music.go_to("school/calm", When::Now, 0.01).unwrap();
+        run(&music, 0.5);
+        music.then("school/duel").unwrap();
+        music.stinger("school/duel", When::SectionEnd).unwrap();
+        music.state.lock().unwrap().pending =
+            Some(Pending { song: "school".into(), section: "duel".into(), when: When::SectionEnd, fade: 0, flow: Flow::Loop });
+        // The song loaded again with `duel` renamed `fight`.
+        music.load_song_with("school", &SONG.replace("duel", "fight"), None, false).unwrap();
+        music.then("school/fight").unwrap();
+        assert!(music.wait_until_ready("school", crate::TEST_WAIT));
+        {
+            let state = music.state.lock().unwrap();
+            assert!(state.pending.is_none(), "the switch to a section that is gone is dropped");
+            assert!(state.pending_stingers.is_empty(), "and so is the stinger");
+            assert_eq!(state.queue, [("school".to_string(), "fight".to_string())]);
+        }
+        run(&music, 4.0);
+        assert_eq!(music.status().section.as_deref(), Some("fight"));
+
+        // A queued section that is not there, of a song not loading, is not waited for.
+        music.state.lock().unwrap().queue.extend([("school".to_string(), "gone".to_string()), ("school".to_string(), "calm".to_string())]);
+        run(&music, 4.0);
+        assert_eq!(music.status().section.as_deref(), Some("calm"));
+        assert!(music.state.lock().unwrap().queue.is_empty());
     }
 
     #[test]

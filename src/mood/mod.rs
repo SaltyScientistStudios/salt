@@ -407,7 +407,7 @@ pub fn run(args: &[String]) -> i32 {
 fn sounds(local: &compose::LocalSounds) -> serde_json::Value {
     let shippable = salt::setup::samples_root().join("shippable/MuseScore_General/MuseScore_General.sf3");
     let rest = if shippable.is_file() { "MuseScore_General" } else { "salt's built-in synths" };
-    let mapped = salt::soundmap::map_path().is_file();
+    let mapped = sound_map_loads();
     let (on, tip) = if !salt::driver::samples_enabled() {
         ("salt's built-in synths: samples are turned off".to_string(), "salt-lang setup turns them on".to_string())
     } else if local.any() {
@@ -423,6 +423,23 @@ fn sounds(local: &compose::LocalSounds) -> serde_json::Value {
         ("salt's built-in synths".to_string(), "real instruments sound far better: salt-lang setup download shippable (140 MB)".to_string())
     };
     json!({ "on": on, "tip": tip, "palette": local.palette })
+}
+
+/// Whether the sound map is used: it loads (a sounds.json that does not parse is not).
+/// Read again only when the file changes, as this runs on every poll.
+fn sound_map_loads() -> bool {
+    static SEEN: Mutex<Option<((SystemTime, u64), bool)>> = Mutex::new(None);
+    let Ok(meta) = std::fs::metadata(salt::soundmap::map_path()) else { return false };
+    let Some(stamp) = meta.modified().ok().map(|at| (at, meta.len())) else { return salt::soundmap::load().is_some() };
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    match *seen {
+        Some((at, loads)) if at == stamp => loads,
+        _ => {
+            let loads = salt::soundmap::load().is_some();
+            *seen = Some((stamp, loads));
+            loads
+        }
+    }
 }
 
 /// Keep this song, or let the songs change again.
@@ -973,6 +990,9 @@ fn save_song(dir: &std::path::Path, title: &str, source: &str) -> Result<PathBuf
 
 fn state_json(shared: &Shared) -> String {
     let s = shared.music.status();
+    // (What it plays on reads the setup's files: not while holding the wish.)
+    let local = shared.wish().song.local.clone();
+    let sounds = sounds(&local);
     let wish = shared.wish();
     json!({
         "playing": wish.playing,
@@ -985,7 +1005,7 @@ fn state_json(shared: &Shared) -> String {
         "reason": wish.reason,
         "resting": wish.resting.is_some(),
         "keep": wish.keep,
-        "sounds": sounds(&wish.song.local),
+        "sounds": sounds,
         "hold": wish.brief.hold,
         "bar": s.bar,
         "moods": MOODS,
