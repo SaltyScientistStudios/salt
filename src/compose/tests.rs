@@ -357,10 +357,17 @@ fn a_change_of_style_morphs_through_songs_on_the_way() {
         let song = compose(b, i as u64);
         compiles(&song);
     }
-    // Neighbours: a song in each on the way; the same genre: no way at all; a skip: fewer.
+    // The last song arrives at the energy the way was heading for, in the key it walked to.
+    assert!(way.last().unwrap().energy.is_some() && way.last().unwrap().key.as_deref() == Some("E"));
+    // Neighbours: one song in the new genre with the last one's pad, not another in the old
+    // genre first; the same genre: no way at all; a skip: fewer.
     let house = compose(&Brief { style: Some("house".into()), ..Brief::default() }, 1);
     let near = transition(&house, &Brief { style: Some("deep house".into()), ..Brief::default() }, 0, 3);
-    assert_eq!(near.iter().map(|b| b.style.clone().unwrap()).collect::<Vec<_>>(), ["house", "deep house", "deep house"]);
+    assert_eq!(near.iter().map(|b| b.style.clone().unwrap()).collect::<Vec<_>>(), ["deep house", "deep house"]);
+    assert_eq!(near[0].pad.as_deref(), Some(house.pad.as_str()));
+    assert!(!is_far(&house, &Brief { style: Some("deep house".into()), ..Brief::default() }, 0));
+    assert!(!is_far(&house, &Brief { style: Some("house".into()), ..Brief::default() }, 0));
+    assert!(is_far(&last, &target, 1));
     assert!(transition(&house, &Brief { style: Some("house".into()), ..Brief::default() }, 0, 3).is_empty());
     assert!(transition(&last, &target, 1, 2).len() <= 3);
     // A mix: the way leads to the genre of the mood that is playing.
@@ -467,4 +474,43 @@ fn variations_keep_the_key_and_tempo_asked_for() {
     let first = compose(&free, 1);
     let tonics: std::collections::BTreeSet<String> = (0..20u64).map(|i| compose(&drift(&free, &first, i), i).tonic).collect();
     assert!(tonics.len() > 3, "{:?}", tonics);
+}
+
+/// Over every pair of genres, the songs on the way only ask what their genre can play, and the
+/// tempo and energy keep going one way: a genre that cannot is left out of the way.
+#[test]
+fn every_morph_moves_one_way() {
+    let (mut total, mut back, mut leaps) = (0, 0, 0);
+    for a in genres::GENRES {
+        let last = compose(&Brief { style: Some(a.name.into()), energy: Some((a.energy.0 + a.energy.1) / 2.0), ..Brief::default() }, 11);
+        for b in genres::GENRES {
+            if a.name == b.name {
+                continue;
+            }
+            let way = transition(&last, &Brief { style: Some(b.name.into()), ..Brief::default() }, 0, 3);
+            assert!((2..=4).contains(&way.len()), "{} to {}: {}", a.name, b.name, way.len());
+            total += 1;
+            let mut tempos = vec![last.tempo as i64];
+            let mut energies = vec![last.energy];
+            for step in &way[..way.len() - 1] {
+                let g = genres::genre(step.style.as_deref().unwrap()).unwrap();
+                let (tempo, note) = asked_tempo(step.tempo.unwrap(), g);
+                assert!(note.is_none(), "{} to {}: {} asked {} bpm", a.name, b.name, g.name, tempo);
+                let energy = step.energy.unwrap();
+                assert!((g.energy.0..=g.energy.1).contains(&energy), "{} to {}: {} asked energy {}", a.name, b.name, g.name, energy);
+                tempos.push(tempo as i64);
+                energies.push(energy);
+            }
+            let rising = tempos.last() >= tempos.first();
+            if tempos.windows(2).any(|w| if rising { w[1] + 8 < w[0] } else { w[1] > w[0] + 8 }) {
+                back += 1;
+            }
+            if energies.windows(2).any(|w| (w[1] - w[0]).abs() > 0.2) {
+                leaps += 1;
+            }
+        }
+    }
+    // (some genres have no neighbour that can go the way: a few morphs must still turn)
+    assert!(back * 100 < total * 2, "the tempo turns back in {} of {} morphs", back, total);
+    assert!(leaps * 100 < total * 2, "the energy leaps in {} of {} morphs", leaps, total);
 }

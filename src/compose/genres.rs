@@ -2467,28 +2467,46 @@ pub fn genre(name: &str) -> Option<&'static Genre> {
     GENRES.iter().find(|g| g.name == name)
 }
 
-/// The genres next to `g`: its family's neighbours in the list, and its `near` ones.
 /// The genres between `from` and `to` on the shortest way through [`neighbours`], without the two.
 pub fn path(from: &Genre, to: &Genre) -> Vec<&'static Genre> {
+    path_by(from, to, |_| 0.0)
+}
+
+/// The genres between `from` and `to` on the cheapest way through [`neighbours`], without the
+/// two: each genre on the way costs 1 and what `misfit` says of it, so a way a step or two longer
+/// is taken when it goes by genres that fit better (a tempo between the two ends, say).
+pub fn path_by(from: &Genre, to: &Genre, misfit: impl Fn(&Genre) -> f64) -> Vec<&'static Genre> {
     let index = |g: &Genre| GENRES.iter().position(|o| o.name == g.name);
     let (Some(a), Some(b)) = (index(from), index(to)) else {
         return Vec::new();
     };
+    // Dijkstra over a hundred genres: a plain scan for the nearest is quick enough.
+    let mut cost = vec![f64::INFINITY; GENRES.len()];
     let mut came: Vec<Option<usize>> = vec![None; GENRES.len()];
-    let mut queue = std::collections::VecDeque::from([a]);
+    let mut done = vec![false; GENRES.len()];
+    cost[a] = 0.0;
     came[a] = Some(a);
-    while let Some(i) = queue.pop_front() {
+    let nearest = |done: &[bool], cost: &[f64]| {
+        (0..GENRES.len()).filter(|&i| !done[i] && cost[i].is_finite()).min_by(|&x, &y| cost[x].total_cmp(&cost[y]))
+    };
+    while let Some(i) = nearest(&done, &cost) {
         if i == b {
             break;
         }
+        done[i] = true;
         for n in neighbours(&GENRES[i]) {
             if let Some(j) = index(n) {
-                if came[j].is_none() {
+                // Reaching the end costs nothing more: only the genres on the way are weighed.
+                let step = if j == b { 0.0 } else { 1.0 + misfit(&GENRES[j]).max(0.0) };
+                if !done[j] && cost[i] + step < cost[j] {
+                    cost[j] = cost[i] + step;
                     came[j] = Some(i);
-                    queue.push_back(j);
                 }
             }
         }
+    }
+    if came[b].is_none() {
+        return Vec::new();
     }
     let mut way = Vec::new();
     let mut i = b;
@@ -2501,13 +2519,11 @@ pub fn path(from: &Genre, to: &Genre) -> Vec<&'static Genre> {
         }
         i = p;
     }
-    if came[b].is_none() {
-        return Vec::new();
-    }
     way.reverse();
     way
 }
 
+/// The genres next to `g`: its family's neighbours in the list, and its `near` ones.
 pub fn neighbours(g: &Genre) -> Vec<&'static Genre> {
     let same: Vec<&'static Genre> = GENRES.iter().filter(|o| o.family == g.family).collect();
     let i = same.iter().position(|o| o.name == g.name).unwrap_or(0);
