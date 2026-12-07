@@ -318,9 +318,11 @@ struct Instance {
     song: String,
     section: Arc<RenderedSection>,
     pos: usize,
-    gain: f32,
+    /// (Gains and their steps are f64: a fade minutes long steps by less than an f32 can
+    /// add to 0.5, and would stop halfway.)
+    gain: f64,
     /// Per-sample gain change (negative: fading out).
-    fade_step: f32,
+    fade_step: f64,
     /// Past its end or replaced: only its tail is still heard.
     ended: bool,
     /// Position in the song's `play` order (Flow::Song).
@@ -341,7 +343,7 @@ impl Instance {
         streams: &StreamRegistry,
         sample_rate: u32,
     ) -> Instance {
-        let (gain, fade_step) = if fade_in > 0 { (0.0, 1.0 / fade_in as f32) } else { (1.0, 0.0) };
+        let (gain, fade_step) = if fade_in > 0 { (0.0, 1.0 / fade_in as f64) } else { (1.0, 0.0) };
         let cursors = section
             .stems
             .iter()
@@ -354,7 +356,7 @@ impl Instance {
     }
 
     /// This instance's output at its position, with the layers' gains.
-    fn sample(&mut self, layer_gains: &[f32; 10], all_layers: bool, underruns: &mut u64) -> f32 {
+    fn sample(&mut self, layer_gains: &[f64; 10], all_layers: bool, underruns: &mut u64) -> f32 {
         let mut sum = 0.0f32;
         let pos = self.pos;
         for ((layer, stem), cursor) in self.section.stems.iter().zip(self.cursors.iter_mut()) {
@@ -364,7 +366,7 @@ impl Instance {
                 (Stem::Stream(_), None) => 0,
             };
             // (A layer above 9, from a song built in code, plays with layer 9.)
-            sum += value as f32 * if all_layers { 1.0 } else { layer_gains[(*layer as usize).min(9)] };
+            sum += value as f32 * if all_layers { 1.0 } else { layer_gains[(*layer as usize).min(9)] as f32 };
         }
         sum
     }
@@ -374,7 +376,7 @@ impl Instance {
     }
 
     fn fade_out(&mut self, samples: usize) {
-        self.fade_step = -1.0 / samples.max(1) as f32;
+        self.fade_step = -1.0 / samples.max(1) as f64;
     }
 }
 
@@ -400,12 +402,12 @@ struct State {
     queue: VecDeque<(String, String)>,
     flow: Flow,
     intensity: f32,
-    layer_gains: [f32; 10],
+    layer_gains: [f64; 10],
     /// Per-sample change of the layer gains towards the intensity.
-    layer_rate: f32,
+    layer_rate: f64,
     volume: f32,
-    master: f32,
-    master_step: f32,
+    master: f64,
+    master_step: f64,
     generation: u64,
     streams: Arc<StreamRegistry>,
     streamer_running: bool,
@@ -611,10 +613,11 @@ impl GameMusic {
         let text = std::fs::read_to_string(&manifest_path).map_err(|e| format!("Cannot read {}: {}", manifest_path.display(), e))?;
         let manifest: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("{} is not valid: {}", manifest_path.display(), e))?;
+        let rates = crate::driver::SAMPLE_RATES;
         let rate = manifest["sample_rate"]
             .as_u64()
-            .filter(|r| (1..=1_000_000).contains(r))
-            .ok_or("song.json needs a sample_rate from 1 to 1000000")? as u32;
+            .filter(|r| *r <= u32::MAX as u64 && rates.contains(&(*r as u32)))
+            .ok_or_else(|| format!("song.json needs a sample_rate from {} to {}", rates.start(), rates.end()))? as u32;
         let target = self.sample_rate();
         if stream && rate != target {
             return Err(format!(
@@ -676,6 +679,20 @@ impl GameMusic {
                     let head = head_bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                     Stem::Stream(Arc::new(StreamSource { path: file, data_offset, frames, head }))
                 } else {
+                    // In memory a stem plays at its own rate, resampled: a rate salt plays, so a
+                    // header claiming 1 Hz cannot make it grow 48000 times.
+                    let file_rate = hound::WavReader::open(&file)
+                        .map(|r| r.spec().sample_rate)
+                        .map_err(|e| format!("Cannot read {}: {}", file.display(), e))?;
+                    if !rates.contains(&file_rate) {
+                        return Err(format!(
+                            "{} is at {} Hz: stems run from {} to {} Hz",
+                            file.display(),
+                            file_rate,
+                            rates.start(),
+                            rates.end()
+                        ));
+                    }
                     Stem::Memory(Arc::new(read_wav_i16(&file, target)?))
                 };
                 layers.push(layer);
@@ -694,6 +711,11 @@ impl GameMusic {
             });
             sections.insert(section_name, Arc::new(rendered));
         }
+        // The order plays sections the song has; with none given, each in turn.
+        if let Some(missing) = order.iter().find(|n| !sections.contains_key(*n)) {
+            return Err(format!("song.json plays '{}' in its order, but has no section of that name", missing));
+        }
+        let order = if order.is_empty() { infos.iter().map(|i| i.name.clone()).collect() } else { order };
         let info = SongInfo { name: name.to_string(), sections: infos, order: order.clone(), warnings: Vec::new() };
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
@@ -832,7 +854,7 @@ impl GameMusic {
         let seconds = if seconds.is_finite() { seconds.max(0.005) } else { 0.005 };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.intensity = intensity.clamp(0.0, 9.0);
-        state.layer_rate = 1.0 / (seconds * state.sample_rate as f32);
+        state.layer_rate = 1.0 / (seconds as f64 * state.sample_rate as f64);
     }
 
     /// Play a section once on top of the music (a fanfare, a sting), starting at the
@@ -857,7 +879,7 @@ impl GameMusic {
     pub fn stop(&self, seconds: f32) {
         let seconds = if seconds.is_finite() { seconds.max(0.005) } else { 0.005 };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let samples = (seconds * state.sample_rate as f32).max(1.0);
+        let samples = (seconds as f64 * state.sample_rate as f64).max(1.0);
         state.master_step = -1.0 / samples;
         state.pending = None;
         state.queue.clear();
@@ -961,7 +983,7 @@ impl State {
     /// (quickly, without a click).
     fn wake(&mut self) {
         if self.master_step < 0.0 {
-            self.master_step = 1.0 / (RESUME_SECONDS * self.sample_rate as f32).max(1.0);
+            self.master_step = 1.0 / (RESUME_SECONDS as f64 * self.sample_rate as f64).max(1.0);
         }
     }
 
@@ -1069,7 +1091,8 @@ impl State {
         let reached_end = self.current.as_ref().is_some_and(|c| c.pos >= c.section.body && !c.ended);
         if reached_end {
             let current = self.current.as_ref().unwrap();
-            let next = if let Some((song, section)) = self.queue.pop_front() {
+            let queued = self.queue.front().cloned();
+            let next = if let Some((song, section)) = queued.clone() {
                 Some((song, section, None))
             } else if self.flow == Flow::Song {
                 let order = self.infos.get(&current.song).map(|i| i.order.clone()).unwrap_or_default();
@@ -1077,6 +1100,18 @@ impl State {
                 order.get(index).cloned().map(|s| (current.song.clone(), s, Some(index)))
             } else {
                 Some((current.song.clone(), current.section.name.clone(), None))
+            };
+            // A section still rendering (a song loading, or reloaded with a new order) is
+            // not there yet: play this one again and try once more at its end.
+            let next = match next {
+                Some((song, section, index)) if self.section(&song, &section).is_some() => {
+                    if queued.is_some() {
+                        self.queue.pop_front();
+                    }
+                    Some((song, section, index))
+                }
+                Some(_) => Some((current.song.clone(), current.section.name.clone(), current.order_index)),
+                None => None,
             };
             if let Some((song, section, index)) = next {
                 // Not a cut: the old copy rings on as a tail.
@@ -1094,7 +1129,7 @@ impl State {
 
         // Intensity: each layer's gain moves towards its target.
         for (layer, gain) in self.layer_gains.iter_mut().enumerate() {
-            let target = if layer == 0 { 1.0 } else { (self.intensity - layer as f32 + 1.0).clamp(0.0, 1.0) };
+            let target = if layer == 0 { 1.0 } else { (self.intensity as f64 - layer as f64 + 1.0).clamp(0.0, 1.0) };
             if *gain < target {
                 *gain = (*gain + self.layer_rate).min(target);
             } else if *gain > target {
@@ -1106,7 +1141,7 @@ impl State {
         let mut sum = 0.0f32;
         let mut underruns = 0u64;
         for instance in self.current.iter_mut().chain(self.tails.iter_mut()) {
-            let g = instance.gain * instance.level;
+            let g = instance.gain as f32 * instance.level;
             sum += instance.sample(&layer_gains, false, &mut underruns) * g;
         }
         for instance in self.stingers.iter_mut() {
@@ -1141,7 +1176,7 @@ impl State {
                 self.master = 1.0;
             }
         }
-        soft_clip(sum / 32768.0 * self.volume * self.master)
+        soft_clip(sum / 32768.0 * self.volume * self.master as f32)
     }
 }
 
@@ -1221,6 +1256,17 @@ pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result
     // Never through a symbolic link: the folder and each file in it must be plain.
     if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("{} is a symbolic link; salt writes only to plain files", dir.display()));
+    }
+    // Stems are named after their sections, and macOS and Windows see `Boss-layer0.wav` and
+    // `boss-layer0.wav` as one file: the second would overwrite the first.
+    let mut names: HashMap<String, String> = HashMap::new();
+    for name in top_sections(engine) {
+        if let Some(other) = names.insert(name.to_lowercase(), name.clone()) {
+            return Err(format!(
+                "sections '{}' and '{}' differ only in case, so their stems would be one file on macOS and Windows: rename one",
+                other, name
+            ));
+        }
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     let (manifest, stems) = export_data(engine, sample_rate);
@@ -1739,6 +1785,72 @@ play calm, duel
         assert_eq!(music.state.lock().unwrap().songs["s"].sections["a"].length, 800, "resampled from 16 kHz");
         let error = GameMusic::new(8_000).load_streamed("s", &dir).unwrap_err();
         assert!(error.contains("16000 Hz but song.json says 8000"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_stem_rate_or_order_that_cannot_play_is_refused() {
+        // A header claiming 1 Hz would be resampled to 8000 times its length.
+        let dir = export_dir("tiny_rate", 800, 2_000, 1, 1);
+        let error = GameMusic::new(8_000).load_rendered("s", &dir).unwrap_err();
+        assert!(error.contains("stems run from"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+        // An order naming a section the song does not have would play silence for ever.
+        let dir = export_dir("order", 800, 800, 8_000, 1);
+        let manifest = |order: serde_json::Value| {
+            let mut m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("song.json")).unwrap()).unwrap();
+            m["order"] = order;
+            std::fs::write(dir.join("song.json"), m.to_string()).unwrap();
+        };
+        manifest(serde_json::json!(["intro", "a"]));
+        let error = GameMusic::new(8_000).load_rendered("s", &dir).unwrap_err();
+        assert!(error.contains("'intro'"), "{}", error);
+        manifest(serde_json::json!([]));
+        assert_eq!(GameMusic::new(8_000).load_rendered("s", &dir).unwrap().order, vec!["a"], "no order: each section in turn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_queued_section_still_rendering_keeps_the_music_going() {
+        let music = player();
+        music.go_to("school/calm", When::Now, 0.01).unwrap();
+        run(&music, 0.5);
+        // A song that takes its time to render, queued to come next.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let info = SongInfo { name: "slow".into(), ..music.song_info("school").unwrap() };
+        music.render_in_background("slow", info, move |_| {
+            let _ = wait.recv();
+            panic!("not needed")
+        });
+        music.then("slow/duel").unwrap();
+        let audio = run(&music, 4.0);
+        assert!(audio[8_000 * 3..].iter().any(|s| s.abs() > 0.01), "calm plays on past its end");
+        assert_eq!(music.status().section.as_deref(), Some("calm"));
+        assert!(music.status().playing);
+        assert_eq!(music.state.lock().unwrap().queue.len(), 1, "the queued section still waits its turn");
+        let _ = go.send(());
+    }
+
+    #[test]
+    fn test_a_long_stop_fades_all_the_way() {
+        let music = player();
+        music.play("school").unwrap();
+        run(&music, 0.5);
+        // Over 5000 s each sample's step is 2.5e-8: less than an f32 can take from 1.0.
+        music.stop(5_000.0);
+        run(&music, 10.0);
+        let master = music.state.lock().unwrap().master;
+        assert!(master < 0.9995 && master > 0.99, "{}", master);
+    }
+
+    #[test]
+    fn test_sections_named_alike_but_for_case_are_not_exported_over_each_other() {
+        let compiled =
+            driver::compile_with("@salt 1\nsection Boss\n  square wC5 |\nend\nsection boss\n  sine wC4 |\nend\n", None, false, None, false);
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        let dir = std::env::temp_dir().join(format!("salt_export_case_{}", std::process::id()));
+        let error = export_song(&compiled.song, 8_000, &dir).unwrap_err();
+        assert!(error.contains("'Boss' and 'boss'"), "{}", error);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

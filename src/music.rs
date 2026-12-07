@@ -1998,8 +1998,12 @@ fn metallic(t: f64, base: f64) -> f64 {
 pub fn synthesize_drum(kind: &str, sample_rate: u32) -> Vec<f32> {
     let sr = sample_rate as f64;
     let mut noise = Noise(0x9E37_79B9);
+    // Each drum ends with a 10 ms fade, so one still ringing at its end (the kick, the
+    // toms) does not stop with a click.
     let render = |seconds: f64, f: &mut dyn FnMut(f64) -> f64| -> Vec<f32> {
-        (0..(sr * seconds) as usize).map(|i| f(i as f64 / sr) as f32).collect()
+        let n = (sr * seconds) as usize;
+        let fade = ((sr * 0.01) as usize).clamp(1, n.max(1));
+        (0..n).map(|i| (f(i as f64 / sr) * ((n - i) as f64 / fade as f64).min(1.0)) as f32).collect()
     };
     // Simple high-pass by differencing successive values.
     let mut previous = 0.0f64;
@@ -2630,9 +2634,10 @@ pub fn render_note(note: &NoteEvent, seconds: f64, sample_rate: u32) -> Vec<f32>
             }
             _ => raw,
         };
-        let env = if t < attack {
-            t / attack
-        } else if t < hold {
+        // The rise and the fall multiply, so a note shorter than its `attack` still fades
+        // out from wherever it got to instead of being cut off mid-rise.
+        let rise = (t / attack).min(1.0);
+        let fall = if t < hold {
             1.0
         } else if t < hold + release + ring {
             let rel = if ring > 0.0 { release + ring } else { release };
@@ -2640,6 +2645,7 @@ pub fn render_note(note: &NoteEvent, seconds: f64, sample_rate: u32) -> Vec<f32>
         } else {
             0.0
         };
+        let env = rise * fall;
         out.push((filtered * env * 0.28 * note.volume as f64) as f32);
     }
     out
@@ -3591,6 +3597,26 @@ mod tests {
             song.left[from..to].iter().chain(&song.right[from..to]).map(|x| (*x as f64).powi(2)).sum::<f64>()
         };
         assert!(window(&echo) > 100.0 * window(&none).max(1e-9), "{} vs {}", window(&echo), window(&none));
+    }
+
+    #[test]
+    fn test_a_note_shorter_than_its_attack_fades_out_instead_of_stopping_mid_rise() {
+        // An eighth note (0.25 s) with a half-second attack, then silence.
+        let song = raw_render("@salt 1\ntempo 120\nsection a\n  sine attack 0.5 eA4 e_ q_ h_ |\nend\nplay a\n");
+        let peak = song.left.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let last = song.left.iter().rposition(|x| x.abs() > 1e-4 * peak).unwrap();
+        let before_end = song.left[last.saturating_sub(110)..=last].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(before_end < 0.1 * peak, "the last 5 ms are at {:.2} of the peak: a cut, not a fade", before_end / peak);
+    }
+
+    #[test]
+    fn test_built_in_drums_end_at_silence() {
+        for drum in drum_names() {
+            let hit = synthesize_drum(drum, 44_100);
+            let peak = hit.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let end = hit.last().copied().unwrap_or(0.0).abs();
+            assert!(end < 1e-3 * peak.max(1e-6), "{}: ends at {:.4} of its peak", drum, end / peak);
+        }
     }
 
     #[test]
