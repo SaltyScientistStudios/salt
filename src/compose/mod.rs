@@ -1543,13 +1543,28 @@ pub fn drift(brief: &Brief, last: &Song, seed: u64) -> Brief {
     next
 }
 
+/// Whether moving from `last` to a song in `target` is a change of style that should morph
+/// ([`transition`]): the genre `mood` will hear is neither the one playing nor next to it.
+pub fn is_far(last: &Song, target: &Brief, mood: usize) -> bool {
+    let Some(from) = genres::genre(&last.genres[mood.min(2)]).or_else(|| find_genre(&last.style)) else {
+        return false;
+    };
+    let Some(mix) = target.style.as_deref().and_then(words::read) else {
+        return false;
+    };
+    let to = [mix.focus, mix.work, mix.tension][mood.min(2)];
+    to.name != from.name && !genres::neighbours(from).iter().any(|n| n.name == to.name)
+}
+
 /// The songs on the way from `last` to a song in the `target` brief, so a change of style
 /// morphs instead of cutting: celtic, then folk, then classic rock, then heavy metal. The
-/// genres come from the shortest path between the two in the genre graph (families in order,
-/// plus each genre's `near`), at most `most` songs between; when the two are neighbours, a song
-/// in each on the way. Each step moves tempo, energy, brightness and key (along the circle of
-/// fifths) part of the way, and the first ones keep the last song's lead and pad. The last brief
-/// is the target itself (in the last key when it names none). `mood` (0 focus, 1 work,
+/// genres come from the way between the two in the genre graph (families in order, plus each
+/// genre's `near`) that goes by genres whose tempo and energy lie between the two ends, at most
+/// `most` songs between; when the two are neighbours, one song in the new genre that still has
+/// the last one's pad. Each step moves tempo, energy, brightness and key (along the circle of
+/// fifths) part of the way, never back and never past what its genre plays, and the first ones
+/// keep the last song's lead and pad. The last brief is the target itself, at the energy the
+/// way was heading for and in the last key when it names neither. `mood` (0 focus, 1 work,
 /// 2 tension) picks which of a mix's genres the path leads to: the one that will be heard.
 /// Empty when the target's genre is the one already playing.
 pub fn transition(last: &Song, target: &Brief, mood: usize, most: usize) -> Vec<Brief> {
@@ -1564,7 +1579,20 @@ pub fn transition(last: &Song, target: &Brief, mood: usize, most: usize) -> Vec<
     if from.name == to.name || most == 0 {
         return Vec::new();
     }
-    let between = genres::path(from, to);
+    let fam = genres::family(to.family);
+    let range = to.tempo.unwrap_or(fam.tempo);
+    let energy = target.energy.unwrap_or((to.energy.0 + to.energy.1) / 2.0).clamp(to.energy.0, to.energy.1);
+    let tempo = target.tempo.unwrap_or(range.0 + ((range.1 - range.0) as f64 * (0.25 + 0.5 * energy)).round() as u32) as f64;
+    let bright = target.brightness.unwrap_or(0.5);
+    // The way goes by genres that can play a tempo and an energy between the two ends.
+    let (t0, t1) = (last.tempo as f64, tempo);
+    let (e0, e1) = (last.energy, energy);
+    let gap = |low: f64, high: f64, a: f64, b: f64| (low - a.max(b)).max(a.min(b) - high).max(0.0);
+    let misfit = |g: &Genre| {
+        let r = g.tempo.unwrap_or(genres::family(g.family).tempo);
+        gap(r.0 as f64, r.1 as f64, t0, t1) / 5.0 + gap(g.energy.0, g.energy.1, e0, e1) / 0.05
+    };
+    let between = genres::path_by(from, to, misfit);
     let mut via: Vec<&'static Genre> = if between.len() > most {
         // Evenly spaced along the way, keeping the genres next to both ends.
         let last = between.len() - 1;
@@ -1578,15 +1606,11 @@ pub fn transition(last: &Song, target: &Brief, mood: usize, most: usize) -> Vec<
     };
     via.dedup_by(|a, b| a.name == b.name);
     match via.len() {
-        0 => via = vec![from, to],
+        // Neighbours: one song in the new genre, halfway there.
+        0 => via = vec![to],
         1 if most >= 2 => via.push(to),
         _ => {}
     }
-    let fam = genres::family(to.family);
-    let range = to.tempo.unwrap_or(fam.tempo);
-    let energy = target.energy.unwrap_or((to.energy.0 + to.energy.1) / 2.0).clamp(to.energy.0, to.energy.1);
-    let tempo = target.tempo.unwrap_or(range.0 + ((range.1 - range.0) as f64 * (0.25 + 0.5 * energy)).round() as u32) as f64;
-    let bright = target.brightness.unwrap_or(0.5);
     // Tonics by fifths: C=0, G=1, D=2 ... F=11; the way round that is shorter.
     let fifths = |pc: i32| (pc * 7).rem_euclid(12);
     let start = parse_tonic(&last.tonic).map(fifths).unwrap_or(0);
@@ -1594,18 +1618,34 @@ pub fn transition(last: &Song, target: &Brief, mood: usize, most: usize) -> Vec<
     let turn = (end - start + 6).rem_euclid(12) - 6;
     let names = ["C", "G", "D", "A", "E", "B", "F#", "Db", "Ab", "Eb", "Bb", "F"];
     let n = via.len();
+    let rising_tempo = t1 >= t0;
+    let rising_energy = e1 >= e0;
+    let (mut prev_tempo, mut prev_energy) = (t0.round() as u32, e0);
+    // Songs whose genre cannot go on the way (it would turn the tempo back, or leap in energy)
+    // are left out, unless none would be left.
     let mut out: Vec<Brief> = Vec::new();
+    let mut all: Vec<Brief> = Vec::new();
     for (i, g) in via.iter().enumerate() {
         let t = (i + 1) as f64 / (n + 1) as f64;
         let lerp = |a: f64, b: f64| a + (b - a) * t;
         let pos = (start + (turn as f64 * t).round() as i32).rem_euclid(12);
         let late = t >= 0.6;
-        out.push(Brief {
+        // What this genre can play (see `asked_tempo`), and no step back on the way.
+        let r = g.tempo.unwrap_or(genres::family(g.family).tempo);
+        let (low, high) = ((r.0 * 3 / 4).max(40), r.1 * 5 / 4);
+        let mut step_tempo = (lerp(t0, t1).round() as u32).clamp(low, high);
+        step_tempo = if rising_tempo { step_tempo.max(prev_tempo.min(high)) } else { step_tempo.min(prev_tempo.max(low)) };
+        let mut step_energy = lerp(e0, e1).clamp(g.energy.0, g.energy.1);
+        step_energy =
+            if rising_energy { step_energy.max(prev_energy.min(g.energy.1)) } else { step_energy.min(prev_energy.max(g.energy.0)) };
+        let back = if rising_tempo { step_tempo + 8 < prev_tempo } else { step_tempo > prev_tempo + 8 };
+        let fits = !back && (step_energy - prev_energy).abs() <= 0.2;
+        let brief = Brief {
             title: None,
             style: Some(g.name.to_string()),
             key: Some(names[pos as usize].to_string()),
-            tempo: Some(lerp(last.tempo as f64, tempo).round() as u32),
-            energy: Some(lerp(last.energy, energy)),
+            tempo: Some(step_tempo),
+            energy: Some(step_energy),
             brightness: Some(lerp(last.brightness, bright)),
             keys: if late { target.keys.clone() } else { None },
             pad: if t < 0.6 { Some(last.pad.clone()) } else { target.pad.clone() },
@@ -1619,11 +1659,23 @@ pub fn transition(last: &Song, target: &Brief, mood: usize, most: usize) -> Vec<
             bass: if late { target.bass.clone() } else { None },
             avoid: Vec::new(),
             hold: target.hold,
-        });
+        };
+        all.push(brief.clone());
+        if fits {
+            prev_tempo = step_tempo;
+            prev_energy = step_energy;
+            out.push(brief);
+        }
+    }
+    if out.is_empty() {
+        out = all;
     }
     let mut last_brief = target.clone();
     if last_brief.key.is_none() {
         last_brief.key = Some(names[end as usize].to_string());
+    }
+    if last_brief.energy.is_none() {
+        last_brief.energy = Some(energy);
     }
     out.push(last_brief);
     out

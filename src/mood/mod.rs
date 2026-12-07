@@ -48,6 +48,9 @@ const REST_FLOOR: f32 = 0.35;
 const TICK: Duration = Duration::from_millis(250);
 /// A change of style walks through at most this many songs on the way (a skip, fewer).
 const STEPS: usize = 3;
+/// A song on the way plays this many bars before the next is written, so it moves on at the
+/// end of its second pass through a section (a mood is eight bars): each is heard for a while.
+const STEP_BARS: f32 = 8.0;
 const STEPS_ON_SKIP: usize = 2;
 
 pub const USAGE: &str = "\
@@ -125,6 +128,8 @@ struct Wish {
     recent: Vec<String>,
     /// The songs still to come on the way to a new style (the last is the style itself).
     path: VecDeque<Brief>,
+    /// The song on the way that is playing, and since when.
+    step_heard: Option<(String, Instant)>,
 }
 
 struct Shared {
@@ -347,6 +352,7 @@ pub fn run(args: &[String]) -> i32 {
             songs_made: 1,
             recent: Vec::new(),
             path: VecDeque::new(),
+            step_heard: None,
         }),
         vary,
         last_request: AtomicU64::new(0),
@@ -507,9 +513,10 @@ fn walk_to(shared: &Arc<Shared>, target: Brief, when: When, most: usize) {
         briefs.push_back(target);
     }
     let first = briefs.pop_front().unwrap_or_default();
-    let step = !briefs.is_empty();
     shared.wish().path = briefs;
-    new_song_at(shared, first, when, step);
+    // A step: the brief variations follow is the target, set above, not the songs on the way,
+    // nor the key and energy the last of them was given to arrive in.
+    new_song_at(shared, first, when, true);
 }
 
 /// One layer at a time: the next intensity on the way from `now` to `target`.
@@ -592,21 +599,39 @@ fn tick(shared: &Arc<Shared>) {
     }
     // On the way to a new style: the next song once this one has begun (it moves at the end of
     // a section, so each is heard for a section or two).
-    let begun = || shared.music.status().song.as_deref() == Some(wish.song.name.as_str());
-    if !wish.path.is_empty() && !wish.keep && wish.next.is_none() && begun() {
-        let brief = wish.path.pop_front().unwrap_or_default();
-        let step = !wish.path.is_empty();
-        drop(wish);
-        new_song_at(shared, brief, When::SectionEnd, step);
+    let begun = shared.music.status().song.as_deref() == Some(wish.song.name.as_str());
+    if !wish.path.is_empty() && !wish.keep && wish.next.is_none() && begun {
+        // (heard for a pass first: the next is written then, and comes in at a section end)
+        let since = match &wish.step_heard {
+            Some((name, since)) if *name == wish.song.name => *since,
+            _ => {
+                let now = Instant::now();
+                wish.step_heard = Some((wish.song.name.clone(), now));
+                now
+            }
+        };
+        if since.elapsed().as_secs_f32() >= STEP_BARS * bar_seconds(&wish) {
+            let brief = wish.path.pop_front().unwrap_or_default();
+            drop(wish);
+            // (the brief variations follow was set when the way began)
+            new_song_at(shared, brief, When::SectionEnd, true);
+        }
         return;
     }
     let due = shared.vary.is_some_and(|every| wish.last_song_at.elapsed() >= every);
     if due && !wish.keep && wish.next.is_none() && wish.resting.is_none() && wish.path.is_empty() {
         // A variation: a little more or less energy and brightness, now and then a
-        // neighbouring genre (unless the listener chose this style).
-        let brief = compose::drift(&wish.brief, &made(&wish), seed());
+        // neighbouring genre (unless the listener chose this style). One far from the song
+        // playing (a style asked for while the song was kept) is walked to, not cut to.
+        let last = made(&wish);
+        let brief = compose::drift(&wish.brief, &last, seed());
+        let mood = MOODS.iter().position(|m| *m == wish.mood).unwrap_or(0);
         drop(wish);
-        new_song(shared, brief);
+        if compose::is_far(&last, &brief, mood) {
+            walk_to(shared, brief, When::SectionEnd, STEPS);
+        } else {
+            new_song(shared, brief);
+        }
     }
 }
 
@@ -1130,16 +1155,10 @@ mod tests {
         assert!(is_next(Some(second.name.as_str()), &second));
     }
 
-    #[test]
-    fn keeping_a_song_drops_the_one_being_written_to_follow_it() {
-        let music = GameMusic::new(48_000);
-        let song = compose::compose(&Brief::default(), 7);
-        let none = compose::LocalSounds::default();
-        let (playing, next) = (loaded(1, &song, &none), loaded(2, &song, &none));
-        music.load_song_with(&next.name, DEFAULT_SONG, None, false).unwrap();
+    fn wish_for(song: Loaded) -> Wish {
         let now = Instant::now();
-        let mut wish = Wish {
-            mood: "calm".into(),
+        Wish {
+            mood: "focus".into(),
             intensity: 1.0,
             target: 1.0,
             last_layer_step: now,
@@ -1150,16 +1169,57 @@ mod tests {
             keep: false,
             resting: None,
             last_rest_step: now,
-            song: playing,
-            next: Some(next.title.clone()),
-            next_name: Some(next.name.clone()),
+            songs_made: song.number,
+            song,
+            next: None,
+            next_name: None,
             brief: Brief::default(),
             brief_notes: Vec::new(),
             last_song_at: now,
-            songs_made: 2,
             recent: Vec::new(),
             path: VecDeque::new(),
-        };
+            step_heard: None,
+        }
+    }
+
+    /// Walking to a style asked for without a key leaves the songs after it free to pick
+    /// theirs: the key the way arrived in is not kept for every variation to come.
+    #[test]
+    fn a_walk_to_a_new_style_does_not_fix_the_key_of_the_songs_after_it() {
+        let song = compose::compose(&Brief { style: Some("celtic".into()), ..Brief::default() }, 3);
+        let shared = Arc::new(Shared {
+            music: GameMusic::new(48_000),
+            wish: Mutex::new(wish_for(loaded(1, &song, &compose::LocalSounds::default()))),
+            vary: None,
+            last_request: AtomicU64::new(0),
+            started: Instant::now(),
+            save_dir: std::env::temp_dir(),
+        });
+        let target = Brief { style: Some("heavy metal".into()), ..Brief::default() };
+        walk_to(&shared, target, When::SectionEnd, STEPS);
+        let way: Vec<Brief> = shared.wish().path.iter().cloned().collect();
+        assert!(!way.is_empty() && way.last().unwrap().key.is_some(), "the last song arrives in a key");
+        // Every song on the way, the last too, is written as a step.
+        for brief in way {
+            new_song_at(&shared, brief, When::SectionEnd, true);
+        }
+        let wish = shared.wish();
+        assert_eq!(wish.brief.style.as_deref(), Some("heavy metal"));
+        assert!(wish.brief.key.is_none() && wish.brief.energy.is_none(), "{:?}", wish.brief.key);
+        let next = compose::drift(&wish.brief, &made(&wish), 9);
+        assert!(next.key.is_none(), "a variation picks its own key");
+    }
+
+    #[test]
+    fn keeping_a_song_drops_the_one_being_written_to_follow_it() {
+        let music = GameMusic::new(48_000);
+        let song = compose::compose(&Brief::default(), 7);
+        let none = compose::LocalSounds::default();
+        let (playing, next) = (loaded(1, &song, &none), loaded(2, &song, &none));
+        music.load_song_with(&next.name, DEFAULT_SONG, None, false).unwrap();
+        let mut wish = wish_for(playing);
+        wish.next = Some(next.title.clone());
+        wish.next_name = Some(next.name.clone());
         set_keep(&mut wish, &music, true);
         assert!(wish.keep);
         assert!(wish.next.is_none() && wish.next_name.is_none());
