@@ -340,8 +340,9 @@ struct BiquadState {
 impl BiquadState {
     fn new(hz: f32, sample_rate: u32, high: bool) -> BiquadState {
         let sr = sample_rate as f64;
-        // (At a rate too low for 10 Hz to fit under the top, the top wins instead of a panic.)
-        let f = (hz as f64).clamp(10.0, (0.45 * sr).max(10.0));
+        // (At a rate too low for 10 Hz to sit under the top, the top wins: a filter above
+        // half the rate would be unstable.)
+        let f = (hz as f64).max(10.0).min(0.45 * sr);
         let w = 2.0 * PI * f / sr;
         let (sin, cos) = w.sin_cos();
         let alpha = sin / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
@@ -468,11 +469,13 @@ mod tests {
 
     #[test]
     fn test_filters_at_very_low_rates_do_not_panic() {
-        for sr in [1, 8, 22] {
+        // 13 Hz puts 500 Hz between the old 0.49 cap and Nyquist, where the filter rang
+        // and grew: it must stay bounded, not just finite.
+        for sr in [1, 8, 13, 22] {
             for high in [false, true] {
                 let mut buffer: Vec<f32> = (0..100).map(|i| (i as f32 * 0.3).sin()).collect();
                 biquad(&mut buffer, 500.0, sr, high);
-                assert!(buffer.iter().all(|s| s.is_finite()), "{} Hz", sr);
+                assert!(buffer.iter().all(|s| s.is_finite() && s.abs() < 10.0), "{} Hz", sr);
             }
         }
     }

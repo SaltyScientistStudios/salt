@@ -145,7 +145,7 @@ fn semitones(value: Option<&str>) -> f64 {
 }
 
 /// The first loop stored in a WAV file's `smpl` chunk (start, one past the end), in frames.
-fn wav_loop(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn wav_loop(path: &Path) -> Option<(u64, u64)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = crate::sampler::open_file(path, crate::sampler::MAX_MEDIA_BYTES).ok()?;
     let mut header = [0u8; 12];

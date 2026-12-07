@@ -394,6 +394,22 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
+/// Keep this song, or let the songs change again.
+fn set_keep(wish: &mut Wish, music: &GameMusic, on: bool) {
+    wish.keep = on;
+    if on {
+        // Hold this song: the way to a new style stops here, and so does a song still
+        // being written to follow it (its render thread sees it is no longer next).
+        wish.path.clear();
+        wish.next = None;
+        if let Some(name) = wish.next_name.take() {
+            music.unload_song(&name);
+        }
+    } else {
+        wish.last_song_at = Instant::now();
+    }
+}
+
 /// Whether `song` is the one being written to play next. By its name in the player,
 /// which is new for every song: two briefs can give songs the same title.
 fn is_next(next_name: Option<&str>, song: &Loaded) -> bool {
@@ -600,19 +616,18 @@ fn new_song_at(shared: &Arc<Shared>, brief: Brief, when: When, step: bool) {
             let _ = shared.music.go_to(&format!("{}/{}", next.name, wish.mood), when, 3.0);
         }
         drop(wish);
-        // Unload the old song once the new one plays and its tails have rung out.
-        for _ in 0..300 {
-            std::thread::sleep(Duration::from_secs(1));
+        // Unload the old song once it no longer plays and its tails have rung out. A
+        // newer song taking over first does not end the wait: the old one is no
+        // one's to unload but this thread's, and while paused it may play for a while.
+        loop {
+            while shared.music.status().song.as_deref() == Some(old.name.as_str()) {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            std::thread::sleep(Duration::from_secs(20));
             if shared.music.status().song.as_deref() != Some(old.name.as_str()) {
+                shared.music.unload_song(&old.name);
                 break;
             }
-            if shared.wish().song.name != next.name {
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_secs(20));
-        if shared.music.status().song.as_deref() != Some(old.name.as_str()) {
-            shared.music.unload_song(&old.name);
         }
     });
 }
@@ -749,14 +764,7 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>, port: u16) -> std::io::Result
             Ok(Reply::Done)
         }
         ("POST", "/api/keep") => {
-            let mut wish = shared.wish();
-            wish.keep = get("on").as_deref() != Some("0");
-            if wish.keep {
-                // Hold this song: the way to a new style stops here.
-                wish.path.clear();
-            } else {
-                wish.last_song_at = Instant::now();
-            }
+            set_keep(&mut shared.wish(), &shared.music, get("on").as_deref() != Some("0"));
             Ok(Reply::Done)
         }
         ("POST", "/api/song") => match serde_json::from_slice::<serde_json::Value>(&body) {
@@ -1064,6 +1072,45 @@ mod tests {
         // The first render finishing must not take the place of the second, asked later.
         assert!(!is_next(Some(second.name.as_str()), &first));
         assert!(is_next(Some(second.name.as_str()), &second));
+    }
+
+    #[test]
+    fn keeping_a_song_drops_the_one_being_written_to_follow_it() {
+        let music = GameMusic::new(48_000);
+        let song = compose::compose(&Brief::default(), 7);
+        let (playing, next) = (loaded(1, &song), loaded(2, &song));
+        music.load_song_with(&next.name, DEFAULT_SONG, None, false).unwrap();
+        let now = Instant::now();
+        let mut wish = Wish {
+            mood: "calm".into(),
+            intensity: 1.0,
+            target: 1.0,
+            last_layer_step: now,
+            volume: 0.8,
+            playing_volume: 0.8,
+            playing: true,
+            reason: String::new(),
+            keep: false,
+            resting: None,
+            last_rest_step: now,
+            song: playing,
+            next: Some(next.title.clone()),
+            next_name: Some(next.name.clone()),
+            brief: Brief::default(),
+            brief_notes: Vec::new(),
+            last_song_at: now,
+            songs_made: 2,
+            recent: Vec::new(),
+            path: VecDeque::new(),
+        };
+        set_keep(&mut wish, &music, true);
+        assert!(wish.keep);
+        assert!(wish.next.is_none() && wish.next_name.is_none());
+        assert!(music.song_info(&next.name).is_none(), "the song on the way is unloaded");
+        // Its render finishing now does not switch to it.
+        assert!(!is_next(wish.next_name.as_deref(), &next));
+        set_keep(&mut wish, &music, false);
+        assert!(!wish.keep);
     }
 
     fn from(host: &str, origin: Option<&str>, site: Option<&str>, x_salt: bool) -> Caller {
