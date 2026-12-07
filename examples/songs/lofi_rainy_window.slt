@@ -4,6 +4,8 @@
 // into each turnaround. Drums use accents (X) and ghost notes (o) for feel.
 // Form: intro, A, B, drop (half-time), A with the piano an octave up, B, outro.
 // A: Dm9 | G13 | Cmaj7 | Am7        B: Fmaj7 | Em7 | G7 | A7
+// Mix: under the tune the electric piano drops some mud (eq 300 -3) and fizz (eq high 7000 -3);
+// the bass and snare are compressed, so every note and hit lands with the same weight.
 
 bpm 76
 scale D_dorian
@@ -47,21 +49,21 @@ section intro
 end_section
 
 section a
-  epiano octave 3 volume 0.4 keys_a keys_a2
+  epiano octave 3 volume 0.4 eq 300 -3 eq high 7000 -3 keys_a keys_a2
   keys   octave 5 volume 0.7 mel_a mel_a2
-  pizz   octave 2 volume 1.25 bass_a*2
+  pizz   octave 2 volume 1.25 compress 0.5 bass_a*2
   kick   kick_main kick_main kick_main kick_turn kick_main kick_main kick_main kick_turn
-  snare  snare_a snare_g snare_a snare_g snare_a snare_g snare_a snare_fill
+  snare  compress 0.4 snare_a snare_g snare_a snare_g snare_a snare_g snare_a snare_fill
   hihat  hats*7 hats_open
   open_hat "................"*7 "..............x."
 end_section
 
 section b
-  epiano octave 3 volume 0.4 keys_b*2
+  epiano octave 3 volume 0.4 eq 300 -3 eq high 7000 -3 keys_b*2
   keys   octave 5 volume 0.7 mel_b mel_b2
-  pizz   octave 2 volume 1.25 bass_b*2
+  pizz   octave 2 volume 1.25 compress 0.5 bass_b*2
   kick   kick_main kick_main kick_main kick_turn kick_main kick_main kick_main kick_turn
-  snare  snare_a snare_g snare_a snare_g snare_a snare_g snare_a snare_fill
+  snare  compress 0.4 snare_a snare_g snare_a snare_g snare_a snare_g snare_a snare_fill
   hihat  hats*8
   cowbell "................"*3 "..........o....."*1 "................"*3 "..........o....."
 end_section
@@ -69,17 +71,17 @@ end_section
 section drop
   epiano octave 3 volume 0.6 keys_a
   keys   octave 5 volume 0.55 w_ | h_ q_ eG5 eA5 | hE5 h_ | w_ |
-  pizz   octave 2 volume 1.25 wD2 | wG2 | wC2 | hA2 h_ |
+  pizz   octave 2 volume 1.25 compress 0.5 wD2 | wG2 | wC2 | hA2 h_ |
   kick   "x..............."*4
   rim    "........x......."*4
 end_section
 
 section a_high
-  epiano octave 3 volume 0.4 keys_a2*2
+  epiano octave 3 volume 0.4 eq 300 -3 eq high 7000 -3 keys_a2*2
   keys   octave 6 volume 0.6 mel_a mel_a2
-  pizz   octave 2 volume 1.25 bass_a*2
+  pizz   octave 2 volume 1.25 compress 0.5 bass_a*2
   kick   kick_main kick_main kick_main kick_turn kick_main kick_main kick_main kick_turn
-  snare  snare_a snare_g snare_a snare_g snare_a snare_g snare_a snare_fill
+  snare  compress 0.4 snare_a snare_g snare_a snare_g snare_a snare_g snare_a snare_fill
   hihat  hats*7 hats_open
   open_hat "................"*7 "..............x."
 end_section
@@ -87,7 +89,7 @@ end_section
 section outro
   epiano octave 3 volume 0.55 keys_a
   keys   octave 5 volume 0.6 mel_a
-  pizz   octave 2 volume 1.25 wD2 | wG2 | wC2 | wA2 |
+  pizz   octave 2 volume 1.25 compress 0.5 wD2 | wG2 | wC2 | wA2 |
   shaker "o.x.o.x.o.x.o.x."*3 "o..............."
 end_section
 

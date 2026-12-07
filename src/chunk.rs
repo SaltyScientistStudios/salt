@@ -96,6 +96,10 @@ pub enum OpCode {
     OpHitLine = 0x8c,
     /// `patch name ... end_patch`: a synth sound, its name and lines in one string.
     OpPatch = 0x8d,
+    /// `eq 300 -4`, `eq low 120 3`, `eq high 8000 -2`: an EQ band on the line (shape, Hz, dB).
+    OpEq = 0x8e,
+    /// `compress N`: a compressor on the line.
+    OpCompress = 0x8f,
 }
 
 impl OpCode {
@@ -632,6 +636,14 @@ impl Chunk {
 
     pub fn add_highpass(&mut self, hz: f64, line: u64) -> usize {
         self.op_with_number(OpCode::OpHighPass, hz, line)
+    }
+
+    pub fn add_eq(&mut self, shape: crate::effects::EqShape, hz: f64, db: f64, line: u64) -> usize {
+        self.op_with_numbers(OpCode::OpEq, &[shape.code(), hz, db], line)
+    }
+
+    pub fn add_compress(&mut self, amount: f64, line: u64) -> usize {
+        self.op_with_number(OpCode::OpCompress, amount, line)
     }
 
     pub fn add_delay(&mut self, amount: f64, line: u64) -> usize {
