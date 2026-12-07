@@ -8,6 +8,7 @@ use crate::driver;
 use crate::game::{GameMusic, When};
 use crate::live::LivePlayer;
 use crate::music::{self, Scale, Wave};
+use crate::setup::expand_home;
 use crate::web;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -931,9 +932,17 @@ fn compose_song(args: &Value) -> Result<String, String> {
     let mut unknown = if named.is_none() { format!("No genre in \"{}\", so it is {}. ", words, song.style) } else { String::new() };
     unknown.extend(song.notes.iter().map(|n| format!("{} ", n)));
     if local.any() {
+        let what = local.describe();
+        let what = if what.is_empty() { String::new() } else { format!(" ({})", what) };
+        let linked = crate::setup::soundfont().is_some();
+        let back = match (local.mapped, linked) {
+            (true, true) => "setup_samples action \"map\" with path \"none\" goes back to the linked SoundFont; \"soundfont\" with path \"none\" as well goes back to the shippable set",
+            (true, false) => "setup_samples action \"map\" with path \"none\" writes songs on the shippable set",
+            (false, _) => "setup_samples action \"soundfont\" with path \"none\" writes songs on the shippable set",
+        };
         unknown.push_str(&format!(
-            "It plays on your own SoundFonts ({}): this song stays on this machine, never inside a game (setup_samples action \"map\" or \"soundfont\" with path \"none\" writes songs on the shippable set). ",
-            local.describe()
+            "It plays on your own SoundFonts{}: this song stays on this machine, never inside a game ({}). ",
+            what, back
         ));
     }
     Ok(format!(
@@ -1052,13 +1061,6 @@ fn looks_like_salt(source: &str) -> bool {
         .lines()
         .enumerate()
         .any(|(i, line)| !faulty.contains(&(i + 1)) && line.split_whitespace().next().is_some_and(|word| SALT_WORDS.contains(&word)))
-}
-
-fn expand_home(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => crate::setup::home().join(rest),
-        None => PathBuf::from(path),
-    }
 }
 
 fn absolute(path: &Path) -> PathBuf {

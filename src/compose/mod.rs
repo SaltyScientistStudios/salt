@@ -1036,17 +1036,22 @@ pub struct LocalSounds {
     pub palette: Option<String>,
     /// Instruments (and "drums") the palette plays.
     pub from_palette: Vec<String>,
+    /// Instruments the user pinned to a sound in the map.
+    pub pinned: Vec<String>,
     /// Instruments other fonts of the map play.
     pub from_others: Vec<String>,
+    /// The sounds come from the sound map, not the linked SoundFont.
+    pub mapped: bool,
 }
 
 impl LocalSounds {
     /// Whether any of the song plays on the user's own fonts.
     pub fn any(&self) -> bool {
-        !self.from_palette.is_empty() || !self.from_others.is_empty()
+        !self.from_palette.is_empty() || !self.pinned.is_empty() || !self.from_others.is_empty()
     }
 
-    /// In words: "Archive/KH2 for harp, flute and drums; your other fonts for strings".
+    /// In words: "KH2 for harp and drums; your pinned sounds for flute; your other fonts
+    /// for strings". Empty when none of the song plays on them.
     pub fn describe(&self) -> String {
         let list = |names: &[String]| match names {
             [] => String::new(),
@@ -1054,8 +1059,12 @@ impl LocalSounds {
             [rest @ .., last] => format!("{} and {}", rest.join(", "), last),
         };
         let mut parts = Vec::new();
-        if let (Some(palette), false) = (&self.palette, self.from_palette.is_empty()) {
+        if !self.from_palette.is_empty() {
+            let palette = self.palette.as_deref().unwrap_or("your SoundFont");
             parts.push(format!("{} for {}", palette, list(&self.from_palette)));
+        }
+        if !self.pinned.is_empty() {
+            parts.push(format!("your pinned sounds for {}", list(&self.pinned)));
         }
         if !self.from_others.is_empty() {
             parts.push(format!("your other fonts for {}", list(&self.from_others)));
@@ -1079,14 +1088,20 @@ pub fn source_on_local_sounds(source: &str, seed: u64) -> (String, LocalSounds) 
     if let Some(map) = crate::soundmap::load() {
         let dressed = crate::soundmap::dress(source, &map, seed);
         let palette = dressed.palette.as_deref().map(crate::soundmap::display_name);
-        let sounds = LocalSounds { palette, from_palette: dressed.from_palette, from_others: dressed.from_others };
+        let sounds = LocalSounds {
+            palette,
+            from_palette: dressed.from_palette,
+            pinned: dressed.pinned,
+            from_others: dressed.from_others,
+            mapped: true,
+        };
         return (dressed.source, sounds);
     }
     let Some(font) = crate::setup::soundfont() else { return (source.to_string(), LocalSounds::default()) };
     let Ok(presets) = crate::soundfont::presets(&font) else { return (source.to_string(), LocalSounds::default()) };
     let (source, moved) = fonts::on_soundfont(source, &crate::setup::tilde(&font), &presets);
-    let palette = font.file_stem().map(|s| s.to_string_lossy().into_owned());
-    (source, LocalSounds { palette, from_palette: moved, from_others: Vec::new() })
+    let palette = Some(crate::soundmap::stem(&font));
+    (source, LocalSounds { palette, from_palette: moved, ..LocalSounds::default() })
 }
 
 /// Write a song from a brief; `seed` decides everything the brief leaves open.

@@ -332,10 +332,7 @@ impl VM {
     }
 
     fn resolve_path(&self, path: &str) -> PathBuf {
-        let expanded = match path.strip_prefix("~/") {
-            Some(rest) => crate::setup::home().join(rest),
-            None => PathBuf::from(path),
-        };
+        let expanded = crate::setup::expand_home(path);
         if expanded.is_absolute() {
             return expanded;
         }

@@ -119,10 +119,12 @@ To steer it, edit `sounds.json`:
 
 - `"pins": {"harp": "~/Documents/soundfonts/Harp.sf2#0:0"}` always plays that sound for the harp.
 - `"bans": ["~/Documents/soundfonts/Bad.sf2#0:0", "kingdom_hearts/KH2"]` leaves out a sound, or a
-  whole palette by the name the scan printed.
+  whole palette by the name the scan printed or the shorter one songs show (`KH2`).
 
-`salt-lang setup map` again rescans and keeps your pins and bans. `salt-lang setup map none`
-removes the map. While there is a map, it is used in place of the linked SoundFont.
+`salt-lang setup map` again rescans and keeps your pins and bans; if `sounds.json` no longer reads
+as JSON, it refuses until you fix or remove the file, so they are not lost. `salt-lang setup map
+none` removes the map. While there is a map that reads, it is used in place of the linked SoundFont.
+Fonts whose path holds a `"` are left out: a song cannot name them.
 
 Songs written with your fonts play only on your machine. Never put them inside a game.
 

@@ -94,16 +94,52 @@ pub(crate) fn home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default()
 }
 
-/// `path` with the home folder shown as `~`.
+/// `path` with the home folder shown as `~/`, the rest joined with `/` on every system,
+/// so [`expand_home`] reads it back.
 pub(crate) fn tilde(path: &Path) -> String {
     let home = home();
     match path.strip_prefix(&home) {
-        Ok(rest) if !home.as_os_str().is_empty() => Path::new("~").join(rest).to_string_lossy().into_owned(),
+        Ok(rest) if !home.as_os_str().is_empty() => {
+            let parts: Vec<String> = rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            format!("~/{}", parts.join("/"))
+        }
         _ => path.to_string_lossy().into_owned(),
     }
 }
 
-fn config_path() -> PathBuf {
+/// `path` with a leading `~/` (on Windows also `~\`) taken as the home folder; a `~`
+/// elsewhere is part of a name.
+pub(crate) fn expand_home(path: &str) -> PathBuf {
+    let rest = path.strip_prefix("~/").or_else(|| if cfg!(windows) { path.strip_prefix("~\\") } else { None });
+    match rest {
+        Some(rest) => home().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// Whether a song can name `path` in quotes: no `"` and no line break in it.
+pub(crate) fn nameable(path: &str) -> bool {
+    !path.contains(['"', '\n', '\r'])
+}
+
+/// Write `text` to `path` whole or not at all: into a file beside it, then renamed into place.
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // Each writer its own file: another thread or process may be writing the same one.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), n));
+    let written = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        format!("Cannot write {}: {}", path.display(), e)
+    })
+}
+
+pub(crate) fn config_path() -> PathBuf {
     std::env::var_os("SALT_CONFIG").map(PathBuf::from).unwrap_or_else(|| home().join(".config/salt/config.json"))
 }
 
@@ -309,10 +345,27 @@ pub struct Config {
 }
 
 pub fn config() -> Option<Config> {
-    let text = std::fs::read_to_string(config_path()).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let sources = value["sources"].as_array()?.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let settings = settings_in(&config_path()).ok()??;
+    let sources = settings.get("sources")?.as_array()?.iter().filter_map(|v| v.as_str().map(String::from)).collect();
     Some(Config { sources })
+}
+
+/// The settings in a config file: `None` when there is no file (or it is empty), an error
+/// when it is not a JSON object.
+fn settings_in(path: &Path) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Cannot read {}: {}", path.display(), e)),
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Object(settings)) => Ok(Some(settings)),
+        Ok(_) => Err(format!("{} is not a JSON object", path.display())),
+        Err(e) => Err(format!("{} is not valid JSON ({})", path.display(), e)),
+    }
 }
 
 /// Whether a source is in use: chosen, or (before any setup) installed.
@@ -521,16 +574,19 @@ pub fn status() -> String {
     } else {
         out.push_str("- own: put your own .sfz instruments, SoundFonts (.sf2) or folders of samples named by note (\"Piano C4.wav\"), in ~/Music/Samples or ~/Documents/soundfonts.\n");
     }
-    if let Some(map) = crate::soundmap::load() {
-        out.push_str(&format!(
+    let map_file = crate::soundmap::map_path();
+    let map = crate::soundmap::read_at(&map_file);
+    match &map {
+        Ok(Some(map)) => out.push_str(&format!(
             "- map: composed music plays on your SoundFonts, one palette per song ({}). {} `salt-lang setup map` rescans.\n",
-            tilde(&crate::soundmap::map_path()),
+            tilde(&map_file),
             map.summary().replace('\n', " ").trim_end()
-        ));
-    } else if own.instruments > 0 {
-        out.push_str("- map: `salt-lang setup map` matches all your SoundFonts to the instruments composed music plays (compose_song, salt-lang mood), one palette per song.\n");
+        )),
+        Err(e) => out.push_str(&format!("- map: {}, so composed music does not use it: fix it, or remove it and rescan with `salt-lang setup map`.\n", e)),
+        Ok(None) if own.instruments > 0 => out.push_str("- map: `salt-lang setup map` matches all your SoundFonts to the instruments composed music plays (compose_song, salt-lang mood), one palette per song.\n"),
+        Ok(None) => {}
     }
-    let mapped = crate::soundmap::map_path().is_file();
+    let mapped = matches!(map, Ok(Some(_)));
     match soundfont() {
         Some(font) if mapped => out.push_str(&format!(
             "- soundfont: {} is linked, but the sound map is used in place of it (the scan took its sounds in). `salt-lang setup map none` goes back to the font alone.\n",
@@ -571,30 +627,17 @@ pub fn choose(sources: &[String]) -> Result<String, String> {
 }
 
 /// Set one setting in the config file (or remove it, with `None`), keeping the others.
+/// A config file that does not read is refused, not replaced: it may hold other settings.
 fn save_config(path: &Path, key: &str, value: Option<serde_json::Value>) -> Result<PathBuf, String> {
-    let mut settings = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut settings =
+        settings_in(path).map_err(|e| format!("{}: fix or remove it first, so the settings in it are not lost", e))?.unwrap_or_default();
     match value {
         Some(v) => settings.insert(key.to_string(), v),
         None => settings.remove(key),
     };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
-    }
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(settings)).unwrap();
-    std::fs::write(path, text).map_err(|e| format!("Cannot write {}: {}", path.display(), e))?;
+    write_atomic(path, &text)?;
     Ok(path.to_path_buf())
-}
-
-/// `~/...` with the home folder in place of the `~`.
-fn expand(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => home().join(rest),
-        None => PathBuf::from(path),
-    }
 }
 
 /// The General MIDI SoundFont linked for composed music ([`link_soundfont`]), if it is
@@ -604,9 +647,8 @@ pub fn soundfont() -> Option<PathBuf> {
 }
 
 fn soundfont_in(config: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(config).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let path = expand(value["soundfont"].as_str()?);
+    let settings = settings_in(config).ok()??;
+    let path = expand_home(settings.get("soundfont")?.as_str()?);
     path.is_file().then_some(path)
 }
 
@@ -619,14 +661,14 @@ pub fn link_soundfont(path: &str) -> Result<String, String> {
 
 fn link_soundfont_in(config: &Path, path: &str) -> Result<String, String> {
     let path = path.trim();
-    // The sound map lies beside the config (crate::soundmap::map_path), and wins over a linked font.
-    let mapped = config.with_file_name("sounds.json").is_file();
+    // The sound map lies beside the config, and wins over a linked font when it loads.
+    let mapped = crate::soundmap::load_at(&crate::soundmap::map_beside(config)).is_some();
     if ["", "none", "off"].contains(&path) {
         let file = save_config(config, "soundfont", None)?;
         let now = if mapped { "the sound map" } else { "the shippable set" };
         return Ok(format!("Unlinked ({}): composed music plays on {}.", file.display(), now));
     }
-    let font = expand(path);
+    let font = expand_home(path);
     let font = std::path::absolute(&font).unwrap_or(font);
     let ext = font.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if ext != "sf2" && ext != "sf3" {
@@ -635,8 +677,11 @@ fn link_soundfont_in(config: &Path, path: &str) -> Result<String, String> {
     if !font.is_file() {
         return Err(format!("{} is not here", font.display()));
     }
-    if font.to_string_lossy().contains('"') {
-        return Err(format!("{}: a song cannot name a path with a \" in it; rename the file or its folder", font.display()));
+    if !nameable(&font.to_string_lossy()) {
+        return Err(format!(
+            "{}: a song cannot name a path with a \" or a line break in it; rename the file or its folder",
+            font.display()
+        ));
     }
     let presets = crate::soundfont::presets(&font)?;
     let (found, drums) = crate::compose::fonts::coverage(&presets);
@@ -1070,6 +1115,39 @@ mod tests {
     }
 
     #[test]
+    fn test_a_path_under_home_reads_back() {
+        let home = home();
+        if home.as_os_str().is_empty() {
+            return;
+        }
+        let path = home.join("Documents").join("sound fonts").join("Kit~2").join("Harp.sf2");
+        let shown = tilde(&path);
+        assert_eq!(shown, "~/Documents/sound fonts/Kit~2/Harp.sf2", "the same on every system");
+        assert_eq!(expand_home(&shown), path);
+        assert_eq!(expand_home("/a/~/b.sf2"), PathBuf::from("/a/~/b.sf2"), "only a leading ~ is home");
+        assert_eq!(expand_home(&tilde(&home)), home);
+    }
+
+    #[test]
+    fn test_a_config_that_does_not_read_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("salt_setup_broken_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(&config, r#"{"sources": ["logic"],"#).unwrap();
+        let err = save_config(&config, "soundfont", None).unwrap_err();
+        assert!(err.contains("not valid JSON") && err.contains("fix or remove"), "{}", err);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), r#"{"sources": ["logic"],"#);
+        // A new one is written whole, and nothing is left beside it.
+        let fresh = dir.join("new/config.json");
+        save_config(&fresh, "sources", Some(serde_json::json!(["shippable"]))).unwrap();
+        save_config(&fresh, "soundfont", Some(serde_json::json!("~/a.sf2"))).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&fresh).unwrap()).unwrap();
+        assert_eq!(value["sources"][0], "shippable");
+        assert_eq!(std::fs::read_dir(dir.join("new")).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_a_soundfont_is_linked_beside_the_sources_and_unlinked() {
         let dir = std::env::temp_dir().join(format!("salt_setup_font_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1101,6 +1179,11 @@ mod tests {
         assert!(said.contains("used in place of this font"), "{}", said);
         assert!(link_soundfont_in(&config, "none").unwrap().contains("plays on the sound map"));
         assert_eq!(soundfont_in(&config), None);
+        // A map that does not read is not used, and the messages do not say it is.
+        std::fs::write(dir.join("sounds.json"), "{").unwrap();
+        let said = link_soundfont_in(&config, moved.to_str().unwrap()).unwrap();
+        assert!(!said.contains("used in place of this font"), "{}", said);
+        assert!(link_soundfont_in(&config, "none").unwrap().contains("plays on the shippable set"));
         let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!(value["sources"][0], "shippable");
         let _ = std::fs::remove_dir_all(&dir);

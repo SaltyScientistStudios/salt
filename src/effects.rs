@@ -504,13 +504,17 @@ struct BiquadState {
 }
 
 impl BiquadState {
-    fn new(hz: f32, sample_rate: u32, high: bool) -> BiquadState {
+    /// The sine and cosine of `hz` as an angle per sample (10 Hz up to 45% of the rate).
+    fn angle(hz: f32, sample_rate: u32) -> (f64, f64) {
         let sr = sample_rate as f64;
         // (At a rate too low for 10 Hz to sit under the top, the top wins: a filter above
         // half the rate would be unstable.)
         let f = (hz as f64).max(10.0).min(0.45 * sr);
-        let w = 2.0 * PI * f / sr;
-        let (sin, cos) = w.sin_cos();
+        (2.0 * PI * f / sr).sin_cos()
+    }
+
+    fn new(hz: f32, sample_rate: u32, high: bool) -> BiquadState {
+        let (sin, cos) = BiquadState::angle(hz, sample_rate);
         let alpha = sin / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
         let (b0, b1) = if high { ((1.0 + cos) / 2.0, -(1.0 + cos)) } else { ((1.0 - cos) / 2.0, 1.0 - cos) };
         BiquadState::cookbook([b0, b1, b0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha])
@@ -519,10 +523,7 @@ impl BiquadState {
     /// An EQ band (the RBJ cookbook's peaking filter with Q 1, and its shelves with
     /// slope 1): `db` louder or softer around, below or above `hz`.
     fn band(shape: EqShape, hz: f32, db: f32, sample_rate: u32) -> BiquadState {
-        let sr = sample_rate as f64;
-        let f = (hz as f64).max(10.0).min(0.45 * sr);
-        let w = 2.0 * PI * f / sr;
-        let (sin, cos) = w.sin_cos();
+        let (sin, cos) = BiquadState::angle(hz, sample_rate);
         let a = 10f64.powf(db.clamp(-24.0, 24.0) as f64 / 40.0);
         match shape {
             EqShape::Bell => {

@@ -155,6 +155,11 @@ struct Voice {
     skip: usize,
     /// A line with effects (one long sound, faded out when the song jumps).
     line: bool,
+    /// Frames it fades in over (a line joined partway through).
+    fade_in: usize,
+    /// A line of the version played before an edit: it plays on until this version's
+    /// line on its track has joined, then fades as that one fades in.
+    waiting: bool,
 }
 
 impl Voice {
@@ -488,13 +493,9 @@ impl Performance {
             last_kick: None,
             reverb,
             reverb_kind: (reverb_amount.to_bits(), engine.room.as_ref().map(|r| r.name.clone())),
-            tail: [
-                4.0,
-                if reverb_amount > 0.0 { crate::reverb::tail_for(reverb_amount, engine.room.as_deref()) } else { 0.0 },
-                routing.echo_beat.map_or(0.0, Echo::tail_seconds),
-            ]
-            .into_iter()
-            .fold(0.0, f64::max),
+            tail: 4f64
+                .max(if reverb_amount > 0.0 { crate::reverb::tail_for(reverb_amount, engine.room.as_deref()) } else { 0.0 })
+                .max(routing.echo_beat.map_or(0.0, Echo::tail_seconds)),
             routing,
             echo: routing.echo_beat.map(|beat| Echo::new(beat, sample_rate)),
             track_gain: vec![vec![1.0; BLOCK]; count],
@@ -630,6 +631,7 @@ impl Performance {
         let unlimited = |budget: usize| if all { usize::MAX } else { budget };
         self.prepare_notes(unlimited(PREPARE_FRAMES));
         self.prepare_lines(unlimited(LINE_NOTE_FRAMES), unlimited(LINE_CHAIN_FRAMES));
+        self.release_waiting();
     }
 
     /// The event after `at` (index, pass), and where it sounds; None past the end of a song
@@ -711,6 +713,11 @@ impl Performance {
                 Some(job) => job,
                 None if !self.joining.is_empty() => {
                     let (index, pass) = self.joining.remove(0);
+                    // Rendered ahead already (a new version prepares its opening): joined now.
+                    if let Some((_, audio)) = self.prepared.get(&index).filter(|(g, _)| *g == self.generation) {
+                        self.join_line(index, pass, audio.clone());
+                        continue;
+                    }
                     LineJob { join: Some(pass), ..LineJob::new(index, self.generation) }
                 }
                 None => {
@@ -753,18 +760,66 @@ impl Performance {
             return;
         }
         let (track, sends) = (self.events[index].track, self.events[index].sends);
-        self.voices.push(Voice { data, start: self.frame, left, right, track, drums: false, sends, skip, line: true });
+        let fade_in = (LINE_FADE_SECONDS * self.sample_rate as f64) as usize;
+        self.voices.push(Voice {
+            data,
+            start: self.frame,
+            left,
+            right,
+            track,
+            drums: false,
+            sends,
+            skip,
+            line: true,
+            fade_in,
+            waiting: false,
+        });
     }
 
     /// Fade out the lines with effects that are playing (the song jumps away from them).
     fn fade_lines(&mut self) {
+        self.fade_voices(|_| true);
+    }
+
+    /// Fade out the lines with effects that `chosen` picks.
+    fn fade_voices(&mut self, chosen: impl Fn(&Voice) -> bool) {
         let fade = (LINE_FADE_SECONDS * self.sample_rate as f64) as usize;
-        for voice in self.voices.iter_mut().filter(|v| v.line) {
-            let from = (self.frame.saturating_sub(voice.start) as usize + voice.skip).min(voice.data.len());
-            let tail = &voice.data[from..(from + fade).min(voice.data.len())];
-            let faded: Vec<f32> = tail.iter().enumerate().map(|(i, s)| s * (1.0 - i as f32 / fade as f32)).collect();
-            *voice = Voice { data: Arc::new(faded), start: self.frame.max(voice.start), skip: 0, line: false, ..*voice };
+        for voice in self.voices.iter_mut().filter(|v| v.line && chosen(v)) {
+            let from = self.frame.saturating_sub(voice.start) as usize;
+            let tail = &voice.data[(from + voice.skip).min(voice.data.len())..(from + voice.skip + fade).min(voice.data.len())];
+            let faded: Vec<f32> = tail
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let into = if from + i < voice.fade_in { (from + i) as f32 / voice.fade_in as f32 } else { 1.0 };
+                    s * into * (1.0 - i as f32 / fade as f32)
+                })
+                .collect();
+            *voice = Voice {
+                data: Arc::new(faded),
+                start: self.frame.max(voice.start),
+                skip: 0,
+                line: false,
+                fade_in: 0,
+                waiting: false,
+                ..*voice
+            };
         }
+    }
+
+    /// Fade the old version's lines whose track has no line of this version left to join.
+    fn release_waiting(&mut self) {
+        if !self.voices.iter().any(|v| v.waiting) {
+            return;
+        }
+        let joining: Vec<usize> = self
+            .joining
+            .iter()
+            .map(|&(index, _)| index)
+            .chain(self.line_job.as_ref().filter(|job| job.join.is_some()).map(|job| job.index))
+            .map(|index| self.events[index].track)
+            .collect();
+        self.fade_voices(|v| v.waiting && !joining.contains(&v.track));
     }
 
     /// The lines with effects sounding at `seconds` (in this pass) that start before it: they
@@ -878,7 +933,9 @@ impl Performance {
             let (hall, echo) = if voice.drums { (&mut *drums_hall, &mut *drums_echo) } else { (&mut *music_hall, &mut *music_echo) };
             let mid = 0.5 * (voice.left + voice.right);
             for f in from..until {
-                let s = voice.data[(f - voice.start) as usize + voice.skip];
+                let k = (f - voice.start) as usize;
+                let s = voice.data[k + voice.skip];
+                let s = if k < voice.fade_in { s * k as f32 / voice.fade_in as f32 } else { s };
                 let i = (f - start) as usize;
                 let g = gains.map_or(1.0, |g| g[i]);
                 l[i] += s * voice.left * g;
@@ -1022,6 +1079,8 @@ impl Performance {
                     sends,
                     skip: 0,
                     line: false,
+                    fade_in: 0,
+                    waiting: false,
                 });
                 continue;
             }
@@ -1042,7 +1101,7 @@ impl Performance {
                 Event::Line { left, right, .. } => (*left, *right, true),
                 Event::Hit { .. } | Event::Kick => unreachable!(),
             };
-            self.voices.push(Voice { data, start, left, right, track, drums: false, sends, skip: 0, line });
+            self.voices.push(Voice { data, start, left, right, track, drums: false, sends, skip: 0, line, fade_in: 0, waiting: false });
         }
     }
 
@@ -1154,9 +1213,13 @@ impl Performance {
         }
         self.finished = false;
         // A line with effects is one sound for its whole section: the old version's would
-        // play on to its end. Fade it, and join this version's partway, as a jump does.
-        self.fade_lines();
+        // play on to its end. This version's joins partway, as after a jump; the old one
+        // plays on until then (no gap while it is prepared), and fades as it comes in.
+        for voice in self.voices.iter_mut().filter(|v| v.line) {
+            voice.waiting = true;
+        }
         self.join_lines_at(position);
+        self.release_waiting();
     }
 }
 
@@ -2076,6 +2139,64 @@ mod tests {
         let rises = heard.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f64;
         let hz = rises * rate as f64 / heard.len() as f64;
         assert!((hz - 523.25).abs() < 15.0, "the edited line plays C5 (523 Hz), heard {:.0} Hz", hz);
+    }
+
+    /// Swap `first` for `second` at a bar line 5 s in (in the key `transpose` semitones up),
+    /// and return the level of each 20 ms from the swap to 2 s after it, with that of
+    /// `first` played on without a swap.
+    fn levels_across_a_swap(first: &str, second: &str, transpose: i32) -> Vec<(f64, f64)> {
+        let rate = 22_050;
+        let (first, second) = (compile(first), compile(second));
+        let levels = Levels::measure(&first, rate, true);
+        let mut playing = Performance::new(&first, rate, levels, true);
+        let mut straight = Performance::new(&first, rate, levels, true);
+        playing.set_transpose(transpose);
+        straight.set_transpose(transpose);
+        let mut heard = perform(&mut playing, rate as usize * 5).0;
+        let bar = playing.next_bar(playing.frame as f64);
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        while bar >= (playing.frame + BLOCK as u64) as f64 {
+            playing.next_block(&mut l, &mut r);
+            heard.extend_from_slice(&l);
+        }
+        let swap = heard.len() + (bar - playing.frame as f64) as usize;
+        let mut next = Performance::new(&second, rate, levels, true);
+        next.take_over(playing, bar);
+        heard.extend(perform(&mut next, rate as usize * 3).0);
+        assert!(next.voices.iter().all(|v| !v.waiting), "the old version's lines have faded out");
+        let unswapped = perform(&mut straight, heard.len()).0;
+        let rms = |x: &[f32]| (x.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+        let window = rate as usize / 50;
+        let span = swap..swap + rate as usize * 2;
+        heard[span.clone()].chunks(window).map(rms).zip(unswapped[span].chunks(window).map(rms)).collect()
+    }
+
+    #[test]
+    fn test_an_edit_leaves_no_gap_in_the_lines_with_effects() {
+        // Six lines, each in a chain (the song-wide compressor), over eight bars.
+        let song = |sine: &str| {
+            let bars = |n: &str| format!("w{} | ", n).repeat(8);
+            format!(
+                "@salt 1\ntempo 120\ncompress 0.4\nsection a\n  sine {}\n  square octave 3 {b}\n  saw octave 3 {b}\n  piano {b}\n  strings {b}\n  pad {b}\nend\n",
+                bars(sine),
+                b = bars("1")
+            )
+        };
+        // Unchanged, one line changed, and one changed in another key (rendered again as it plays).
+        for (second, transpose) in [(song("1"), 0), (song("3"), 0), (song("3"), 2)] {
+            let heard = levels_across_a_swap(&song("1"), &second, transpose);
+            for (k, (swapped, straight)) in heard.into_iter().enumerate() {
+                assert!(straight > 0.01, "the song plays");
+                assert!(
+                    swapped > 0.5 * straight,
+                    "{} ms after the swap (transpose {}): {:.4} against {:.4}",
+                    20 * k,
+                    transpose,
+                    swapped,
+                    straight
+                );
+            }
+        }
     }
 
     #[test]
