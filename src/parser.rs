@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 /// Statement words that are not reserved by the scanner but mean something
 /// at the start of a line.
 /// Settings an instrument's declaration may carry.
-const INSTRUMENT_SETTINGS: [&str; 16] = [
+const INSTRUMENT_SETTINGS: &[&str] = &[
     "octave",
     "volume",
     "attack",
@@ -27,13 +27,13 @@ const INSTRUMENT_SETTINGS: [&str; 16] = [
 ];
 
 /// Settings an instrument line may carry after the instrument (`piano reverb 0.4 ...`).
-const LINE_SETTINGS: [&str; 16] = INSTRUMENT_SETTINGS;
+const LINE_SETTINGS: &[&str] = INSTRUMENT_SETTINGS;
 
 /// Settings a drum line may carry (`snare volume 0.8 crush 0.3 reverb 0.5 "..."`).
-const DRUM_LINE_SETTINGS: [&str; 12] =
-    ["layer", "volume", "pan", "drive", "crush", "snes", "lowpass", "highpass", "eq", "compress", "reverb", "delay"];
+const DRUM_LINE_SETTINGS: &[&str] =
+    &["layer", "volume", "pan", "drive", "crush", "snes", "lowpass", "highpass", "eq", "compress", "reverb", "delay"];
 
-const CONTEXTUAL_KEYWORDS: [&str; 21] = [
+const CONTEXTUAL_KEYWORDS: &[&str] = &[
     "octave",
     "wave",
     "volume",
@@ -2512,8 +2512,7 @@ impl<'a> Parser<'a> {
             "section" => self.parse_section_declaration(chunk),
             "end_section" => self.parse_end_section(chunk),
             "play" => self.parse_play_section(chunk),
-            "octave" | "volume" | "wave" | "swing" | "reverb" | "attack" | "release" | "humanize" | "layer" | "drive" | "pan" | "room"
-            | "crush" | "lowpass" | "highpass" | "eq" | "compress" | "delay" => {
+            k if CONTEXTUAL_KEYWORDS.contains(&k) => {
                 let errors_before = self.error_reporter.count();
                 self.parse_voice_setting(chunk, keyword);
                 if self.error_reporter.count() > errors_before {
