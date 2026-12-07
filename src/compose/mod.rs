@@ -15,6 +15,7 @@
 //! with a built-in fallback, and salt's own synth patches, so it always compiles and plays.
 //! The tunes are new in every song; nothing is taken from existing music.
 
+pub mod fonts;
 pub mod genres;
 pub mod words;
 
@@ -1026,6 +1027,17 @@ fn make_voice(rng: &mut Rng, g: &'static Genre, brief: &Brief, energy: f64, brig
         fx_bass: chain(fx.bass, rng),
         fx_hat: chain(fx.hat, rng),
     }
+}
+
+/// The song with its instruments on the SoundFont linked in setup (`salt-lang setup
+/// soundfont`), where the font has them; and the instruments that moved. A song that
+/// uses it plays only on this machine: never put it inside a game.
+pub fn on_linked_soundfont(mut song: Song) -> (Song, Vec<String>) {
+    let Some(font) = crate::setup::soundfont() else { return (song, Vec::new()) };
+    let Ok(presets) = crate::soundfont::presets(&font) else { return (song, Vec::new()) };
+    let (source, moved) = fonts::on_soundfont(&song.source, &crate::setup::tilde(&font), &presets);
+    song.source = source;
+    (song, moved)
 }
 
 /// Write a song from a brief; `seed` decides everything the brief leaves open.

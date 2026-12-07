@@ -228,6 +228,68 @@ test('the row above the prompt shows the song and pauses it', async ($, on) => {
   await band.unmount()
 })
 
+test('the row shows why the music sounds as it does only when Why? is pressed', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+
+  const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false } } as never)
+  expect(await band.find({ type: 'Text', text: /^Mood:/ })).toBeUndefined()
+  await band.press({ key: 'band-why' })
+  await tick()
+  expect((await band.find({ type: 'Text', text: /^Mood:/ }))?.text).toBe('Mood: focus · intensity 1 of 3')
+  expect(await band.find({ type: 'Text', text: /^Why:/ })).toBeDefined()
+  await band.press({ key: 'band-why' })
+  await tick()
+  expect(await band.find({ type: 'Text', text: /^Mood:/ })).toBeUndefined()
+  await band.unmount()
+})
+
+test('the taste box in the pane changes the music without a message', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // Blank text changes nothing.
+  await $.ui.input({ plugin: 'salt-music', key: 'taste', text: '   ' })
+  await tick()
+  expect(store.get('style')).toBeUndefined()
+  await $.ui.input({ plugin: 'salt-music', key: 'taste', text: 'cool jazz' })
+  await tick()
+  expect(store.get('style')).toBe('cool jazz')
+  expect(player.heard.some(r => r.startsWith('/api/song?force=1'))).toBe(true)
+  await ui.unmount()
+})
+
+test('the pane says what the songs play on, and /music sounds gives the steps', async ($, on) => {
+  const player = fakePlayer()
+  const store = new Map<string, unknown>([['enabled', true]])
+  engine(on, player, store)
+  Object.assign(player.state, {
+    sounds: { on: 'the shippable set (MuseScore_General)', tip: 'your own General MIDI SoundFont can voice them: salt-lang setup soundfont <file.sf2>' },
+  })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await tick()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^The songs play on/ }))?.text).toBe('The songs play on the shippable set (MuseScore_General).')
+  expect((await ui.find({ type: 'Text', text: /^Better:/ }))?.text).toContain('salt-lang setup soundfont')
+  await ui.unmount()
+
+  const said = await $.command.run({ command: 'music', args: 'sounds' } as never)
+  const text = JSON.stringify(said)
+  expect(text).toContain('salt-lang setup download shippable')
+  expect(text).toContain('/music soundfont')
+})
+
 test('the row says what happened to the tests in words that read right', async ($, on) => {
   const player = fakePlayer()
   const store = new Map<string, unknown>([['enabled', true]])
@@ -664,7 +726,9 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await tick()
     const band = await $.ui.mount({ plugin: 'salt-music', component: 'AbovePrompt', surface, props: { hasSurvey: false } } as never)
     const pane = await $.ui.mount({ ...PANE, surface } as never)
-    // The band's stats come first, hidden until the pointer is over the row.
+    // The band's stats come first, once Why? is pressed.
+    await band.press({ key: 'band-why' })
+    await tick()
     const bandLine = async (i: number) => (await band.findAll({ type: 'Text' }))[i]?.text
     const paneLine = async (start: RegExp) => (await pane.find({ type: 'Text', text: start }))?.text
 

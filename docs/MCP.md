@@ -79,7 +79,7 @@ for testing the server or for agents that cannot load MCP servers.
 | --- | --- |
 | `salt_reference` | The language reference, with advice on writing songs that sound good. Read it first. |
 | `song_examples` | Complete example songs to use as templates: game themes (adventure, village, battle) and genres (lofi, rock, orchestral, chiptune, trap, funk, jazz). |
-| `setup_samples` | Which sample libraries are on this machine and in use; choose them, or download the free ones (it asks the user first). |
+| `setup_samples` | Which sample libraries are on this machine and in use; choose them, download the free ones, or link the user's own General MIDI SoundFont for composed music (it asks the user first). See [SOUNDS.md](SOUNDS.md). |
 | `instrument_catalog` | Recommended sampled instruments that are installed, grouped by role, with measured tuning, a declaration to copy, and `[ships]` on those whose license lets them go inside a game. |
 | `find_instruments` | Every sampled instrument on this machine (Logic `.exs`, `.sfz`, SoundFont presets), filtered by a query. |
 | `plan_song` | Turn the user's description of a song into a brief: their words, what they asked for (tempo, key, form, climax, lead, parts, length, game or track) and what the agent chose, for the top of the song. Also what salt read from the words: a matching example, and the composer's genres part by part. |

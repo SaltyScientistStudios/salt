@@ -19,14 +19,22 @@ machine. A fun extra: it is off until you start it, and one button turns it off 
   with `salt-lang mood ~/Music/salt/<song>.slt`, or open it in any salt editor.
 - `/music keep`: hold this song; `/music vary`: new songs again.
 - `/music pause`, `/music play`, `/music louder`, `/music softer`, `/music volume 40`.
+- `/music sounds`: what the songs play on, and the steps to make them sound better.
+- `/music soundfont ~/Documents/soundfonts/MyGM.sf2`: play the songs on a General MIDI SoundFont
+  of yours, for every instrument it has (salt 1.5.4 or later). `/music soundfont none` undoes it.
+  Songs on your font stay on your machine.
 - `/music off` (or **Turn off salt music** in the pane): music stops, the row above the prompt
   goes and nothing more is sent anywhere. `/music` turns it on again.
 
-A row above the prompt shows the song and what Claude is doing, with **Pause**, **Next**, **Save**
-and **✕** (turn it off). Hover over it for the details, which the pane always shows: what Claude
-is doing (edits so far, failed test runs in a row), the mood and its intensity, why the music
-sounds that way ("tense while the tests run, tenser for each failed run"), and why this song was
-picked.
+A row above the prompt shows the song and what Claude is doing, with **Pause**, **Why?**,
+**Next**, **Save** and **✕** (turn it off). **Why?** shows the details, which the pane always
+shows: what Claude is doing (edits so far, failed test runs in a row), the mood and its intensity,
+why the music sounds that way ("tense while the tests run, tenser for each failed run"), and why
+this song was picked.
+
+In the pane, type the kind of music you like into **Your taste** and press Enter: it changes the
+music without a message to Claude. **Sounds** says what the songs play on and the next step to a
+better sound.
 
 `/music` works while Claude works: it takes effect at once, and Claude carries on.
 
@@ -80,9 +88,11 @@ While something is broken the music stays tense, through reading and editing too
 kind of work succeeds again.
 
 Moods change at the end of a section and parts fade in and out, so it moves slowly but surely.
-Sounds: salt's shippable set only: its own synthesizer (supersaws, analog and glass pads, plucks,
+Sounds: salt's shippable set: its own synthesizer (supersaws, analog and glass pads, plucks,
 bells, a Moog-style bass, saw leads) and FreePats and MuseScore_General samples where you have
-them, with salt's built-in sounds where you do not. Every part plays through an effect chain that
+them, with salt's built-in sounds where you do not. A SoundFont you link with `/music soundfont`
+plays every instrument it has. The setup guide, from downloading the shippable set to using your
+own libraries, is [docs/SOUNDS.md](https://github.com/SaltyScientistStudios/salt/blob/main/docs/SOUNDS.md). Every part plays through an effect chain that
 fits the style: dusty filters and a bit crusher in lofi, echoes on leads, an amp on rock guitars.
 
 Song briefs: at most every five minutes, and when you talk about music, the mod asks a small
@@ -94,8 +104,9 @@ toward the session's cost. Without an answer the player varies the last song by 
 
 In Claude Code, in a terminal or the Code tab of the Claude desktop app:
 
-1. salt 1.4 or later (it adds `salt-lang mood`): `cargo install salt-lang`. Optional, for the sampled
-   instruments: `salt-lang setup download shippable` (140 MB).
+1. salt 1.4 or later (it adds `salt-lang mood`): `cargo install salt-lang`. Then, for real
+   instruments instead of synthesized ones: `salt-lang setup download shippable` (140 MB). It is
+   optional, but it makes the biggest difference to how the music sounds.
 2. `/plugin install salt-music --marketplace SaltyScientistStudios/salt`, then `/reload-plugins`
    (or start a new session).
 3. `/music`.

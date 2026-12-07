@@ -77,6 +77,7 @@ const doing = atom({ plugin: 'salt-music', key: 'doing' } as const, '', { shape:
 const stats = atom({ plugin: 'salt-music', key: 'stats' } as const, {
   edits: 0, failures: 0, trouble: '', picked: '', leading: true, others: 0,
 } as Stats, { shape: 'stats-1' })
+const whyOpen = atom({ plugin: 'salt-music', key: 'why' } as const, false, { shape: 'why-1' })
 
 // What this session last asked for, so a burst of tool calls sends one request.
 let sent = { mood: '', intensity: -1 }
@@ -211,6 +212,7 @@ function asState(text: string): PlayerState | undefined {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined
   const o = v as Record<string, unknown>
   const song = o.song as Record<string, unknown> | null | undefined
+  const sounds = o.sounds as Record<string, unknown> | null | undefined
   // salt 1.4 and 1.5 answer without the marker: known by their version and moods.
   const older = o.player === undefined && typeof o.version === 'string' && /^1\.[45]\.\d+$/.test(o.version) && Array.isArray(o.moods)
   if ((o.player !== MARKER && !older) || !song || typeof song !== 'object' || typeof song.title !== 'string') return undefined
@@ -232,6 +234,9 @@ function asState(text: string): PlayerState | undefined {
     next: typeof o.next === 'string' ? o.next : null,
     style: str(o.style),
     version: str(o.version, '?').slice(0, 40),
+    ...(sounds && typeof sounds === 'object' && typeof sounds.on === 'string'
+      ? { sounds: { on: sounds.on.slice(0, 200), tip: str(sounds.tip).slice(0, 200) } }
+      : {}),
   }
 }
 
@@ -524,6 +529,48 @@ async function setTaste($: Api, words: string) {
   }
 }
 
+/** The steps to a better sound, with what the songs play on now. */
+async function soundsHelp($: Api): Promise<string> {
+  const s = await read($, player)
+  return [
+    `salt music: the songs play on ${s?.sounds?.on ?? 'whatever salt-lang setup has chosen'}.`,
+    'To make them sound better:',
+    '1. See what is on this machine: salt-lang setup',
+    '2. Get the shippable set, real instruments and drum kits (140 MB): salt-lang setup download shippable',
+    '3. Use your own libraries too (Logic, GarageBand, your SoundFonts and SFZ files in ~/Documents/soundfonts or ~/Music/Samples): salt-lang setup use shippable,logic,own',
+    '4. Voice the songs with a General MIDI SoundFont of yours: /music soundfont /path/to/font.sf2 (/music soundfont none undoes it). It takes the instruments the font has; the rest stay as they were.',
+    'New songs use the change. The full guide: docs/SOUNDS.md in the salt repository.',
+  ].join('\n')
+}
+
+/** Links a General MIDI SoundFont for the songs, or unlinks it with "none", through salt-lang setup. */
+async function linkSoundfont($: Api, path: string): Promise<string> {
+  const font = path.trim().replace(/^(["'])(.*)\1$/, '$2')
+  if (!font) return 'salt music: name the SoundFont, like /music soundfont ~/Documents/soundfonts/MyGM.sf2 (or none to unlink it).'
+  const stored = await $.store.get('salt')
+  const own = typeof stored === 'string' && saltPath(stored) ? stored : undefined
+  // $1 is the font, the rest are salt-lang candidates; the first that knows `setup soundfont` answers.
+  const script = [
+    'font="$1"; shift',
+    'case "$font" in "~/"*) font="$HOME/${font#\~/}" ;; esac',
+    'for b in "$@" "$HOME/.cargo/bin/salt-lang" /opt/homebrew/bin/salt-lang /usr/local/bin/salt-lang; do',
+    '  [ -n "$b" ] || continue',
+    '  command -v "$b" >/dev/null 2>&1 || continue',
+    '  "$b" --help 2>&1 | grep -q "setup soundfont" || continue',
+    '  exec "$b" setup soundfont "$font"',
+    'done',
+    'exit 3',
+  ].join('\n')
+  try {
+    const r = await $.process.run(['/bin/sh', '-c', script, 'sh', font, ...(own ? [own] : []), 'salt-lang'], { timeoutMs: 30_000 })
+    if (r.exitCode === 3) return 'salt music: linking a SoundFont needs salt 1.5.4 or later (cargo install salt-lang).'
+    const said = (r.exitCode === 0 ? r.stdout : r.stderr || r.stdout).trim()
+    return `salt music: ${said}${r.exitCode === 0 ? '\nThe next song uses it: /music next to hear one now.' : ''}`
+  } catch (error) {
+    return `salt music: could not run salt-lang: ${String(error)}`
+  }
+}
+
 /** Switches the feature off: the music stops, the band goes, the hooks go quiet. */
 async function turnOff($: Api) {
   await $.store.set('enabled', false)
@@ -671,7 +718,7 @@ export const register: Register = on => {
       name: 'music',
       // Runs at once, mid-turn too: waiting for the turn to end would end it, and Claude would stop.
       immediate: true,
-      description: 'Background music by salt that follows Claude: /music [lofi and chill | jazz | pause | next | save | keep | off]',
+      description: 'Background music by salt that follows Claude: /music [lofi and chill | jazz | pause | next | save | keep | sounds | off]',
     })
     await $.tool.register({
       name: 'salt_music',
@@ -680,17 +727,18 @@ export const register: Register = on => {
         'Background music by salt that follows what Claude is doing. Use it when the person asks for music ' +
         '("start a jazz song while we work", "something chill", "skip this song", "save this song", "stop the music"). ' +
         'action: play (style optional: their words, e.g. "lofi and chill"), pause, next (a different kind of song), ' +
-        'save (writes the playing song as a .slt file), keep (hold this song), vary (new songs again), off (turn the feature off).',
+        'save (writes the playing song as a .slt file), keep (hold this song), vary (new songs again), off (turn the feature off), ' +
+        'sounds (what the songs play on, and the setup steps to make them sound better: show these to the person, who runs them).',
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['play', 'pause', 'next', 'save', 'keep', 'vary', 'off'] },
+          action: { type: 'string', enum: ['play', 'pause', 'next', 'save', 'keep', 'vary', 'off', 'sounds'] },
           style: { type: 'string', description: 'the kind of music in their words, for play' },
         },
         required: ['action'],
       },
-      searchHint: 'background music song play jazz lofi chill pause skip',
-      whenToUse: 'The person asks to play, change, skip, save or stop background music.',
+      searchHint: 'background music song play jazz lofi chill pause skip sounds soundfont samples',
+      whenToUse: 'The person asks to play, change, skip, save or stop background music, or how to make it sound better.',
     })
     // Keep the pane current and the player alive while this session runs.
     $.clock.every(POLL_MS, () => {
@@ -774,6 +822,10 @@ export const register: Register = on => {
         await volume($, value / (value > 2 ? 100 : 1))
         break
       }
+      case 'sounds':
+        return { text: await soundsHelp($) }
+      case 'soundfont':
+        return { text: await linkSoundfont($, arg) }
       case 'salt':
         if (arg && !saltPath(arg)) {
           return {
@@ -821,6 +873,9 @@ export const register: Register = on => {
         case 'off':
           await turnOff($)
           message = 'salt music is off.'
+          break
+        case 'sounds':
+          message = await soundsHelp($)
           break
       }
     } catch (error) {
@@ -998,20 +1053,20 @@ export const register: Register = on => {
       ? `♪ ${title} · ${s.resting ? (what === 'error' || what === 'stopped' ? activity(what) : 'winding down') : what ? activity(what) : s.song?.style ?? ''}`
       : `♪ ${title} · paused`
 
-    // The stats show while the pointer is over the row.
-    const lines = statLines(s, what, await read($, stats))
+    // Why the music sounds as it does, shown only when asked for with Why?.
+    const open = await read($, whyOpen)
+    const lines = open ? statLines(s, what, await read($, stats)) : []
     return (
       <Box key="band" flexDirection="column">
-        <Box flexDirection="column" display="none" hover={{ display: 'flex' }}>
-          {lines.map((text, i) => (
-            <Text key={`band-stat-${i}`} dimColor>
-              {text}
-            </Text>
-          ))}
-        </Box>
+        {lines.map((text, i) => (
+          <Text key={`band-stat-${i}`} dimColor>
+            {text}
+          </Text>
+        ))}
         <Box flexDirection="row" gap={1} alignItems="center">
           <Text dimColor>{line}</Text>
           <Button key="band-toggle" label={s.playing ? 'Pause' : 'Play'} onPress={() => (s.playing ? pause($) : play($))} />
+          <Button key="band-why" label={open ? 'Hide' : 'Why?'} dimColor onPress={() => update($, whyOpen, v => !v)} />
           <Button key="band-next" label="Next" dimColor onPress={() => nextSong($)} />
           <Button key="band-save" label={s.saved ? 'Saved ↗' : 'Save'} dimColor onPress={() => (s.saved ? reveal($, s.saved) : save($))} />
           <Button key="band-off" label="✕" dimColor onPress={() => turnOff($)} />
@@ -1023,7 +1078,7 @@ export const register: Register = on => {
   // ---- the pane ----
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const { Box, Text, Button, Input } = $.ui.resolve(e)
     const s = await read($, player)
     const l = await read($, link)
     const what = await read($, doing)
@@ -1089,9 +1144,26 @@ export const register: Register = on => {
             ) : null}
           </Box>
         ) : null}
-        <Text dimColor>
-          {taste ? `Your taste: ${taste}. /music <words> changes it.` : 'Say what you like: /music lofi and chill, /music bossa nova verses with a rock chorus.'}
-        </Text>
+        <Box flexDirection="column">
+          <Text bold>Your taste</Text>
+          <Input
+            key="taste"
+            placeholder={taste || 'lofi and chill, jazz, bossa nova verses with a rock chorus...'}
+            submitLabel="play"
+            onSubmit={value => {
+              const words = value.trim()
+              if (words) void setTaste($, words)
+            }}
+          />
+          <Text dimColor>{taste ? `Now: ${taste}. Type new words and press Enter.` : 'Type the kind of music you like and press Enter.'}</Text>
+        </Box>
+
+        <Box flexDirection="column">
+          <Text bold>Sounds</Text>
+          <Text dimColor>{s.sounds ? `The songs play on ${s.sounds.on}.` : 'salt 1.5.4 and later say here what the songs play on.'}</Text>
+          {s.sounds?.tip ? <Text dimColor>{`Better: ${s.sounds.tip}.`}</Text> : null}
+          <Text dimColor>/music sounds shows the setup steps.</Text>
+        </Box>
 
         <Box flexDirection="row" gap={1}>
           <Button key="off" dimColor onPress={() => turnOff($)}>

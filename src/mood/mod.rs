@@ -191,7 +191,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--print") {
         // Write one song and show it, to read, keep or edit.
         let seed = option(args, "--seed").and_then(|s| s.parse::<u64>().ok()).unwrap_or_else(seed);
-        print!("{}", compose::compose(&Brief { style, ..Brief::default() }, seed).source);
+        print!("{}", compose::on_linked_soundfont(compose::compose(&Brief { style, ..Brief::default() }, seed)).0.source);
         return 0;
     }
 
@@ -230,7 +230,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         },
         (None, Some(_)) => {
-            let song = compose::compose(&brief, seed());
+            let song = compose::on_linked_soundfont(compose::compose(&brief, seed())).0;
             (song.source.clone(), None, loaded(1, &song))
         }
         (None, None) => (
@@ -392,6 +392,26 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// What the songs play on (`on`), and the next step to a better sound (`tip`, or empty).
+fn sounds() -> serde_json::Value {
+    let shippable = salt::setup::samples_root().join("shippable/MuseScore_General/MuseScore_General.sf3");
+    let (on, tip) = if !salt::driver::samples_enabled() {
+        ("salt's built-in synths: samples are turned off".to_string(), "salt-lang setup turns them on".to_string())
+    } else if let Some(font) = salt::setup::soundfont() {
+        let name = font.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let rest = if shippable.is_file() { "MuseScore_General for what it lacks" } else { "built-in synths for what it lacks" };
+        (format!("your SoundFont \"{}\", {}", name, rest), String::new())
+    } else if shippable.is_file() {
+        (
+            "the shippable set (MuseScore_General)".to_string(),
+            "your own General MIDI SoundFont can voice them: salt-lang setup soundfont <file.sf2>".to_string(),
+        )
+    } else {
+        ("salt's built-in synths".to_string(), "real instruments sound far better: salt-lang setup download shippable (140 MB)".to_string())
+    };
+    json!({ "on": on, "tip": tip })
 }
 
 /// Keep this song, or let the songs change again.
@@ -582,6 +602,8 @@ fn new_song_at(shared: &Arc<Shared>, brief: Brief, when: When, step: bool) {
     if wish.recent.len() > 200 {
         wish.recent.remove(0);
     }
+    // On the user's own SoundFont, when one is linked in setup.
+    let song = compose::on_linked_soundfont(song).0;
     let next = loaded(number, &song);
     // A newer song replaces one still being written: stop rendering that one.
     if let Some(old) = wish.next_name.take() {
@@ -951,6 +973,7 @@ fn state_json(shared: &Shared) -> String {
         "reason": wish.reason,
         "resting": wish.resting.is_some(),
         "keep": wish.keep,
+        "sounds": sounds(),
         "hold": wish.brief.hold,
         "bar": s.bar,
         "moods": MOODS,
