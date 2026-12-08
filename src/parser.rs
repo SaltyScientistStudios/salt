@@ -167,6 +167,9 @@ pub struct Parser<'a> {
     section_lines: HashSet<String>,
     /// The current section's ramps and the token naming each one's line.
     section_ramps: Vec<(crate::automation::RampSpec, usize)>,
+    /// Parameters declared (`param danger`), and those ramps follow (name, line, token).
+    params: HashSet<String>,
+    followed: Vec<(String, u64, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -216,6 +219,8 @@ impl<'a> Parser<'a> {
             section_time_signature: None,
             section_lines: HashSet::new(),
             section_ramps: Vec::new(),
+            params: HashSet::new(),
+            followed: Vec::new(),
         }
     }
 
@@ -242,6 +247,23 @@ impl<'a> Parser<'a> {
             }
             self.report(error);
             chunk.add_end_section(line as u64);
+        }
+        for (name, line, token) in std::mem::take(&mut self.followed) {
+            if self.params.contains(&name) {
+                continue;
+            }
+            let mut error = Error::new(line as usize, format!("No parameter '{}' is declared", name));
+            error = match closest_match(&name, self.params.iter().map(|s| s.as_str())) {
+                Some(guess) => error.with_suggestion(format!("Did you mean '{}'?", guess)),
+                None => error.with_suggestion(format!(
+                    "Declare it outside the sections: param {} (it starts at 0; param {} 0.5 starts halfway)",
+                    name, name
+                )),
+            };
+            if let Some((column, length)) = self.tokens.get(token).and_then(|t| self.span_of(t)) {
+                error = error.at(column, length);
+            }
+            self.report(error);
         }
         if chunk.too_large {
             self.error_at(1, "This song is too large to compile (more than 16 million values): make it shorter".to_string());
@@ -331,6 +353,11 @@ impl<'a> Parser<'a> {
                 if self.peek().lexeme == "ramp" && !self.instrument_names.contains("ramp") && !self.sample_names.contains("ramp") =>
             {
                 self.parse_ramp(chunk)
+            }
+            TokenType::Identifier
+                if self.peek().lexeme == "param" && !self.instrument_names.contains("param") && !self.sample_names.contains("param") =>
+            {
+                self.parse_param(chunk)
             }
             TokenType::Identifier if self.instrument_names.contains(self.peek().lexeme) => self.parse_synth_notes(chunk),
             TokenType::Identifier if self.sample_names.contains(self.peek().lexeme) => {
@@ -1797,6 +1824,12 @@ impl<'a> Parser<'a> {
         let line = self.advance().line as u64; // consume 'ramp'
         let names: Vec<&str> = Setting::ALL.iter().map(|s| s.name()).collect();
         let usage = "ramp pad lowpass 400 to 8000 (over the section), or ramp pad volume 0 to 1 bars 1-4".to_string();
+        let word = self.peek().lexeme;
+        let named_line = self.instrument_names.contains(word) || self.sample_names.contains(word);
+        if (word == "mix" || word == "layer") && !named_line {
+            self.parse_control(chunk, line);
+            return;
+        }
         if self.current_section.is_none() {
             self.report(
                 Error::new(line as usize, "'ramp' must be inside a section".to_string())
@@ -1866,6 +1899,15 @@ impl<'a> Parser<'a> {
             self.skip_to_end_of_line();
             return;
         }
+        if self.peek().lexeme == "with" {
+            self.report(
+                Error::new(line as usize, format!("A line's ramp moves over bars, not with a parameter: {}", example)).with_suggestion(
+                    "A parameter moves the mix or a layer, outside the sections: ramp mix lowpass 20000 to 600 with underwater, ramp layer 2 volume 0 to 1 with danger".to_string(),
+                ),
+            );
+            self.skip_to_end_of_line();
+            return;
+        }
         // Over which bars: `bars 5-8`, `bars 5 to 8`, `bar 5`, or the whole section.
         let mut bars = None;
         if matches!(self.peek().lexeme, "bars" | "bar") {
@@ -1922,6 +1964,168 @@ impl<'a> Parser<'a> {
         chunk.add_ramp(&ramp, line);
         self.section_ramps.push((ramp, name_token));
         self.end_statement("the ramp");
+    }
+
+    /// `ramp mix lowpass 20000 to 600 with underwater` or `ramp layer 2 volume 0 to 1 with danger`
+    /// (after `ramp`): the mix or a layer following a parameter the game sets.
+    fn parse_control(&mut self, chunk: &mut Chunk, line: u64) {
+        use crate::automation::{Control, ControlTarget, Setting};
+        let usage = "ramp mix lowpass 20000 to 600 with underwater, or ramp layer 2 volume 0 to 1 with danger";
+        let mix = self.advance().lexeme == "mix";
+        if let Some(section) = self.current_section.clone() {
+            self.report(
+                Error::new(
+                    line as usize,
+                    format!(
+                        "A ramp of the {} follows a parameter through the whole song: write it outside section '{}'",
+                        if mix { "mix" } else { "layer" },
+                        section
+                    ),
+                )
+                .with_suggestion(format!("Put it with the song's settings, like: {}", usage)),
+            );
+            self.skip_to_end_of_line();
+            return;
+        }
+        let target = if mix {
+            ControlTarget::Mix
+        } else {
+            match self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>().ok()).flatten() {
+                Some(layer) if (0.0..=9.0).contains(&layer) && layer.fract() == 0.0 => ControlTarget::Layer(layer as u8),
+                _ => {
+                    self.report(Error::new(
+                        line as usize,
+                        "Expected a layer from 0 to 9 after 'ramp layer', like: ramp layer 2 volume 0 to 1 with danger".to_string(),
+                    ));
+                    self.skip_to_end_of_line();
+                    return;
+                }
+            }
+        };
+        let allowed: &[Setting] = if mix { &[Setting::Volume, Setting::LowPass, Setting::HighPass] } else { &[Setting::Volume] };
+        let what = if mix { "the mix" } else { "a layer" };
+        let word = self.peek().lexeme;
+        let setting = is_name(self.peek()).then(|| Setting::parse(word)).flatten().filter(|s| allowed.contains(s));
+        let Some(setting) = setting else {
+            let names: Vec<&str> = allowed.iter().map(|s| s.name()).collect();
+            let list = if mix { "volume, lowpass or highpass".to_string() } else { "volume".to_string() };
+            let mut error = Error::new(line as usize, format!("A ramp of {} moves its {}", what, list));
+            error = match closest_match(word, names.iter().copied()) {
+                Some(guess) => error.with_suggestion(format!("Did you mean '{}'?", guess)),
+                None => error.with_suggestion(format!("Like: {}", usage)),
+            };
+            self.report(error);
+            self.skip_to_end_of_line();
+            return;
+        };
+        self.advance();
+        let (low, high) = setting.range();
+        let example = match target {
+            ControlTarget::Mix => format!("ramp mix {} with underwater", setting.example()),
+            ControlTarget::Layer(layer) => format!("ramp layer {} volume 0 to 1 with danger", layer),
+        };
+        let from = self.signed_number();
+        let to = if self.peek().lexeme == "to" {
+            self.advance();
+            self.signed_number()
+        } else {
+            None
+        };
+        let (Some(from), Some(to)) = (from, to) else {
+            self.report(Error::new(
+                line as usize,
+                format!("Expected a value, 'to' and another value after '{}', like: {}", setting.name(), example),
+            ));
+            self.skip_to_end_of_line();
+            return;
+        };
+        if !(low..=high).contains(&from) || !(low..=high).contains(&to) {
+            let bad = if (low..=high).contains(&from) { to } else { from };
+            self.report(Error::new(
+                line as usize,
+                format!(
+                    "A {} ramp goes from {} to {}, not {}: like {}",
+                    setting.name(),
+                    fmt_number(low),
+                    fmt_number(high),
+                    fmt_number(bad),
+                    example
+                ),
+            ));
+            self.skip_to_end_of_line();
+            return;
+        }
+        if self.peek().lexeme != "with" {
+            let message = if matches!(self.peek().lexeme, "bars" | "bar") {
+                format!("A ramp of {} follows a parameter the game sets, not bars: {}", what, example)
+            } else {
+                format!("Expected 'with' and the parameter it follows, like: {}", example)
+            };
+            self.report(Error::new(line as usize, message));
+            self.skip_to_end_of_line();
+            return;
+        }
+        self.advance();
+        let token = self.current;
+        if !is_name(self.peek()) {
+            self.report(Error::new(line as usize, format!("Expected the parameter's name after 'with', like: {}", example)));
+            self.skip_to_end_of_line();
+            return;
+        }
+        let param = self.advance().lexeme.to_string();
+        self.followed.push((param.clone(), line, token));
+        chunk.add_control(&Control { param, target, setting, from: from as f32, to: to as f32, line }, line);
+        self.end_statement("the ramp");
+    }
+
+    /// `param danger` or `param danger 0.3`: a value from 0 to 1 the game sets while the music
+    /// plays, and where it starts.
+    fn parse_param(&mut self, chunk: &mut Chunk) {
+        let line = self.advance().line as u64; // consume 'param'
+        let usage = "param danger (from 0 to 1, starting at 0), or param danger 0.3";
+        if let Some(section) = self.current_section.clone() {
+            self.report(
+                Error::new(line as usize, format!("A parameter belongs to the whole song: declare it outside section '{}'", section))
+                    .with_suggestion(format!("Put it with the song's settings, like: {}", usage)),
+            );
+            self.skip_to_end_of_line();
+            return;
+        }
+        if !is_name(self.peek()) {
+            self.report(Error::new(line as usize, format!("Expected the parameter's name after 'param', like: {}", usage)));
+            self.skip_to_end_of_line();
+            return;
+        }
+        let token = self.current;
+        let name = self.advance().lexeme.to_string();
+        if name.len() > 64 {
+            self.report(Error::new(line as usize, "A parameter's name is at most 64 characters".to_string()));
+            self.skip_to_end_of_line();
+            return;
+        }
+        let default = if self.check(TokenType::Number) || self.check(TokenType::Minus) {
+            match self.signed_number() {
+                Some(v) if (0.0..=1.0).contains(&v) => v,
+                _ => {
+                    self.report(Error::new(line as usize, format!("A parameter starts somewhere from 0 to 1, like: param {} 0.3", name)));
+                    self.skip_to_end_of_line();
+                    return;
+                }
+            }
+        } else {
+            0.0
+        };
+        if !self.params.insert(name.clone()) {
+            let mut error = Error::new(line as usize, format!("Parameter '{}' is declared twice", name));
+            if let Some((column, length)) = self.tokens.get(token).and_then(|t| self.span_of(t)) {
+                error = error.at(column, length);
+            }
+            self.report(error);
+            self.skip_to_end_of_line();
+            return;
+        }
+        chunk.add_param(&crate::automation::Param { name, default: default as f32 }, line);
+        self.end_statement("the parameter");
     }
 
     /// At the end of a section: every ramp moves a line the section plays.

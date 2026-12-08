@@ -579,6 +579,15 @@ impl Server {
                 }
                 game.set_intensity(value as f32, fade.unwrap_or(2.0) as f32);
             }
+            "param" => {
+                let name =
+                    args.get("param").and_then(|v| v.as_str()).ok_or("param needs a `param` (its name) and a `value` from 0 to 1")?;
+                let value = number(args, "value")?.ok_or("param needs a `value` from 0 to 1")?;
+                if !(0.0..=1.0).contains(&value) {
+                    return Err(format!("A parameter goes from 0 to 1, not {}", value));
+                }
+                game.set_param(name, value as f32, fade.unwrap_or(0.5) as f32).map_err(plain)?;
+            }
             "go_to" => game.go_to(section()?, when(args, When::NextBar)?, fade.unwrap_or(0.0) as f32).map_err(plain)?,
             "then" => game.then(section()?).map_err(plain)?,
             "stinger" => game.stinger(section()?, when(args, When::NextBeat)?).map_err(plain)?,
@@ -597,7 +606,10 @@ impl Server {
                 game.play(GAME_SONG)?;
             }
             other => {
-                return Err(format!("Unknown action '{}': use load, intensity, go_to, then, stinger, volume, stop, play or status", other))
+                return Err(format!(
+                    "Unknown action '{}': use load, intensity, param, go_to, then, stinger, volume, stop, play or status",
+                    other
+                ))
             }
         }
         Ok(game_status(&game, action))
@@ -646,6 +658,10 @@ until go_to holds one section. Parts in `layer N` play once the intensity is N o
             text.push_str(&format!("  {:<16} {:>3} bars  {:>5.1}s  layers {}\n", s.name, s.bars, s.seconds, layers.join(",")));
         }
         text.push_str(&format!("Order: {}\n", info.order.join(" ")));
+        if !info.params.is_empty() {
+            let params: Vec<String> = info.params.iter().map(|p| format!("{} (starts at {})", p.name, p.default)).collect();
+            text.push_str(&format!("Parameters (set them with action \"param\"): {}\n", params.join(", ")));
+        }
         if !info.warnings.is_empty() {
             text.push_str(&format!("Warnings:\n- {}\n", info.warnings.join("\n- ")));
         }
@@ -728,10 +744,13 @@ fn game_status(game: &GameMusic, action: &str) -> String {
         "then" => " It plays when the current section ends.",
         "stinger" => " The stinger plays once on top of the music.",
         "intensity" => " The layers fade to the new intensity over `fade` seconds (default 2).",
+        "param" => " The parameter glides there over `fade` seconds (default 0.5).",
         "stop" => " It fades out over `fade` seconds (default 1.5); play starts it again.",
         _ => "",
     };
-    format!("{}, intensity {}.{}", now, s.intensity, note)
+    let params: Vec<String> = s.params.iter().map(|(name, value)| format!("{} {:.2}", name, value)).collect();
+    let params = if params.is_empty() { String::new() } else { format!(", parameters: {}", params.join(", ")) };
+    format!("{}, intensity {}{}.{}", now, s.intensity, params, note)
 }
 
 /// The game music player with an audio output of its own, kept open for the life of the server.
@@ -1212,11 +1231,13 @@ fn tool_list() -> Value {
     render_props["sections"] = json!({"type": "array", "items": {"type": "string"}, "description": "Render only these sections, in this order (default: the song's `play` order). Each plays as many times as it loops."});
     render_props["layer"] = json!({"type": "integer", "description": "Render only the parts in this intensity layer (0-9): one stem, as export_song writes it. Default: every part."});
     let mut game_props = song_properties();
-    game_props["action"] = json!({"type": "string", "enum": ["load", "intensity", "go_to", "then", "stinger", "volume", "stop", "play", "status"], "description": "load: play the song (`source`/`path`) as game music. intensity: set it to `value`. go_to: switch to `section` at `when` and repeat it. then: play `section` after the current one ends. stinger: play `section` once on top. volume: `value` 0-2. stop: fade out over `fade`. play: start the loaded song again. status (default)."});
-    game_props["value"] = json!({"type": "number", "description": "For intensity (and load): 0 to 9, fractions blend a layer in part way; parts in `layer N` play from N up. For volume: 0 to 2."});
+    game_props["action"] = json!({"type": "string", "enum": ["load", "intensity", "param", "go_to", "then", "stinger", "volume", "stop", "play", "status"], "description": "load: play the song (`source`/`path`) as game music. intensity: set it to `value`. param: move the song's parameter `param` (declared with `param name`) to `value` 0-1. go_to: switch to `section` at `when` and repeat it. then: play `section` after the current one ends. stinger: play `section` once on top. volume: `value` 0-2. stop: fade out over `fade`. play: start the loaded song again. status (default)."});
+    game_props["value"] = json!({"type": "number", "description": "For intensity (and load): 0 to 9, fractions blend a layer in part way; parts in `layer N` play from N up. For param: 0 to 1. For volume: 0 to 2."});
     game_props["section"] = json!({"type": "string", "description": "For go_to, then and stinger."});
+    game_props["param"] =
+        json!({"type": "string", "description": "For param: the name of a parameter the song declares (`param danger`)."});
     game_props["when"] = json!({"type": "string", "enum": ["now", "beat", "bar", "end"], "description": "For go_to (default bar) and stinger (default beat): now, the next beat, the next bar line, or the end of the playing section."});
-    game_props["fade"] = json!({"type": "number", "description": "Seconds. intensity: how long the layers take to fade (default 2). go_to: the crossfade. stop: the fade out (default 1.5)."});
+    game_props["fade"] = json!({"type": "number", "description": "Seconds. intensity: how long the layers take to fade (default 2). param: how long it glides (default 0.5). go_to: the crossfade. stop: the fade out (default 1.5)."});
     let mut export_props = song_properties();
     export_props["output"] = json!({"type": "string", "description": "Absolute path of the folder to write into. Defaults to a folder next to the song named after it."});
     export_props["sample_rate"] = json!({"type": "integer", "description": "Default 48000."});
@@ -1638,6 +1659,11 @@ end_brief
   `crush`; before a ramp the setting holds its first value, after it its last; ramps on one setting
   take turns over different bars. Use them for builds (a filter opening into a drop, a part fading in),
   for a pad drifting across the stereo field, and for an amp or a crusher coming in.
+- Parameters are numbers 0-1 the game sets while the music plays (game music): `param danger`
+  (starts at 0) or `param underwater 0.2`, declared outside the sections, then ramps that follow them,
+  also outside the sections: `ramp layer 2 volume 0 to 1 with danger`, `ramp mix lowpass 20000 to 600
+  with underwater`, `ramp mix volume 1 to 0.6 with underwater` (the mix moves volume, lowpass or
+  highpass; a layer moves its volume). The game calls set_param; game_music's action "param" tries it.
 - Mix with EQ before volume: `pad eq 300 -4` clears mud under the tune, `eq 2500 3` brings a melody
   forward without making it louder, `bass eq low 80 3` adds weight, `eq high 8000 -3` softens a harsh
   sample. `compress 0.4-0.6` holds a bass or a lead steady; on a drum line it fattens each hit.

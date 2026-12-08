@@ -570,9 +570,13 @@ fn cmd_game(path: &Path) -> i32 {
         let layers: Vec<String> = s.layers.iter().map(|l| l.to_string()).collect();
         println!("  {:<16} {:>3} bars  {:>5.1}s  layers {}", s.name, s.bars, s.seconds, layers.join(","));
     }
+    if !info.params.is_empty() {
+        let params: Vec<String> = info.params.iter().map(|p| format!("{} (starts at {})", p.name, p.default)).collect();
+        println!("Parameters: {}", params.join(", "));
+    }
     println!(
         "Commands: <section> (switch at the next bar), now|beat|end <section>, then <section>,
-          sting <section>, i <0-9> (intensity), play, stop, status, quit"
+          sting <section>, i <0-9> (intensity), p <param> <0-1>, play, stop, status, quit"
     );
     let _ = music.play(&name);
     let stdin = io::stdin();
@@ -589,9 +593,21 @@ fn cmd_game(path: &Path) -> i32 {
             }
             ["status"] | ["s"] => {
                 let s = music.status();
-                println!("{} bar {} beat {}, intensity {}", s.section.unwrap_or_else(|| "stopped".into()), s.bar, s.beat, s.intensity);
+                let params: Vec<String> = s.params.iter().map(|(name, value)| format!(", {} {:.2}", name, value)).collect();
+                println!(
+                    "{} bar {} beat {}, intensity {}{}",
+                    s.section.unwrap_or_else(|| "stopped".into()),
+                    s.bar,
+                    s.beat,
+                    s.intensity,
+                    params.concat()
+                );
                 Ok(())
             }
+            ["p", param, n] | ["param", param, n] => match n.parse::<f32>() {
+                Ok(v) if (0.0..=1.0).contains(&v) => music.set_param(param, v, 0.5),
+                _ => Err("a parameter is a number from 0 to 1".to_string()),
+            },
             ["i", n] | ["intensity", n] => match n.parse::<f32>() {
                 Ok(v) => {
                     music.set_intensity(v, 2.0);

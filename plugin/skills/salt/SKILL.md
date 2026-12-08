@@ -85,6 +85,9 @@ does the same as the command beside it.
 - `ramp` moves a line's setting over a section, as automation does in a DAW: `ramp pad lowpass 300 to
   9000`, `ramp hihat volume 0 to 1 bars 1-4`, `ramp pad pan -0.8 to 0.8 bar 8` (volume, pan, reverb,
   delay, lowpass, highpass, drive, crush). Builds, fade-ins and sweeps come from ramps.
+- For game music that follows the game's own numbers, declare a parameter outside the sections
+  (`param danger`, `param underwater 0.2`) and ramps that follow it: `ramp layer 2 volume 0 to 1 with
+  danger`, `ramp mix lowpass 20000 to 600 with underwater`. The game calls `set_param`.
 - Hear it as the game will before calling it done: play it as game music at intensity 0 (is layer 0
   complete on its own?), raise the intensity, switch sections at the next bar and at the section's
   end, and fire the stingers. Then export the stems and `song.json` for the game.

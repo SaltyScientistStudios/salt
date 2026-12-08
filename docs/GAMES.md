@@ -49,6 +49,11 @@ consoles).
   spell lands). Keep them to a bar or two and in the song's key.
 - **The `play` order** is what `play(song)` follows: an intro, then the states in
   a sensible order. Games mostly jump between sections with `go_to`.
+- **Parameters** are the game's own numbers, from 0 to 1, that the music follows: `param
+  underwater` with `ramp mix lowpass 20000 to 600 with underwater` muffles everything as the
+  player dives; `ramp layer 2 volume 0 to 1 with danger` brings layer 2 in by how close the
+  enemies are. The game calls `set_param("underwater", 0.7, 0.5)`. See
+  [LANGUAGE.md](LANGUAGE.md#parameters).
 
 ```salt
 @salt 1
@@ -74,7 +79,8 @@ Try it before writing any game code:
 salt-lang game music/school.slt
 ```
 
-Type a section name to switch at the next bar, `i 2` to set the intensity, `sting fanfare`,
+Type a section name to switch at the next bar, `i 2` to set the intensity, `p danger 0.8` to set
+a parameter, `sting fanfare`,
 `now duel` for an immediate crossfade, `end victory` to switch when the section ends.
 
 ### Songs from the composer
@@ -110,6 +116,7 @@ music.go_to("duel", When::NextBar, 0.1)?;                      // a section of t
 music.go_to("forest/night", When::SectionEnd, 0.0)?;           // or song/section
 music.then("victory")?;                                        // queue: after the current section ends
 music.set_intensity(2.0, 1.5);                                 // fade layers 1 and 2 in over 1.5 s
+music.set_param("underwater", 0.8, 0.5)?;                      // a `param` the song declares, over 0.5 s
 music.stinger("fanfare", When::NextBeat)?;
 music.stop(2.0);
 
@@ -129,6 +136,9 @@ music.fill(&mut interleaved_buffer, channels);                 // mono: every ch
   48 kHz audio).
 - `GameMusic::new` takes rates from 8000 to 192000 Hz; a rate outside that range is clamped
   to it (`sample_rate()` gives the rate in use).
+- `set_param` moves a parameter the song declares and everything that follows it; the music
+  looks at it every 32 samples and glides in between. It errs (naming the parameters there are)
+  when no loaded song declares one of that name. Values are kept across songs and sections.
 - `status()` returns the song, section, bar and beat, for syncing gameplay to the music. Beats
   are the time signature's (quarters in 4/4, eighths in 6/8 and 7/8), as `NextBeat` uses them.
 - Memory, for songs loaded as scripts: a song is its sections rendered as 16-bit audio, one
@@ -147,6 +157,7 @@ if (salt_music_load_file(music, "school", "assets/music/school.slt") != 0)
     fprintf(stderr, "%s\n", salt_music_last_error(music));
 salt_music_play(music, "school");
 salt_music_go_to(music, "duel", SALT_NEXT_BAR, 0);
+salt_music_set_param(music, "underwater", 0.8f, 0.5f);
 /* audio callback: */
 salt_music_fill(music, out, frames, channels);
 ```

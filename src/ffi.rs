@@ -325,6 +325,23 @@ pub unsafe extern "C" fn salt_music_set_intensity(m: *mut SaltMusic, intensity: 
     });
 }
 
+/// Move a parameter the song declares (`param danger`) to `value` (0-1) over `seconds`.
+/// Returns 0, or -1 when no loaded song declares it (see `salt_music_last_error`).
+///
+/// # Safety
+/// `m` must come from `salt_music_new`; `name` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_set_param(m: *mut SaltMusic, name: *const c_char, value: c_float, seconds: c_float) -> c_int {
+    with_player(m, |p| {
+        let Some(name) = text(name) else { return p.fail("salt_music_set_param needs a parameter's name".to_string()) };
+        let values = p.finite("salt_music_set_param", "value", value).and_then(|_| p.finite("salt_music_set_param", "time", seconds));
+        match values {
+            Ok(_) => p.result(p.music.set_param(name, value, seconds)),
+            Err(e) => e,
+        }
+    })
+}
+
 /// Overall volume (0-1 and up). A value that is not finite is ignored and
 /// reported by `salt_music_last_error`.
 ///
@@ -437,6 +454,10 @@ mod tests {
             let error = CStr::from_ptr(salt_music_last_error(m)).to_str().unwrap();
             assert!(error.contains("no section 'nowhere'"), "{}", error);
             assert_eq!(salt_music_load(m, c"bad".as_ptr(), c"section a\n piano q9q\nend_section".as_ptr(), std::ptr::null(), 0), -1);
+            assert_eq!(salt_music_set_param(m, c"danger".as_ptr(), 1.0, 0.5), -1);
+            let error = CStr::from_ptr(salt_music_last_error(m)).to_str().unwrap();
+            assert!(error.contains("parameter 'danger'"), "{}", error);
+            assert_eq!(salt_music_set_param(m, std::ptr::null(), 1.0, 0.5), -1);
 
             // Numbers that are not finite are refused, and the music plays on.
             assert_eq!(salt_music_go_to(m, c"b".as_ptr(), 0, f32::NAN), -1);

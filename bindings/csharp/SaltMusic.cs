@@ -38,6 +38,7 @@ namespace Salt
         [DllImport(Lib)] static extern int salt_music_then(IntPtr m, byte[] section);
         [DllImport(Lib)] static extern int salt_music_stinger(IntPtr m, byte[] section, int when);
         [DllImport(Lib)] static extern void salt_music_set_intensity(IntPtr m, float intensity, float seconds);
+        [DllImport(Lib)] static extern int salt_music_set_param(IntPtr m, byte[] name, float value, float seconds);
         [DllImport(Lib)] static extern void salt_music_set_volume(IntPtr m, float volume);
         [DllImport(Lib)] static extern void salt_music_stop(IntPtr m, float fadeSeconds);
         [DllImport(Lib)] static extern unsafe void salt_music_fill(IntPtr m, float* output, UIntPtr frames, uint channels);
@@ -119,6 +120,8 @@ namespace Salt
         public void Stinger(string section, When when = When.NextBeat) => Check(h => salt_music_stinger(h, Utf8(section), (int)when));
         /// <summary>0-9; parts tagged `layer N` in the song play when the intensity is N or more.</summary>
         public void SetIntensity(float intensity, float seconds = 2f) => Use(h => salt_music_set_intensity(h, intensity, seconds));
+        /// <summary>Move a parameter the song declares (`param danger`) to 0-1 over `seconds`; what follows it follows.</summary>
+        public void SetParam(string name, float value, float seconds = 0.5f) => Check(h => salt_music_set_param(h, Utf8(name), value, seconds));
         public void SetVolume(float volume) => Use(h => salt_music_set_volume(h, volume));
         public void Stop(float fadeSeconds = 1f) => Use(h => salt_music_stop(h, fadeSeconds));
         /// <summary>"song/section bar beat", or "" when stopped.</summary>

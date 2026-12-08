@@ -24,8 +24,8 @@
 //! - A line with effects (`drive`, `crush`, `lowpass`...) is rendered a section at a
 //!   time, so changes reach it at its next pass.
 
-use crate::automation::Automation;
-use crate::effects::{ChainRun, Echo, Effects};
+use crate::automation::{Automation, Control, MixState, Param, ParamValues};
+use crate::effects::{ChainRun, Echo, Effects, MixFilter};
 use crate::music::{mix_into, render_played_note, HitSound, MusicEngine, NoteEvent, Played, RenderOptions, Routing, TimelineEntry};
 use crate::sampler::SamplerRef;
 use std::collections::HashMap;
@@ -36,6 +36,8 @@ use std::time::Duration;
 
 /// Frames mixed at a time.
 pub const BLOCK: usize = 512;
+/// Frames between two looks at the song's parameters (the mix glides in between).
+const MIX_STEP: usize = 32;
 /// How far ahead notes are rendered, so the notes of a bar line are ready before it.
 const LOOKAHEAD_SECONDS: f64 = 1.0;
 /// At most this many frames of notes are rendered ahead each block: a bar line's chord
@@ -117,6 +119,8 @@ enum Event {
 struct Scheduled {
     at: f64,
     track: usize,
+    /// Its intensity layer (`layer N`), which parameters can turn up or down.
+    layer: u8,
     event: Event,
     /// How much goes to the hall's bus and to the echo.
     sends: (f32, f32),
@@ -151,6 +155,7 @@ struct Voice {
     left: f32,
     right: f32,
     track: usize,
+    layer: u8,
     drums: bool,
     /// How much goes to the hall's bus and to the echo.
     sends: (f32, f32),
@@ -337,12 +342,14 @@ struct Wishes {
     tracks: HashMap<String, TrackWish>,
     /// A jump (seconds) and which request it was (the same place can be asked twice).
     seek: Option<(f64, u64)>,
+    /// Parameters asked for: value, seconds to get there, and which request it was.
+    params: HashMap<String, (f32, f32, u64)>,
     changed: u64,
 }
 
 impl Default for Wishes {
     fn default() -> Self {
-        Wishes { speed: 1.0, transpose: 0, volume: (1.0, 0.0), tracks: HashMap::new(), seek: None, changed: 0 }
+        Wishes { speed: 1.0, transpose: 0, volume: (1.0, 0.0), tracks: HashMap::new(), seek: None, params: HashMap::new(), changed: 0 }
     }
 }
 
@@ -398,6 +405,16 @@ pub struct Performance {
     routing: Routing,
     echo: Option<Echo>,
     track_gain: Vec<Vec<f32>>,
+    /// The song's parameters (`param danger`) and what follows them, where the game has
+    /// them, and the mix they make: at the end of the last block, and across this one.
+    params: Vec<Param>,
+    controls: Vec<Control>,
+    param_values: ParamValues,
+    mix: MixState,
+    mix_steps: Vec<MixState>,
+    layer_gain: Vec<[f32; 10]>,
+    mix_volume: Vec<f32>,
+    mix_filter: [MixFilter; 2],
     bus: [Vec<f32>; 4],
     /// What the drums and the music send to the hall and the echo, this block.
     send_bus: [Vec<f32>; 4],
@@ -429,7 +446,7 @@ impl Performance {
             let sends = item.sends();
             let sends = (if routing.custom { routing.reverb_gain(sends) } else { 0.0 }, sends.delay);
             match item {
-                Played::Hit { at, track, sound, gain, left, right, .. } => {
+                Played::Hit { at, track, sound, gain, left, right, layer, .. } => {
                     let audio = match sound {
                         HitSound::Rendered(audio) => audio,
                         HitSound::Recorded(audio, rate) => {
@@ -438,30 +455,30 @@ impl Performance {
                         }
                     };
                     let track = track_of(&track, true);
-                    events.push(Scheduled { at, track, event: Event::Hit { audio, left: gain * left, right: gain * right }, sends });
+                    events.push(Scheduled { at, track, layer, event: Event::Hit { audio, left: gain * left, right: gain * right }, sends });
                 }
-                Played::Note { at, held, offset, note, glide, swell, line, left, right, track } => {
+                Played::Note { at, held, offset, note, glide, swell, line, left, right, track, layer } => {
                     let planned = PlannedNote { at, held, offset, note, glide, swell, left, right };
                     match line {
                         Some((id, _)) => lines.entry(id).or_default().push(planned),
                         None => {
                             let track = track_of(&track, false);
-                            events.push(Scheduled { at, track, event: Event::Note(Box::new(planned)), sends });
+                            events.push(Scheduled { at, track, layer, event: Event::Note(Box::new(planned)), sends });
                         }
                     }
                 }
-                Played::Line { id, start, effects, left, right, track, automation } => {
+                Played::Line { id, start, effects, left, right, track, automation, layer } => {
                     let notes = lines.remove(&id).unwrap_or_default();
                     if !notes.is_empty() {
                         let track = track_of(&track, false);
                         let event = Event::Line { notes, effects, left, right, automation };
-                        events.push(Scheduled { at: start, track, event, sends });
+                        events.push(Scheduled { at: start, track, layer, event, sends });
                     }
                 }
             }
         }
         let kick_track = tracks.iter().position(|t| t == "kick").unwrap_or(usize::MAX);
-        events.extend(plan.kicks.iter().map(|&at| Scheduled { at, track: kick_track, event: Event::Kick, sends: (0.0, 0.0) }));
+        events.extend(plan.kicks.iter().map(|&at| Scheduled { at, track: kick_track, layer: 0, event: Event::Kick, sends: (0.0, 0.0) }));
         events.sort_by(|a, b| a.at.total_cmp(&b.at));
 
         let reverb_amount = routing.hall;
@@ -514,6 +531,14 @@ impl Performance {
             routing,
             echo: routing.echo_beat.map(|beat| Echo::new(beat, sample_rate)),
             track_gain: vec![vec![1.0; BLOCK]; count],
+            params: engine.params.clone(),
+            controls: engine.controls.clone(),
+            param_values: ParamValues::default(),
+            mix: ParamValues::default().mix(&engine.controls, &engine.params),
+            mix_steps: vec![MixState::default(); BLOCK / MIX_STEP + 1],
+            layer_gain: vec![[1.0; 10]; BLOCK],
+            mix_volume: vec![1.0; BLOCK],
+            mix_filter: Default::default(),
             bus: [vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]],
             send_bus: [vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]],
         };
@@ -783,6 +808,7 @@ impl Performance {
             left,
             right,
             track,
+            layer: self.events[index].layer,
             drums: false,
             sends,
             skip,
@@ -941,9 +967,11 @@ impl Performance {
                 *g = ramp.next();
             }
         }
+        let mixing = self.mix_block();
         let [music_l, music_r, drums_l, drums_r] = &mut self.bus;
         let [music_hall, drums_hall, music_echo, drums_echo] = &mut self.send_bus;
         let routing = &self.routing;
+        let layer_gain = &self.layer_gain;
         for b in [
             &mut *music_l,
             &mut *music_r,
@@ -969,6 +997,7 @@ impl Performance {
                 let s = if k < voice.fade_in { s * k as f32 / voice.fade_in as f32 } else { s };
                 let i = (f - start) as usize;
                 let g = gains.map_or(1.0, |g| g[i]);
+                let g = if mixing { g * layer_gain[i][(voice.layer as usize).min(9)] } else { g };
                 let (left, right, mid, sends) = match &voice.moving {
                     // A line whose place and sends move (as offline: see `MusicEngine::render_with`).
                     Some(m) => {
@@ -1063,6 +1092,19 @@ impl Performance {
             let send: Vec<f32> = music_echo.iter().zip(drums_echo.iter()).map(|(m, d)| m + d).collect();
             echo.process(&send, left, right);
         }
+        if mixing {
+            // The parameters' filters and volume over the whole mix, retuned every MIX_STEP frames.
+            for (k, step) in (0..BLOCK).step_by(MIX_STEP).enumerate() {
+                let mix = self.mix_steps[k + 1];
+                for (filter, channel) in self.mix_filter.iter_mut().zip([&mut *left, &mut *right]) {
+                    filter.set(mix.lowpass, mix.highpass, self.sample_rate);
+                    let volume = &self.mix_volume[step..step + MIX_STEP];
+                    for (s, v) in channel[step..step + MIX_STEP].iter_mut().zip(volume) {
+                        *s = filter.step(*s) * v;
+                    }
+                }
+            }
+        }
         let master = self.levels.master_gain;
         for i in 0..BLOCK {
             let g = master * self.volume.next();
@@ -1076,6 +1118,48 @@ impl Performance {
         if !self.looping && self.cursor >= self.events.len() && self.voices.is_empty() && past_end > self.tail {
             self.finished = true;
         }
+    }
+
+    /// Move the parameters on by a block and work out the mix they make across it
+    /// (`layer_gain`, `mix_volume`, `mix_steps`). False when the song has none.
+    fn mix_block(&mut self) -> bool {
+        if self.controls.is_empty() {
+            return false;
+        }
+        let seconds = MIX_STEP as f32 / self.sample_rate as f32;
+        self.mix_steps[0] = self.mix;
+        for k in 0..BLOCK / MIX_STEP {
+            self.param_values.advance(seconds);
+            self.mix_steps[k + 1] = self.param_values.mix(&self.controls, &self.params);
+        }
+        self.mix = self.mix_steps[BLOCK / MIX_STEP];
+        // Gliding from one step to the next, frame by frame.
+        for i in 0..BLOCK {
+            let (from, to) = (&self.mix_steps[i / MIX_STEP], &self.mix_steps[i / MIX_STEP + 1]);
+            let t = (i % MIX_STEP + 1) as f32 / MIX_STEP as f32;
+            for layer in 0..10 {
+                self.layer_gain[i][layer] = from.layers[layer] + (to.layers[layer] - from.layers[layer]) * t;
+            }
+            self.mix_volume[i] = from.volume + (to.volume - from.volume) * t;
+        }
+        true
+    }
+
+    /// Move a parameter the song declares to `value` (0-1) over `seconds`. False when
+    /// the song does not declare it.
+    pub fn set_param(&mut self, name: &str, value: f32, seconds: f32) -> bool {
+        if !self.params.iter().any(|p| p.name == name) {
+            return false;
+        }
+        if value.is_finite() {
+            self.param_values.set(name, value, seconds, &self.params);
+        }
+        true
+    }
+
+    /// The song's parameters and where each is now.
+    pub fn params(&self) -> Vec<(String, f32)> {
+        self.params.iter().map(|p| (p.name.clone(), self.param_values.value(&p.name, &self.params))).collect()
     }
 
     /// Start every sound that begins before `end`.
@@ -1108,6 +1192,7 @@ impl Performance {
                 continue;
             }
             let sends = self.events[index].sends;
+            let layer = self.events[index].layer;
             if let Event::Hit { audio, left, right } = &self.events[index].event {
                 self.voices.push(Voice {
                     data: audio.clone(),
@@ -1115,6 +1200,7 @@ impl Performance {
                     left: *left,
                     right: *right,
                     track,
+                    layer,
                     drums: true,
                     sends,
                     skip: 0,
@@ -1149,6 +1235,7 @@ impl Performance {
                 left,
                 right,
                 track,
+                layer,
                 drums: false,
                 sends,
                 skip: 0,
@@ -1208,6 +1295,11 @@ impl Performance {
                 self.seek(at);
             }
         }
+        for (name, (value, seconds, request)) in &wishes.params {
+            if seen.params.get(name).map(|p| p.2) != Some(*request) {
+                self.set_param(name, *value, *seconds);
+            }
+        }
         *seen = wishes.clone();
     }
 
@@ -1257,6 +1349,12 @@ impl Performance {
         // What was rendered ahead before playing assumed the song's own tempo and key.
         if self.speed != 1.0 || self.transpose != 0 {
             self.restart_preparing();
+        }
+        // Parameters keep where the game has them (a new song's own start where it set none).
+        self.param_values = std::mem::take(&mut old.param_values);
+        if !self.controls.is_empty() {
+            self.mix = self.param_values.mix(&self.controls, &self.params);
+            self.mix_filter = std::mem::take(&mut old.mix_filter);
         }
         self.envelope = old.envelope;
         self.last_kick = old.last_kick;
@@ -1388,6 +1486,7 @@ struct SongInfo {
     instruments: Vec<String>,
     timeline: Vec<TimelineEntry>,
     seconds: f64,
+    params: Vec<String>,
 }
 
 impl SongInfo {
@@ -1398,6 +1497,7 @@ impl SongInfo {
             instruments: performance.instruments(),
             timeline: performance.timeline.clone(),
             seconds: performance.seconds,
+            params: performance.params.iter().map(|p| p.name.clone()).collect(),
         }
     }
 }
@@ -1576,6 +1676,34 @@ impl Player {
         self.wish(|w| w.volume = (volume.max(0.0), fade));
     }
 
+    /// Move a parameter the song declares (`param danger`) to `value` (0-1) over
+    /// `seconds`: what follows it (`ramp layer 2 volume 0 to 1 with danger`, `ramp mix
+    /// lowpass 20000 to 600 with underwater`) follows. A value that is not a finite
+    /// number is ignored.
+    pub fn set_param(&self, name: &str, value: f32, seconds: f32) -> Result<(), String> {
+        let info = self.info();
+        if !info.params.iter().any(|p| p == name) {
+            return Err(if info.params.is_empty() {
+                format!("The song declares no parameters (a song declares one with: param {})", name)
+            } else {
+                format!("No parameter '{}' (the song declares: {})", name, info.params.join(", "))
+            });
+        }
+        if value.is_finite() {
+            let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+            self.wish(|w| {
+                let request = w.changed;
+                w.params.insert(name.to_string(), (value.clamp(0.0, 1.0), seconds, request));
+            });
+        }
+        Ok(())
+    }
+
+    /// The parameters the song declares.
+    pub fn params(&self) -> Vec<String> {
+        self.info().params
+    }
+
     /// Fade a track to a gain (1 as written) over `fade` seconds. Both must be
     /// finite numbers.
     pub fn set_gain(&self, track: &str, gain: f32, fade: f32) -> Result<(), String> {
@@ -1700,6 +1828,7 @@ fn work(mut performance: Performance, shared: Arc<Shared>) {
                 transpose: performance.transpose,
                 volume: seen.volume,
                 seek: seen.seek,
+                params: seen.params.clone(),
                 ..Wishes::default()
             };
             performance.apply(&latest, &mut neutral);
@@ -1793,6 +1922,28 @@ mod tests {
         // Every kind of ramp, on note lines and drum lines, over parts of a section and all of
         // it, in a section that plays twice.
         live_matches_render("@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nsidechain 0.3\nsection a\n  piano delay 0.2 octave 4 qD4 qF4 qA4 qC5 | h{Dm7} h{Gm7} |\n  bass lowpass 900 octave 2 hD2 hA1 | hG1 hA1 |\n  pad octave 3 w{Dm} | w{Gm} |\n  kick \"x...x...x...x...\"\n  hihat \"x.x.x.x.x.x.x.x.\"\n  ramp piano pan -0.8 to 0.8\n  ramp piano reverb 0 to 0.8 bar 2\n  ramp piano delay 0.2 to 0 bar 2\n  ramp bass lowpass 200 to 4000\n  ramp bass drive 0 to 0.6 bar 2\n  ramp pad volume 0 to 1 bar 1\n  ramp pad highpass 20 to 600 bar 2\n  ramp pad crush 0.5 to 0\n  ramp hihat volume 0.2 to 1\n  ramp hihat lowpass 2000 to 12000\n  ramp hihat pan 0.6 to -0.6\nend\nplay a, a\n");
+    }
+
+    #[test]
+    fn test_parameters_where_they_start_match_the_offline_render() {
+        // Layers turned down, a filtered and quieter mix: notes, a line with effects, a line
+        // whose place moves, and drums in a layer.
+        live_matches_render("@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nparam danger 0.4\nparam depth 0.5\nramp layer 1 volume 0 to 1 with danger\nramp mix lowpass 12000 to 800 with depth\nramp mix highpass 20 to 200 with depth\nramp mix volume 1 to 0.5 with danger\nsection a\n  piano octave 4 qD4 qF4 qA4 qC5 | h{Dm7} h{Gm7} |\n  layer 1\n  bass crush 0.3 octave 2 hD2 hA1 | hG1 hA1 |\n  pad octave 3 w{Dm} | w{Gm} |\n  ramp pad pan -0.6 to 0.6\n  hihat \"x.x.x.x.x.x.x.x.\"\nend\nplay a\n");
+    }
+
+    #[test]
+    fn test_parameters_move_the_live_mix() {
+        let engine = compile("@salt 1\ntempo 120\nparam danger\nramp layer 1 volume 0 to 1 with danger\nsection a\n  piano octave 4 w{Dm} | w{Dm} |\n  layer 1\n  saw octave 3 w1 & 5 | w1 & 5 |\nend\nplay a\n");
+        let rate = 22_050;
+        let mut performance = Performance::new(&engine, rate, Levels::measure(&engine, rate, true), true);
+        let energy = |side: &[f32]| side.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+        let (quiet, _) = perform(&mut performance, rate as usize);
+        assert!(performance.set_param("danger", 1.0, 0.1));
+        assert!(!performance.set_param("dangr", 1.0, 0.1));
+        let (_, _) = perform(&mut performance, rate as usize / 5);
+        assert_eq!(performance.params(), vec![("danger".to_string(), 1.0)]);
+        let (loud, _) = perform(&mut performance, rate as usize);
+        assert!(energy(&loud) > 1.2 * energy(&quiet), "{} {}", energy(&quiet), energy(&loud));
     }
 
     #[test]
