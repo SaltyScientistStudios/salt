@@ -386,6 +386,11 @@ impl ParamValues {
         }
     }
 
+    /// What the game last asked for (where the glide is going), if it has set it.
+    pub fn target(&self, name: &str) -> Option<f32> {
+        self.set.get(name).map(|g| g.target)
+    }
+
     /// Move every glide `seconds` on.
     pub fn advance(&mut self, seconds: f32) {
         for glide in self.set.values_mut() {

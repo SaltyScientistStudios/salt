@@ -40,6 +40,9 @@ everywhere salt does, games included, with no samples. Every line has an effect 
 [ramps](docs/LANGUAGE.md#ramps) move them over a section, as automation does in a DAW:
 `ramp pad lowpass 300 to 9000`, `ramp hihat volume 0 to 1 bars 1-4`. In a game, [parameters](docs/LANGUAGE.md#parameters)
 let the game's own numbers move the mix and the layers: `ramp mix lowpass 20000 to 600 with underwater`.
+[Rules](docs/LANGUAGE.md#rules-music-that-answers-the-game) put the music's logic in the song rather
+than the game: `choose` picks the section from the game's state, `on hit: stinger thud` answers an
+event the game reports, and `cue drop` tells the game when the music gets there.
 
 Without sample libraries every instrument uses salt's own synthesized sounds; with them, the same
 song plays sampled instruments ([Samples and licensing](#samples-and-licensing)). Complete songs are in
@@ -319,6 +322,8 @@ salt-lang import <song.mid> [-o song.slt]    read a MIDI file into a salt song t
 salt-lang upgrade <song.slt> [-o out.slt | --in-place]
                                              bring a song up to the current language, checked to play the same
 salt-lang game <song.slt>                    try a song as game music: switch sections, intensity, stingers
+salt-lang rules <song.slt> [--inputs calls.txt] [--seconds N]
+                                             play a song's rules with a list of game calls and show what they do
 salt-lang perform <song.slt> [--bench]       play in real time and change it as it plays:
                                              mute, solo, gain, speed, transpose, instrument
 salt-lang export <song.slt> [-o dir] [--rate 48000]
@@ -412,7 +417,8 @@ The `salt` library (`src/lib.rs`) and the `salt-lang` binary (`src/main.rs`):
 | `automation` | Ramps (`ramp pad lowpass 300 to 9000 bars 5-8`): a line's settings moving over a section; parameters the game sets, and the mix they make |
 | `snes` | The Super Nintendo sound chip (`snes N`) |
 | `realtime` | Note-by-note playback with live changes (`Player`, `Performance`) |
-| `game` | The game music player (`GameMusic`): sections, layers, stingers, export and streaming |
+| `game` | The game music player (`GameMusic`): sections, layers, stingers, rules, export and streaming |
+| `rules` | A song's rules and events (`choose`, `on`, `when`, `every`): parsing, checking, and the engine that runs them |
 | `ffi` | The C API behind `include/salt.h` |
 | `analysis` | `analyze_song`, `mix_levels`, tuning, the instrument catalog |
 | `brief` | A song's brief: a description in words turned into what the song should be, and the check against it |

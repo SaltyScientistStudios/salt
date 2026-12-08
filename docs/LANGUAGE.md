@@ -460,7 +460,123 @@ With a sampled `drumkit`, `X` and `o` play the kit's own loud and soft recording
 `layer N` (0-9) after an instrument or drum name marks a part that plays only when the game raises
 the intensity to N; a bare `layer N` line tags the lines after it. Sections are game states and
 short sections can be stingers. [Parameters](#parameters) let the game move layers and the whole
-mix by its own numbers. See [GAMES.md](GAMES.md).
+mix by its own numbers, and [rules](#rules-music-that-answers-the-game) let the song decide
+for itself what to play. See [GAMES.md](GAMES.md).
+
+## Rules: music that answers the game
+
+Rules move the music's logic out of game code and into the song: which section fits the game's
+state, what to play when something happens, what to count, and when to tell the game something.
+The game only reports what happens (`set_param`, `trigger`); the song decides what that sounds
+like. Everything here is written outside the sections, with the song's settings.
+
+```salt
+@salt 1
+tempo 120
+param danger                          // a number 0-1 the game sets
+event hit                             // something the game reports: trigger("hit")
+event spotted
+counter alarm                         // a whole number the song keeps (starts at 0)
+cue drop                              // something the song tells the game
+group calm = day, day_b               // a name for several sections
+
+choose at bar                         // the state: the first line that holds wins
+  combat if danger at least 0.6 held 1 bar
+  pick day, day_b
+end
+
+on hit at most once per beat: stinger thud, add alarm 1
+when alarm at least 3: cue drop, intensity 2 over 1 bar
+when not spotted within 4 bars and in combat: go searching at end
+every 2 bars in calm if chance 0.5: stinger thud at bar
+
+section day
+  piano q1 q3 q5 q8 |
+end
+...
+```
+
+**Declarations**
+
+| Statement | Meaning |
+|---|---|
+| `event <name>` | something the game reports with `trigger("name")` |
+| `counter <name> [start]` | a whole number from -1,000,000 to 1,000,000; starts at 0 unless given |
+| `cue <name>` | a signal the song can send the game |
+| `group <name> = <section>, ...` | a set of sections, usable wherever a section is named in a rule |
+| `seed <n>` | the seed of the random choices (by default one made from the song's name) |
+
+Names are a letter, then letters, digits or `_`, at most 32 characters. Songs that declare the
+same counter share its value, as they share parameters.
+
+**`choose`: the state the music is in.** One per song, at most 16 lines:
+
+```salt
+choose [at now|beat|bar|end] [fade <time>]
+  <section> if <condition>
+  pick <a>, <b> if <condition>
+  <section>                          // the last line may have no condition
+end
+```
+
+After everything that happens, the player finds the first line that holds. When that is not the
+line it chose last time, the music goes there, at the moment given (`at bar` by default). It is a
+level, not an edge: when the rules are turned back on or the song starts again, the state the
+game is in brings the right section back. `held` on a line gives it hysteresis.
+
+**Rules.** A rule is a trigger, an optional condition and limit, then its actions: on one line
+after `:`, separated by `,`, or on the lines below it, closed by `end`.
+
+| Trigger | Runs |
+|---|---|
+| `when <condition>` | each time the condition turns from false to true |
+| `on <event>` | each time the game triggers the event |
+| `on enter <section>`, `on leave <section>` | when a section starts or stops sounding |
+| `on bar <n> in <section>` | at bar n of each pass through the section |
+| `every <n> bars\|beats [in <section>]` | on every n-th bar line or beat since the section began |
+
+After the trigger: `if <condition>`, then `at most once per beat` (or `per bar`, or
+`per 4 bars`). A limit counts the grid's beats and bars, not a sliding window, and skips the
+whole rule, counter changes included (`check` warns when a limited rule changes a counter).
+
+**Conditions** are parts joined by `and` (at most 8), each one optionally after `not`:
+
+- `<param> above|below|at least|at most <x>`, x from 0 to 1. It reads the value the game set,
+  not its glide.
+- `<counter> is|above|below|at least|at most <n>`
+- `in <section or group>`, `intensity above|below <x>`
+- `<event> within <n> bars|beats|seconds`: the event came in that span.
+- `chance <p>`, p from 0 to 1: on `on`, `every` and `on bar` rules only.
+- `held <time>` at the end: the condition has held that long. On `when` rules and `choose` lines.
+
+There is no `or`: write two rules, or two `choose` lines.
+
+**Actions**
+
+| Action | Meaning |
+|---|---|
+| `go <section> [at now\|beat\|bar\|end] [fade <time>] [then <section>] [restart]` | switch, `at bar` by default |
+| `then <section>` | play this after the current section ends |
+| `stinger <section> [at now\|beat\|bar\|end]` | play a section once on top, `at beat` by default |
+| `pick <a>, <b>, ...` | in place of a section: one at random, never the one this rule picked last |
+| `intensity <x> [over <time>]` | as the game's `set_intensity` |
+| `stop [at ...] [over <time>]` | as the game's `stop` |
+| `set <counter> <n>`, `add <counter> <n>` | change a counter (n may be negative) |
+| `cue <name>` | tell the game: it reads cues with `take_cues` |
+
+- Times take units: `2 bars`, `1 beat`, `1.5 s`. A bare number is seconds.
+- `go X` while X is playing does nothing (and cancels another switch on its way); `restart`
+  plays it from bar 1 again. A rule's `go` never replaces a switch the game asked for to another
+  song.
+- Rules only name their own song's sections. A song's rules run while it plays.
+- Each `when` rule fires at most once per moment, and which rules fire does not depend on the
+  order they are written in. Random choices come from the seed, so the same song and the same
+  calls at the same times make the same music on every run.
+
+`salt-lang rules song.slt --inputs calls.txt` plays the song with a list of game calls and prints
+what the rules did and why, line by line ([GAMES.md](GAMES.md#rules-and-events)). `check` lists
+the rules and warns about ones that fight (two rules sending the music to different sections at
+the same moment).
 
 ## Briefs: what the song is meant to be
 

@@ -102,6 +102,10 @@ music.stop(1);                         // fade out over a second
 | `setParam(name, value, seconds = 0.5)` | 0 to 1: moves a parameter the song declares (`param danger`) and the layers and mix that follow it; throws when no loaded song declares it |
 | `setVolume(value)`, `stop(seconds = 1)` | overall volume (1 is normal); fade out and stop |
 | `status()` | `{ song, section, bar, beat, intensity, playing }` |
+
+The web player does not run a song's [rules](../../docs/LANGUAGE.md#rules-music-that-answers-the-game)
+(`choose`, `on`, `when`, `every`) yet: a song with rules plays here as if it had none, and the game
+switches sections itself.
 | `destroy()` | stop and let go of the audio nodes and the worker |
 
 Browsers start audio only after the player clicks or presses a key. Call

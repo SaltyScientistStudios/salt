@@ -170,6 +170,8 @@ pub struct Parser<'a> {
     /// Parameters declared (`param danger`), and those ramps follow (name, line, token).
     params: HashSet<String>,
     followed: Vec<(String, u64, usize)>,
+    /// Rule statements outside sections (0-based first and last line), for [`crate::rules`].
+    rule_ranges: Vec<(usize, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -221,6 +223,7 @@ impl<'a> Parser<'a> {
             section_ramps: Vec::new(),
             params: HashSet::new(),
             followed: Vec::new(),
+            rule_ranges: Vec::new(),
         }
     }
 
@@ -306,6 +309,12 @@ impl<'a> Parser<'a> {
         self.error_reporter.report_all();
     }
 
+    /// The rule statements (`event hit`, `on hit: ...`, `choose ... end`) found outside
+    /// sections: 0-based first and last lines, for [`crate::rules::parse_ranges`].
+    pub fn rule_ranges(&self) -> &[(usize, usize)] {
+        &self.rule_ranges
+    }
+
     /// Sections defined in the source, in order.
     pub fn sections(&self) -> &[String] {
         &self.defined_sections
@@ -358,6 +367,13 @@ impl<'a> Parser<'a> {
                 if self.peek().lexeme == "param" && !self.instrument_names.contains("param") && !self.sample_names.contains("param") =>
             {
                 self.parse_param(chunk)
+            }
+            TokenType::Identifier
+                if crate::rules::STATEMENT_WORDS.contains(&self.peek().lexeme)
+                    && !self.instrument_names.contains(self.peek().lexeme)
+                    && !self.sample_names.contains(self.peek().lexeme) =>
+            {
+                self.skip_rule_statement()
             }
             TokenType::Identifier if self.instrument_names.contains(self.peek().lexeme) => self.parse_synth_notes(chunk),
             TokenType::Identifier if self.sample_names.contains(self.peek().lexeme) => {
@@ -1099,6 +1115,27 @@ impl<'a> Parser<'a> {
             if token.token_type == TokenType::Identifier && token.lexeme == "end_brief" {
                 return;
             }
+        }
+    }
+
+    /// A rule statement (`on hit: stinger thud`, `choose ... end`): left for
+    /// [`crate::rules`], which reads it from the source. Inside a section it is an error.
+    fn skip_rule_statement(&mut self) {
+        let (line, word) = (self.peek().line, self.peek().lexeme.to_string());
+        let lines: Vec<&str> = self.source.lines().collect();
+        let start = line.saturating_sub(1).min(lines.len().saturating_sub(1));
+        let end = if lines.is_empty() { 0 } else { crate::rules::statement_end(&lines, start) };
+        if let Some(section) = self.current_section.clone() {
+            let mut error = Error::new(line, format!("'{}' belongs to the whole song: write it outside section '{}'", word, section));
+            if let Some((column, length)) = self.span_of(self.peek()) {
+                error = error.at(column, length);
+            }
+            self.report(error);
+        } else {
+            self.rule_ranges.push((start, end));
+        }
+        while !self.is_at_end() && self.peek().line <= end + 1 {
+            self.advance();
         }
     }
 

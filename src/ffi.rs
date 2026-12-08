@@ -21,6 +21,34 @@ pub struct SaltMusic {
     music: GameMusic,
     last_error: Texts,
     status_text: Texts,
+    /// Cues taken from the player, handed out one at a time by `salt_music_next_cue`.
+    cues: std::sync::Mutex<std::collections::VecDeque<crate::game::Cue>>,
+}
+
+/// A cue the song sent (`cue drop`), filled in by `salt_music_next_cue`. Names longer than
+/// 32 bytes are cut short; `at` is on the player's clock (`salt_music_clock`), in seconds.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SaltCue {
+    pub name: [c_char; 33],
+    pub song: [c_char; 33],
+    pub section: [c_char; 33],
+    pub bar: u32,
+    pub beat: u32,
+    pub at: f64,
+}
+
+/// `text` into a fixed, NUL-terminated field (cut at 32 bytes, on a character boundary).
+fn fixed(text: &str) -> [c_char; 33] {
+    let mut out = [0 as c_char; 33];
+    let mut end = text.len().min(32);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    for (o, b) in out.iter_mut().zip(text[..end].bytes()) {
+        *o = b as c_char;
+    }
+    out
 }
 
 /// Text handed to C, one string per calling thread: a pointer one thread holds stays valid
@@ -127,6 +155,7 @@ pub extern "C" fn salt_music_new(sample_rate: u32) -> *mut SaltMusic {
             music: GameMusic::new(sample_rate),
             last_error: Texts::default(),
             status_text: Texts::default(),
+            cues: Default::default(),
         }))
     })
 }
@@ -342,6 +371,147 @@ pub unsafe extern "C" fn salt_music_set_param(m: *mut SaltMusic, name: *const c_
     })
 }
 
+/// Report an event the song declares (`event hit`): its `on hit` rules run. Returns 0, or
+/// -1 when no loaded song declares it (see `salt_music_last_error`).
+///
+/// # Safety
+/// `m` must come from `salt_music_new`; `event` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_trigger(m: *mut SaltMusic, event: *const c_char) -> c_int {
+    with_player(m, |p| {
+        let Some(event) = text(event) else { return p.fail("salt_music_trigger needs an event's name".to_string()) };
+        p.result(p.music.trigger(event))
+    })
+}
+
+/// Turn the song's rules on (1) or off (0).
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_set_rules(m: *mut SaltMusic, on: c_int) {
+    with_player(m, |p| {
+        p.music.set_rules(on != 0);
+        0
+    });
+}
+
+/// Start the rules over: counters back to where they start, timers and picks cleared.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_reset_rules(m: *mut SaltMusic) {
+    with_player(m, |p| {
+        p.music.reset_rules();
+        if let Ok(mut cues) = p.cues.lock() {
+            cues.clear();
+        }
+        0
+    });
+}
+
+/// Set a counter the song declares (`counter phase 1`), to restore a checkpoint. Returns
+/// 0, or -1 when no loaded song declares it.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`; `name` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_set_counter(m: *mut SaltMusic, name: *const c_char, value: i32) -> c_int {
+    with_player(m, |p| {
+        let Some(name) = text(name) else { return p.fail("salt_music_set_counter needs a counter's name".to_string()) };
+        p.result(p.music.set_counter(name, value))
+    })
+}
+
+/// A counter's value into `*value`. Returns 0, or -1 when no loaded song declares it.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`; `name` must be a valid NUL-terminated string and
+/// `value` a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_counter(m: *mut SaltMusic, name: *const c_char, value: *mut i32) -> c_int {
+    with_player(m, |p| {
+        let Some(name) = text(name) else { return p.fail("salt_music_counter needs a counter's name".to_string()) };
+        match (p.music.counter(name), value.as_mut()) {
+            (Some(v), Some(out)) => {
+                *out = v;
+                0
+            }
+            (None, _) => p.fail(format!("No loaded song declares counter '{}'", name)),
+            (_, None) => p.fail("salt_music_counter needs somewhere to put the value".to_string()),
+        }
+    })
+}
+
+/// The seed of the rules' random choices (`pick`, `chance`).
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_set_seed(m: *mut SaltMusic, seed: u32) {
+    with_player(m, |p| {
+        p.music.set_seed(seed);
+        0
+    });
+}
+
+/// Seconds from a call to when it takes effect (0.05 by default; 0 for the start of the
+/// next fill). A value that is not finite is ignored.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_set_input_latency(m: *mut SaltMusic, seconds: c_float) {
+    with_player(m, |p| match p.finite("salt_music_set_input_latency", "time", seconds) {
+        Ok(v) => {
+            p.music.set_input_latency(v as f64);
+            0
+        }
+        Err(e) => e,
+    });
+}
+
+/// The player's clock: seconds of music heard so far. A cue's `at` is on this clock.
+///
+/// # Safety
+/// `m` must come from `salt_music_new`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_clock(m: *mut SaltMusic) -> f64 {
+    match player(m) {
+        Some(p) => guard(0.0, || p.music.clock()),
+        None => 0.0,
+    }
+}
+
+/// The next cue the song sent, oldest first, into `*out`: 1 when there was one, 0 when
+/// there is none, -1 on an error (a NULL `out`).
+///
+/// # Safety
+/// `m` must come from `salt_music_new`; `out` must point to a `SaltCue`.
+#[no_mangle]
+pub unsafe extern "C" fn salt_music_next_cue(m: *mut SaltMusic, out: *mut SaltCue) -> c_int {
+    with_player(m, |p| {
+        let Some(out) = out.as_mut() else { return p.fail("salt_music_next_cue needs a SaltCue to fill".to_string()) };
+        let mut cues = p.cues.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cues.extend(p.music.take_cues());
+        match cues.pop_front() {
+            Some(cue) => {
+                *out = SaltCue {
+                    name: fixed(&cue.name),
+                    song: fixed(&cue.song),
+                    section: fixed(cue.section.as_deref().unwrap_or("")),
+                    bar: cue.bar.min(u32::MAX as usize) as u32,
+                    beat: cue.beat.min(u32::MAX as usize) as u32,
+                    at: cue.at,
+                };
+                1
+            }
+            None => 0,
+        }
+    })
+}
+
 /// Overall volume (0-1 and up). A value that is not finite is ignored and
 /// reported by `salt_music_last_error`.
 ///
@@ -458,6 +628,11 @@ mod tests {
             let error = CStr::from_ptr(salt_music_last_error(m)).to_str().unwrap();
             assert!(error.contains("parameter 'danger'"), "{}", error);
             assert_eq!(salt_music_set_param(m, std::ptr::null(), 1.0, 0.5), -1);
+
+            assert_eq!(salt_music_trigger(m, c"hit".as_ptr()), -1, "the song declares no events");
+            let mut cue = SaltCue { name: [0; 33], song: [0; 33], section: [0; 33], bar: 0, beat: 0, at: 0.0 };
+            assert_eq!(salt_music_next_cue(m, &mut cue), 0);
+            assert_eq!(salt_music_next_cue(m, std::ptr::null_mut()), -1);
 
             // Numbers that are not finite are refused, and the music plays on.
             assert_eq!(salt_music_go_to(m, c"b".as_ptr(), 0, f32::NAN), -1);

@@ -83,9 +83,27 @@ pub fn compile_with(source: &str, base_dir: Option<PathBuf>, echo: bool, file: O
 
     let mut vm = VM::new().with_base_dir(base_dir).with_echo(echo).with_samples(use_samples);
     vm.process(&chunk);
-    let song = vm.song();
+    let mut song = vm.song();
     let mut runtime = std::mem::take(&mut vm.errors);
     let mut warnings = std::mem::take(&mut vm.warnings);
+    let rule_problem = |(line, message, suggestion): crate::rules::Problem| {
+        let error = Error::new(line.max(1), message);
+        match suggestion {
+            Some(s) => error.with_suggestion(s),
+            None => error,
+        }
+    };
+    match crate::rules::parse_ranges(source, parser.rule_ranges()) {
+        Ok(parsed) if parsed.is_empty() => {}
+        Ok(parsed) => match crate::rules::link(&parsed, &rule_sections(&song), &song.params) {
+            Ok(set) => {
+                warnings.extend(crate::rules::warnings(&set));
+                song.rules = Some(std::sync::Arc::new(set));
+            }
+            Err(problems) => runtime.extend(problems.into_iter().map(rule_problem)),
+        },
+        Err(problems) => runtime.extend(problems.into_iter().map(rule_problem)),
+    }
 
     runtime.extend(song.ramp_problems());
     let length = song.duration_seconds();
@@ -119,6 +137,18 @@ pub fn compile_with(source: &str, base_dir: Option<PathBuf>, echo: bool, file: O
     }
 
     Compiled { song, errors, warnings, output: std::mem::take(&mut vm.output), pitches: std::mem::take(&mut vm.pitch_origins), brief }
+}
+
+/// The sections rules can name: the song's top-level sections in order, with their bars.
+pub fn rule_sections(song: &MusicEngine) -> Vec<crate::rules::SectionSpec> {
+    song.section_order
+        .iter()
+        .filter(|n| song.sections.get(*n).is_some_and(|s| s.parent.is_none()))
+        .map(|n| crate::rules::SectionSpec {
+            name: n.clone(),
+            bars: song.section_timing(n).map_or(1, |t| (t.bars * t.loops.max(1)).min(u32::MAX as usize) as u32),
+        })
+        .collect()
 }
 
 /// The most instrument lines in a section [`arrangement_notes`] compares pair by pair.
@@ -480,6 +510,9 @@ pub fn summary(song: &MusicEngine) -> String {
             })
             .collect();
         out.push_str(&format!("\nParameters: {}", params.join("; ")));
+    }
+    if let Some(rules) = &song.rules {
+        out.push_str(&format!("\n{}", crate::rules::summary(rules)));
     }
     out
 }
