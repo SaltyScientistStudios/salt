@@ -591,6 +591,13 @@ impl Server {
             "go_to" => game.go_to(section()?, when(args, When::NextBar)?, fade.unwrap_or(0.0) as f32).map_err(plain)?,
             "then" => game.then(section()?).map_err(plain)?,
             "stinger" => game.stinger(section()?, when(args, When::NextBeat)?).map_err(plain)?,
+            "event" => {
+                let name =
+                    args.get("event").and_then(|v| v.as_str()).ok_or("event needs an `event` (its name, declared with `event name`)")?;
+                game.trigger(name).map_err(plain)?;
+                // Long enough for the input latency: what the rules did is in the reply.
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
             "volume" => {
                 let value = number(args, "value")?.ok_or("volume needs a `value` from 0 to 2")?;
                 if !(0.0..=2.0).contains(&value) {
@@ -607,7 +614,7 @@ impl Server {
             }
             other => {
                 return Err(format!(
-                    "Unknown action '{}': use load, intensity, param, go_to, then, stinger, volume, stop, play or status",
+                    "Unknown action '{}': use load, intensity, param, event, go_to, then, stinger, volume, stop, play or status",
                     other
                 ))
             }
@@ -750,7 +757,29 @@ fn game_status(game: &GameMusic, action: &str) -> String {
     };
     let params: Vec<String> = s.params.iter().map(|(name, value)| format!("{} {:.2}", name, value)).collect();
     let params = if params.is_empty() { String::new() } else { format!(", parameters: {}", params.join(", ")) };
-    format!("{}, intensity {}{}.{}", now, s.intensity, params, note)
+    let mut text = format!("{}, intensity {}{}.{}", now, s.intensity, params, note);
+    // The rules: counters, the cues sent and what the rules did since the last call.
+    if !s.counters.is_empty() {
+        let counters: Vec<String> = s.counters.iter().map(|(n, v)| format!("{} {}", n, v)).collect();
+        text.push_str(&format!("\nCounters: {}.", counters.join(", ")));
+    }
+    if let Some(error) = &s.rules_error {
+        text.push_str(&format!("\n{}.", error));
+    }
+    let cues: Vec<String> =
+        game.take_cues().iter().map(|c| format!("{} ({} bar {})", c.name, c.section.as_deref().unwrap_or("-"), c.bar)).collect();
+    if !cues.is_empty() {
+        text.push_str(&format!("\nCues sent: {}.", cues.join(", ")));
+    }
+    let trace = game.take_trace();
+    if !trace.is_empty() {
+        text.push_str("\nThe rules did:");
+        for t in trace.iter().rev().take(12).rev() {
+            let outcome = if t.outcome == "done" { String::new() } else { format!(" ({})", t.outcome) };
+            text.push_str(&format!("\n  line {}: {} [{}]{}", t.line, t.what, t.cause, outcome));
+        }
+    }
+    text
 }
 
 /// The game music player with an audio output of its own, kept open for the life of the server.
@@ -1231,9 +1260,10 @@ fn tool_list() -> Value {
     render_props["sections"] = json!({"type": "array", "items": {"type": "string"}, "description": "Render only these sections, in this order (default: the song's `play` order). Each plays as many times as it loops."});
     render_props["layer"] = json!({"type": "integer", "description": "Render only the parts in this intensity layer (0-9): one stem, as export_song writes it. Default: every part."});
     let mut game_props = song_properties();
-    game_props["action"] = json!({"type": "string", "enum": ["load", "intensity", "param", "go_to", "then", "stinger", "volume", "stop", "play", "status"], "description": "load: play the song (`source`/`path`) as game music. intensity: set it to `value`. param: move the song's parameter `param` (declared with `param name`) to `value` 0-1. go_to: switch to `section` at `when` and repeat it. then: play `section` after the current one ends. stinger: play `section` once on top. volume: `value` 0-2. stop: fade out over `fade`. play: start the loaded song again. status (default)."});
+    game_props["action"] = json!({"type": "string", "enum": ["load", "intensity", "param", "event", "go_to", "then", "stinger", "volume", "stop", "play", "status"], "description": "load: play the song (`source`/`path`) as game music. intensity: set it to `value`. param: move the song's parameter `param` (declared with `param name`) to `value` 0-1. event: report `event` (declared with `event name`) so the song's rules (`on hit: stinger thud`) run; the reply says what they did. go_to: switch to `section` at `when` and repeat it. then: play `section` after the current one ends. stinger: play `section` once on top. volume: `value` 0-2. stop: fade out over `fade`. play: start the loaded song again. status (default)."});
     game_props["value"] = json!({"type": "number", "description": "For intensity (and load): 0 to 9, fractions blend a layer in part way; parts in `layer N` play from N up. For param: 0 to 1. For volume: 0 to 2."});
     game_props["section"] = json!({"type": "string", "description": "For go_to, then and stinger."});
+    game_props["event"] = json!({"type": "string", "description": "For event: the event's name, as the song declares it (`event hit`)."});
     game_props["param"] =
         json!({"type": "string", "description": "For param: the name of a parameter the song declares (`param danger`)."});
     game_props["when"] = json!({"type": "string", "enum": ["now", "beat", "bar", "end"], "description": "For go_to (default bar) and stinger (default beat): now, the next beat, the next bar line, or the end of the playing section."});
@@ -1686,6 +1716,35 @@ that come in only when the game raises the intensity to N: `strings layer 1 p w1
 after it. Write game sections as loops (whole bars, ending where the start can follow), keep layer 0
 calm and complete on its own, and add tension in layers 1-2 (pulse, percussion, brass).
 Short stinger sections (1-2 bars) can be played on top.
+
+Rules let the song decide what to play, so the game only reports what happens. Outside the sections:
+```salt
+event hit                       // the game calls trigger("hit")
+counter alarm                   // a whole number the song keeps
+cue drop                        // the song tells the game (take_cues)
+group calm = day, day_b
+choose at bar                   // the state: the first line that holds wins, checked after everything
+  combat if danger at least 0.6 held 1 bar
+  pick day, day_b               // one at random
+end
+on hit at most once per beat: stinger thud, add alarm 1
+when alarm at least 3: cue drop, intensity 2 over 1 bar
+on enter combat: stinger roar at bar
+on bar 9 in buildup: cue drop
+every 8 bars in calm if chance 0.25: stinger bird at bar
+when not hit within 4 bars and in combat: go searching at end
+```
+Triggers: `when <condition>` (turns true), `on <event>`, `on enter|leave <section>`, `on bar N in
+<section>`, `every N bars|beats [in <section>]`; then `if <condition>` and `at most once per beat|bar`.
+Conditions joined by `and`, each may start with `not`: `<param> above|below|at least|at most x`,
+`<counter> is|above|below|at least|at most n`, `in <section or group>`, `intensity above|below x`,
+`<event> within N bars|beats|seconds`, `chance p` (not in `when` or `choose`), `held <time>` at the end.
+Actions after `:`, separated by commas (or on the lines below, closed by `end`): `go <section> [at
+now|beat|bar|end] [fade T] [then <section>] [restart]`, `then <section>`, `stinger <section> [at ...]`,
+`pick a, b` in place of a section, `intensity x [over T]`, `stop [at ...] [over T]`, `set|add <counter>
+n`, `cue <name>`. Times take units (`2 bars`, `1 beat`, `1.5 s`). `go X` while X plays does nothing.
+game_music's action "event" triggers an event; game_status shows the counters, cues and what the rules
+did. Rules only name the song's own sections. The web player does not run rules yet.
 
 ## Music the game plays live (and which samples may ship)
 A game can play a song note by note while it runs with salt's real-time player

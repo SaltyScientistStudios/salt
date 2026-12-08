@@ -586,6 +586,8 @@ pub struct MusicEngine {
     pub params: Vec<crate::automation::Param>,
     /// Ramps that follow them (`ramp mix lowpass 20000 to 600 with underwater`).
     pub controls: Vec<crate::automation::Control>,
+    /// What the song does as the game reports what happens (`on hit: stinger thud`).
+    pub rules: Option<Arc<crate::rules::RuleSet>>,
 }
 
 /// A drum hit's sound: a recorded hit (16-bit, at its own rate) or one already at the
@@ -862,6 +864,7 @@ impl MusicEngine {
             declared_keys: HashMap::new(),
             params: Vec::new(),
             controls: Vec::new(),
+            rules: None,
         }
     }
 

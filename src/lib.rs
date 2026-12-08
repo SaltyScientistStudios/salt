@@ -118,6 +118,7 @@ pub mod midi;
 pub mod music;
 pub mod realtime;
 pub mod reverb;
+pub mod rules;
 pub mod sampler;
 pub mod setup;
 pub mod snes;

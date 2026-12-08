@@ -63,6 +63,9 @@ Usage:
   salt-lang check <song.slt>                 report errors and show the arrangement
   salt-lang render <song.slt> --profile      also print where time and memory go
   salt-lang game <song.slt>                  try a song as game music: switch sections, intensity, stingers
+  salt-lang rules <song.slt> [--inputs calls.txt] [--seconds N]
+                                             a dry run of the song's rules: the calls in calls.txt
+                                             (`4 event hit`, one per line) and what the rules do
   salt-lang mood [song.slt] [--port 7879]    background music with moods (focus, work, tension), switched over HTTP;
                                              `salt-lang mood --help` for the controls
   salt-lang perform <song.slt> [--bench]     play a song in real time and change it as it plays:
@@ -127,6 +130,7 @@ fn main() {
         Some("check") => with_file(&args[1..], |path, _| cmd_check(path)),
         Some("instruments") => cmd_instruments(&args[1..]),
         Some("game") => with_file(&args[1..], |path, _| cmd_game(path)),
+        Some("rules") => with_file(&args[1..], cmd_rules),
         Some("mood") => mood::run(&args[1..]),
         Some("perform") => with_file(&args[1..], |path, rest| cmd_perform(path, rest.iter().any(|a| a == "--bench"))),
         Some("export") => with_file(&args[1..], cmd_export),
@@ -574,9 +578,13 @@ fn cmd_game(path: &Path) -> i32 {
         let params: Vec<String> = info.params.iter().map(|p| format!("{} (starts at {})", p.name, p.default)).collect();
         println!("Parameters: {}", params.join(", "));
     }
+    if !info.events.is_empty() {
+        println!("Events: {}", info.events.join(", "));
+    }
     println!(
         "Commands: <section> (switch at the next bar), now|beat|end <section>, then <section>,
-          sting <section>, i <0-9> (intensity), p <param> <0-1>, play, stop, status, quit"
+          sting <section>, i <0-9> (intensity), p <param> <0-1>, e <event>, play, stop, status,
+          trace (what the rules did), quit"
     );
     let _ = music.play(&name);
     let stdin = io::stdin();
@@ -604,6 +612,14 @@ fn cmd_game(path: &Path) -> i32 {
                 );
                 Ok(())
             }
+            ["e", event] | ["event", event] => music.trigger(event),
+            ["trace"] => {
+                for t in music.take_trace() {
+                    let outcome = if t.outcome == "done" { String::new() } else { format!(" ({})", t.outcome) };
+                    println!("  {:7.2}s line {:<3} {} [{}]{}", t.at, t.line, t.what, t.cause, outcome);
+                }
+                Ok(())
+            }
             ["p", param, n] | ["param", param, n] => match n.parse::<f32>() {
                 Ok(v) if (0.0..=1.0).contains(&v) => music.set_param(param, v, 0.5),
                 _ => Err("a parameter is a number from 0 to 1".to_string()),
@@ -626,10 +642,56 @@ fn cmd_game(path: &Path) -> i32 {
         if let Err(e) = result {
             println!("{}", e);
         }
+        for cue in music.take_cues() {
+            println!("cue {} ({} bar {} beat {})", cue.name, cue.section.unwrap_or_default(), cue.bar, cue.beat);
+        }
     }
     music.stop(0.3);
     std::thread::sleep(std::time::Duration::from_millis(350));
     0
+}
+
+/// A dry run of a song's rules (see `salt::game::dry_run`).
+fn cmd_rules(path: &Path, rest: &[String]) -> i32 {
+    if let Some(missing) = needs_value(rest, "--inputs").or_else(|| needs_value(rest, "--seconds")) {
+        eprintln!("{}", missing);
+        return 64;
+    }
+    let source = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Cannot read {}: {}", path.display(), e);
+            return 66;
+        }
+    };
+    let timeline = match option(rest, "--inputs") {
+        Some(file) => match fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("Cannot read {}: {}", file, e);
+                return 66;
+            }
+        },
+        None => String::new(),
+    };
+    let seconds = match option(rest, "--seconds").map(|s| s.parse::<f64>()) {
+        None => None,
+        Some(Ok(s)) if s.is_finite() && s >= 0.0 => Some(s),
+        Some(_) => {
+            eprintln!("--seconds takes a number of seconds");
+            return 64;
+        }
+    };
+    match salt::game::dry_run(&source, path.parent().map(|p| p.to_path_buf()), &timeline, seconds) {
+        Ok(text) => {
+            print!("{}", text);
+            0
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            65
+        }
+    }
 }
 
 /// Play a song in real time (see `salt::realtime`), changed by typed commands.

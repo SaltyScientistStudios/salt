@@ -88,6 +88,11 @@ does the same as the command beside it.
 - For game music that follows the game's own numbers, declare a parameter outside the sections
   (`param danger`, `param underwater 0.2`) and ramps that follow it: `ramp layer 2 volume 0 to 1 with
   danger`, `ramp mix lowpass 20000 to 600 with underwater`. The game calls `set_param`.
+- When the music should decide for itself, write rules outside the sections instead of asking the
+  game to switch: `choose` picks the section from the game's state (`combat if danger at least 0.6
+  held 1 bar`), `on hit: stinger thud` answers an `event` the game triggers, `counter`s count,
+  and `cue drop` tells the game something. `salt-lang rules song.slt --inputs calls.txt` shows
+  what the rules do with a list of game calls; check that before calling the song done.
 - Hear it as the game will before calling it done: play it as game music at intensity 0 (is layer 0
   complete on its own?), raise the intensity, switch sections at the next bar and at the section's
   end, and fire the stingers. Then export the stems and `song.json` for the game.

@@ -85,6 +85,41 @@ int salt_music_set_param(SaltMusic *music, const char *name, float value, float 
 void salt_music_set_volume(SaltMusic *music, float volume);
 void salt_music_stop(SaltMusic *music, float fade_seconds);
 
+/* Rules: the song decides what the music does as the game reports what happens.
+ * Report an event the song declares (`event hit`): its `on hit` rules run. -1 when no
+ * loaded song declares it; an event only another song listens for is dropped. */
+int salt_music_trigger(SaltMusic *music, const char *event);
+/* Turn the rules on (1) or off (0); back on, `choose` applies again. */
+void salt_music_set_rules(SaltMusic *music, int on);
+/* Counters back to where they start; timers, picks and waiting cues cleared. */
+void salt_music_reset_rules(SaltMusic *music);
+/* A counter the song declares (`counter phase 1`): set it (to restore a checkpoint), or
+ * read it into *value. -1 when no loaded song declares it. */
+int salt_music_set_counter(SaltMusic *music, const char *name, int32_t value);
+int salt_music_counter(SaltMusic *music, const char *name, int32_t *value);
+/* The seed of the rules' random choices (`pick`, `chance`). */
+void salt_music_set_seed(SaltMusic *music, uint32_t seed);
+/* Seconds from a call to when it takes effect: 0.05 by default (so the music does not
+ * depend on the audio buffer size), 0 for the start of the next fill. A game that also
+ * ships on the web sets 0.25, the web player's, for the same music on both. */
+void salt_music_set_input_latency(SaltMusic *music, float seconds);
+/* The player's clock: seconds of music heard so far. */
+double salt_music_clock(SaltMusic *music);
+
+/* A cue the song sent (`cue drop`). Names longer than 32 bytes are cut short; `at` is when
+ * it is heard, on salt_music_clock's clock. Cues are untrusted data from the song (a mod's
+ * song can send any cue it declares): match `name` against the ones the game expects. */
+typedef struct SaltCue {
+    char name[33];
+    char song[33];
+    char section[33];
+    uint32_t bar;   /* from 1 */
+    uint32_t beat;  /* from 1 */
+    double at;
+} SaltCue;
+/* The next cue, oldest first, into *out: 1 when there was one, 0 when none, -1 on error. */
+int salt_music_next_cue(SaltMusic *music, SaltCue *out);
+
 /* Write frames * channels interleaved floats into out (mono: the same value on every
  * channel of a frame). Never fails; call it from the audio callback. */
 void salt_music_fill(SaltMusic *music, float *out, size_t frames, uint32_t channels);

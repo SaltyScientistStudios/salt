@@ -216,6 +216,85 @@ render `.slt` songs in the browser instead (built-in sounds only), the npm packa
 (or each release's `-web.zip`) includes `salt.wasm`: call `loadSong`. See
 [bindings/web/README.md](../bindings/web/README.md) for the build, the API and the Phaser setup.
 
+## Rules and events
+
+A song with [rules](LANGUAGE.md#rules-music-that-answers-the-game) decides for itself what to
+play: the game reports what happens and reads back what the song tells it.
+
+```rust
+music.set_param("danger", 0.8, 0.5)?;      // `choose` moves to combat once danger has held a bar
+music.trigger("hit")?;                      // an `event` the song declares: its `on hit` rules run
+for cue in music.take_cues() {              // `cue drop`: the song tells the game
+    if cue.name == "drop" { /* shake the camera at cue.at on music.clock() */ }
+}
+music.set_counter("phase", 2)?;             // restore a checkpoint; music.counter("phase") reads it
+music.set_rules(false);                     // a cutscene: only the game's own calls from here
+music.set_rules(true);                      // back on: `choose` brings the right music back
+music.reset_rules();                        // a new level: counters, timers and picks start over
+```
+
+- **Timing.** Every call (`go_to`, `set_param`, `trigger` and the rest) takes effect 50 ms after
+  it is made, on the music's own clock, so what the rules do does not depend on the audio buffer
+  size or how often the game calls. `set_input_latency(0.25)` matches the web player, for a game
+  that ships on both; `set_input_latency(0.0)` makes each call take effect at the next `fill`.
+- **The game still has the last word.** `go_to`, `then`, `stinger` and `stop` work as before.
+  A rule never replaces a switch the game asked for to another song, and after `stop` the rules
+  wait until the next `play` or `go_to`.
+- **Cues** carry the song, section, bar and beat they were sent at, and `at`: when they are
+  heard, on `clock()`. Treat a cue's name as data: match it against the cues the game expects.
+  Up to 64 wait to be taken (`status().dropped_cues` counts the rest).
+- **Seeds.** `pick` and `chance` draw from the song's `seed` (or one made from its name), so the
+  same calls at the same times make the same music on every run. `set_seed` changes it for all
+  songs, for a different run each play-through.
+- **Debugging.** `status()` shows the counters, whether the rules are on, and `rules_error`
+  (rules that fail turn themselves off rather than stop the music). `take_trace()` returns the
+  last things the rules did and why: the rule's line, its cause, and what came of it.
+- **Exported songs** keep their rules: `song.json` carries them, and `load_rendered` and
+  `load_streamed` run them the same way.
+
+**Try the rules without a game.** `salt-lang rules song.slt --inputs calls.txt` plays the song
+with a list of calls, one per line, and prints what the rules did. With the example song from
+[the rules section of LANGUAGE.md](LANGUAGE.md#rules-music-that-answers-the-game):
+
+```text
+0    play
+1    param danger 0.8
+6    event hit
+6.1  event hit        // the same beat: `at most once per beat` skips it
+10   counter alarm 0
+12   rules off
+```
+
+```text
+   1.000  > param danger 0.8
+   3.000  day bar 1            go combat at bar             [beat, line 11]
+          -- combat --
+   4.000  combat bar 1         line 17 fires                [enter combat, line 17]
+   4.000  combat bar 1         go searching at end          [enter combat, line 17]
+   6.000  > event hit
+   6.000  combat bar 1         line 15 fires                [event hit, line 15]
+   6.000  combat bar 1         stinger thud at beat         [event hit, line 15]
+   6.000  combat bar 1         alarm = 1                    [event hit, line 15]
+          -- searching --
+   6.100  > event hit
+```
+
+Each line is the time, where the music was, what happened, and why: what caused it and the rule's
+line. A danger set at 1 s holds for a bar by 3 s, so `choose` sends the music to combat at the
+next bar line; the second hit, in the same beat, is skipped.
+
+The calls are `play`, `go <section> [now|beat|bar|end]`, `then`, `stinger`, `intensity`,
+`param`, `event`, `counter`, `rules on|off`, `reset`, `seed` and `stop`. `--seconds` sets how
+long it plays (by default until 8 s after the last call). In the MCP, `game_music` takes
+`action: "event"`, and `game_status` shows the counters, the cues sent and what the rules did.
+`salt-lang game song.slt` takes `e <event>` and `trace` too.
+
+From C, C# and the other bindings: `salt_music_trigger`, `salt_music_set_rules`,
+`salt_music_reset_rules`, `salt_music_set_counter`, `salt_music_counter`, `salt_music_set_seed`,
+`salt_music_set_input_latency`, `salt_music_clock` and `salt_music_next_cue` (C#: `Trigger`,
+`RulesEnabled`, `ResetRules`, `SetCounter`, `Counter`, `SetSeed`, `SetInputLatency`, `Clock`,
+`TakeCues`). The web player does not run rules yet: on the web, a song plays as if it had none.
+
 ## Shipping
 
 There are two ways to ship music:

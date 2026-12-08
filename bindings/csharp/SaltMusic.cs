@@ -11,6 +11,25 @@ namespace Salt
 {
     public enum When { Now = 0, NextBeat = 1, NextBar = 2, SectionEnd = 3 }
 
+    /// <summary>A signal the song sent (`cue drop`): match Name against the cues the game expects.</summary>
+    public struct Cue
+    {
+        public string Name, Song, Section;
+        public int Bar, Beat;
+        /// <summary>When it is heard, on the player's Clock, in seconds.</summary>
+        public double At;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    unsafe struct NativeCue
+    {
+        public fixed byte name[33];
+        public fixed byte song[33];
+        public fixed byte section[33];
+        public uint bar, beat;
+        public double at;
+    }
+
     public class SaltException : Exception
     {
         public SaltException(string message) : base(message) { }
@@ -43,6 +62,15 @@ namespace Salt
         [DllImport(Lib)] static extern void salt_music_stop(IntPtr m, float fadeSeconds);
         [DllImport(Lib)] static extern unsafe void salt_music_fill(IntPtr m, float* output, UIntPtr frames, uint channels);
         [DllImport(Lib)] static extern IntPtr salt_music_status(IntPtr m);
+        [DllImport(Lib)] static extern int salt_music_trigger(IntPtr m, byte[] eventName);
+        [DllImport(Lib)] static extern void salt_music_set_rules(IntPtr m, int on);
+        [DllImport(Lib)] static extern void salt_music_reset_rules(IntPtr m);
+        [DllImport(Lib)] static extern int salt_music_set_counter(IntPtr m, byte[] name, int value);
+        [DllImport(Lib)] static extern unsafe int salt_music_counter(IntPtr m, byte[] name, int* value);
+        [DllImport(Lib)] static extern void salt_music_set_seed(IntPtr m, uint seed);
+        [DllImport(Lib)] static extern void salt_music_set_input_latency(IntPtr m, float seconds);
+        [DllImport(Lib)] static extern double salt_music_clock(IntPtr m);
+        [DllImport(Lib)] static extern unsafe int salt_music_next_cue(IntPtr m, NativeCue* cue);
         [DllImport(Lib)] static extern IntPtr salt_music_last_error(IntPtr m);
 
         IntPtr handle;
@@ -122,6 +150,49 @@ namespace Salt
         public void SetIntensity(float intensity, float seconds = 2f) => Use(h => salt_music_set_intensity(h, intensity, seconds));
         /// <summary>Move a parameter the song declares (`param danger`) to 0-1 over `seconds`; what follows it follows.</summary>
         public void SetParam(string name, float value, float seconds = 0.5f) => Check(h => salt_music_set_param(h, Utf8(name), value, seconds));
+        /// <summary>Report an event the song declares (`event hit`): its `on hit` rules run.</summary>
+        public void Trigger(string eventName) => Check(h => salt_music_trigger(h, Utf8(eventName)));
+        /// <summary>Whether the song's rules run (they do); back on, `choose` applies again.</summary>
+        public bool RulesEnabled { set => Use(h => salt_music_set_rules(h, value ? 1 : 0)); }
+        /// <summary>Counters back to where they start; timers, picks and waiting cues cleared.</summary>
+        public void ResetRules() => Use(h => salt_music_reset_rules(h));
+        /// <summary>Set a counter the song declares (`counter phase 1`), to restore a checkpoint.</summary>
+        public void SetCounter(string name, int value) => Check(h => salt_music_set_counter(h, Utf8(name), value));
+        /// <summary>A counter's value.</summary>
+        public unsafe int Counter(string name) => Use(h =>
+        {
+            int value;
+            if (salt_music_counter(h, Utf8(name), &value) != 0) throw new SaltException(Text(salt_music_last_error(h)));
+            return value;
+        });
+        /// <summary>The seed of the rules' random choices (`pick`, `chance`).</summary>
+        public void SetSeed(uint seed) => Use(h => salt_music_set_seed(h, seed));
+        /// <summary>Seconds from a call to when it takes effect (0.05 by default; 0.25 matches the web player).</summary>
+        public void SetInputLatency(float seconds) => Use(h => salt_music_set_input_latency(h, seconds));
+        /// <summary>The player's clock: seconds of music heard so far (a cue's At is on it).</summary>
+        public double Clock => Use(h => salt_music_clock(h));
+        /// <summary>The cues the song sent since the last call, oldest first.</summary>
+        public unsafe Cue[] TakeCues() => Use(h =>
+        {
+            var cues = new System.Collections.Generic.List<Cue>();
+            NativeCue native;
+            while (salt_music_next_cue(h, &native) == 1)
+            {
+                cues.Add(new Cue
+                {
+                    Name = Field(native.name), Song = Field(native.song), Section = Field(native.section),
+                    Bar = (int)native.bar, Beat = (int)native.beat, At = native.at,
+                });
+            }
+            return cues.ToArray();
+        });
+
+        static unsafe string Field(byte* text)
+        {
+            int n = 0;
+            while (n < 33 && text[n] != 0) n++;
+            return System.Text.Encoding.UTF8.GetString(text, n);
+        }
         public void SetVolume(float volume) => Use(h => salt_music_set_volume(h, volume));
         public void Stop(float fadeSeconds = 1f) => Use(h => salt_music_stop(h, fadeSeconds));
         /// <summary>"song/section bar beat", or "" when stopped.</summary>
