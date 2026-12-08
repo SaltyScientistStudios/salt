@@ -130,6 +130,63 @@ pub fn apply_chain(buffer: &mut Vec<f32>, chain: &[Effect], sample_rate: u32) {
     ChainRun::default().step(buffer, chain, sample_rate, usize::MAX);
 }
 
+/// A line's ramps as its chain reads them: frame `k` of the buffer is
+/// `k * seconds_per_frame` seconds into the line.
+#[derive(Debug, Clone, Copy)]
+pub struct Moving<'a> {
+    pub automation: &'a crate::automation::Automation,
+    pub seconds_per_frame: f64,
+}
+
+impl<'a> Moving<'a> {
+    /// The ramp an effect of the chain follows, if any.
+    fn course(&self, effect: &Effect) -> Option<&'a crate::automation::Course> {
+        use crate::automation::Setting;
+        let setting = match effect {
+            Effect::LowPass(_) => Setting::LowPass,
+            Effect::HighPass(_) => Setting::HighPass,
+            Effect::Drive(_) => Setting::Drive,
+            Effect::Crush(_) => Setting::Crush,
+            _ => return None,
+        };
+        self.automation.get(setting)
+    }
+
+    /// Seconds into the line at the middle of block `block` (of [`MOVING_BLOCK`] frames).
+    fn block_seconds(&self, block: usize) -> f64 {
+        (block * MOVING_BLOCK + MOVING_BLOCK / 2) as f64 * self.seconds_per_frame
+    }
+}
+
+/// Frames a ramped filter or crusher keeps one setting for.
+const MOVING_BLOCK: usize = 32;
+
+/// A line's chain with its ramps in it: a ramped effect the line has takes the ramp's value
+/// at `seconds` where it stands in the chain; one it does not have goes at the end (filters
+/// first, then the amp, then the crusher). With `keep_off`, a drive or crush ramped to 0 stays
+/// in the chain (it moves through 0); otherwise it is left out, as `drive 0` is.
+pub fn chain_at(chain: &[Effect], automation: &crate::automation::Automation, seconds: f64, keep_off: bool) -> Vec<Effect> {
+    use crate::automation::Setting;
+    let mut out: Vec<Effect> = chain.to_vec();
+    for setting in [Setting::LowPass, Setting::HighPass, Setting::Drive, Setting::Crush] {
+        let Some(value) = automation.at(setting, seconds) else { continue };
+        let effect = match setting {
+            Setting::LowPass => Effect::LowPass(value),
+            Setting::HighPass => Effect::HighPass(value),
+            Setting::Drive => Effect::Drive(value),
+            _ => Effect::Crush(value),
+        };
+        match out.iter_mut().find(|e| e.same_kind(&effect)) {
+            Some(e) => *e = effect,
+            None => out.push(effect),
+        }
+    }
+    if !keep_off {
+        out.retain(|e| e.active());
+    }
+    out
+}
+
 /// A chain run over a buffer a slice at a time, so a long line can be prepared over many
 /// audio blocks. The result is the same, sample for sample, as running it all at once:
 /// the amp and the crusher first find the buffer's peak (a scan, in slices), and every
@@ -159,24 +216,83 @@ enum Pass {
     Biquad(BiquadState),
     /// Scaling by a gain.
     Scale(f32),
+    /// A ramped filter, and the block its setting is for.
+    MovingBiquad(BiquadState, usize),
+    /// A ramped amp's last pass: the amp again, at the level the pass before found, mixed
+    /// with the dry line as the drive nears 0.
+    AmpMix(AmpState, f32),
+    /// A ramped crusher, the line's peak and the block its setting is for.
+    MovingCrush(CrushState, f32, usize),
 }
 
 impl ChainRun {
     /// Work through at most `budget` frames of the chain. Returns whether all of it has run,
     /// and the frames of budget used.
     pub fn step(&mut self, buffer: &mut Vec<f32>, chain: &[Effect], sample_rate: u32, budget: usize) -> (bool, usize) {
+        self.step_moving(buffer, chain, sample_rate, budget, None)
+    }
+
+    /// As [`ChainRun::step`], with the line's ramps (`moving`): ramped filters, amps and
+    /// crushers follow them, and a ramped volume is applied after the chain.
+    pub fn step_moving(
+        &mut self,
+        buffer: &mut Vec<f32>,
+        chain: &[Effect],
+        sample_rate: u32,
+        budget: usize,
+        moving: Option<Moving>,
+    ) -> (bool, usize) {
         let mut left = budget;
-        while let Some(effect) = chain.get(self.effect) {
+        let volume = moving.and_then(|m| m.automation.get(crate::automation::Setting::Volume).map(|c| (c, m.seconds_per_frame)));
+        loop {
+            let effect = match chain.get(self.effect) {
+                Some(effect) => effect,
+                // After the chain, the volume ramp.
+                None if self.effect == chain.len() && volume.is_some() && !buffer.is_empty() => {
+                    let Some((course, spf)) = volume else { unreachable!() };
+                    if left == 0 {
+                        return (false, budget);
+                    }
+                    let take = left.min(buffer.len() - self.at);
+                    for (k, s) in buffer[self.at..self.at + take].iter_mut().enumerate() {
+                        *s *= course.at((self.at + k) as f64 * spf);
+                    }
+                    left -= take.max(1);
+                    self.at += take;
+                    if self.at >= buffer.len() {
+                        self.at = 0;
+                        self.effect += 1;
+                    }
+                    continue;
+                }
+                None => break,
+            };
             if left == 0 {
                 return (false, budget);
             }
             let n = buffer.len();
             let take = left.min(n - self.at);
             let from = self.at;
-            let slice = &mut buffer[from..from + take];
+            let course = moving.and_then(|m| m.course(effect).map(|c| (m, c)));
             let pass_done = self.at + take >= n;
             left -= take.max(1);
             self.at += take;
+            if let Some((m, course)) = course {
+                let slice = &mut buffer[from..from + take];
+                let next = moving_pass(&mut self.state, self.pass, slice, from, effect, course, m, sample_rate, pass_done);
+                if self.at >= n {
+                    self.at = 0;
+                    if next {
+                        self.pass += 1;
+                    } else {
+                        self.effect += 1;
+                        self.pass = 0;
+                        self.state = Pass::Start;
+                    }
+                }
+                continue;
+            }
+            let slice = &mut buffer[from..from + take];
             let next = match *effect {
                 Effect::Drive(drive) => amp_pass(&mut self.state, self.pass, slice, drive, sample_rate, pass_done),
                 Effect::Crush(amount) => crush_pass(&mut self.state, self.pass, slice, amount, sample_rate, pass_done),
@@ -218,6 +334,110 @@ impl ChainRun {
             }
         }
         (true, budget - left)
+    }
+}
+
+/// A pass of a ramped effect over `slice`, which starts `from` frames into the buffer.
+/// Returns whether another pass follows.
+#[allow(clippy::too_many_arguments)]
+fn moving_pass(
+    state: &mut Pass,
+    pass: u8,
+    slice: &mut [f32],
+    from: usize,
+    effect: &Effect,
+    course: &crate::automation::Course,
+    moving: Moving,
+    sample_rate: u32,
+    pass_done: bool,
+) -> bool {
+    let spf = moving.seconds_per_frame;
+    match *effect {
+        Effect::LowPass(_) | Effect::HighPass(_) => {
+            let high = matches!(effect, Effect::HighPass(_));
+            if !matches!(state, Pass::MovingBiquad(..)) {
+                let hz = course.at(moving.block_seconds(from / MOVING_BLOCK));
+                *state = Pass::MovingBiquad(BiquadState::new(hz, sample_rate, high), from / MOVING_BLOCK);
+            }
+            let Pass::MovingBiquad(filter, block) = state else { unreachable!() };
+            for (k, s) in slice.iter_mut().enumerate() {
+                let b = (from + k) / MOVING_BLOCK;
+                if b != *block {
+                    *block = b;
+                    filter.retune(course.at(moving.block_seconds(b)), sample_rate, high);
+                }
+                filter.run(std::slice::from_mut(s));
+            }
+            false
+        }
+        Effect::Drive(_) => match pass {
+            0 => {
+                let peak = peak_pass(state, slice);
+                if pass_done {
+                    *state = Pass::Amp(AmpState::new(peak.max(1e-6), 0.0, sample_rate));
+                }
+                true
+            }
+            1 => {
+                // The amp's output peak, heard but not written (the dry line is mixed in later).
+                let Pass::Amp(amp) = state else { unreachable!("the amp's peak comes first") };
+                for (k, s) in slice.iter().enumerate() {
+                    let drive = course.at((from + k) as f64 * spf);
+                    amp.step(*s, (1.0 + drive * 24.0) / amp.peak_in);
+                }
+                if pass_done {
+                    let level = amp.peak_in / amp.peak_out.max(1e-6) * 0.7;
+                    *state = Pass::AmpMix(AmpState::new(amp.peak_in, 0.0, sample_rate), level);
+                }
+                true
+            }
+            _ => {
+                let Pass::AmpMix(amp, level) = state else { unreachable!("the amp's level comes before its mix") };
+                for (k, s) in slice.iter_mut().enumerate() {
+                    let drive = course.at((from + k) as f64 * spf);
+                    let wet = amp.step(*s, (1.0 + drive * 24.0) / amp.peak_in) * *level;
+                    // The amp fades out over the last tenth of the way to 0.
+                    let mix = (drive / 0.1).clamp(0.0, 1.0);
+                    *s = mix * wet + (1.0 - mix) * *s;
+                }
+                false
+            }
+        },
+        Effect::Crush(_) => match pass {
+            0 => {
+                let peak = peak_pass(state, slice);
+                if pass_done {
+                    let peak = peak.max(1e-6);
+                    *state = Pass::MovingCrush(CrushState::new(peak, 0.0, sample_rate), peak, usize::MAX);
+                }
+                true
+            }
+            _ => {
+                let Pass::MovingCrush(crush, peak, block) = state else { unreachable!("the crusher's peak comes first") };
+                let mut amount = 0.0;
+                for (k, s) in slice.iter_mut().enumerate() {
+                    let b = (from + k) / MOVING_BLOCK;
+                    if b != *block || k == 0 {
+                        if b != *block {
+                            *block = b;
+                        }
+                        amount = course.at(moving.block_seconds(b)).clamp(0.0, 1.0);
+                        if amount > 0.0 {
+                            crush.set(*peak, amount, sample_rate);
+                        }
+                    }
+                    if amount <= 0.0 {
+                        // Clean: the next crushed sample is taken fresh.
+                        crush.phase = 1.0;
+                    } else {
+                        crush.run(std::slice::from_mut(s));
+                    }
+                }
+                false
+            }
+        },
+        // Only filters, the amp and the crusher are ramped.
+        _ => false,
     }
 }
 
@@ -294,20 +514,26 @@ impl AmpState {
     }
 
     fn run(&mut self, slice: &mut [f32]) {
+        let gain = self.gain;
         for s in slice.iter_mut() {
-            // Pre-emphasis: less low end into the clipper keeps chords from going muddy.
-            self.low1 += self.pre_hp * (*s - self.low1);
-            let x = (*s - 0.7 * self.low1) * self.gain;
-            // Asymmetric soft clip (a little even harmonic warmth).
-            let y = (x + 0.15 * x * x / (1.0 + x.abs())).tanh();
-            // Cabinet: high-pass then two low-pass poles.
-            self.low2 += self.cab_hp * (y - self.low2);
-            let band = y - self.low2;
-            self.lp1 += self.cab_lp * (band - self.lp1);
-            self.lp2 += self.cab_lp * (self.lp1 - self.lp2);
-            *s = self.lp2;
-            self.peak_out = self.peak_out.max(self.lp2.abs());
+            *s = self.step(*s, gain);
         }
+    }
+
+    /// One sample through the amp at `gain` (its output, also counted in `peak_out`).
+    fn step(&mut self, s: f32, gain: f32) -> f32 {
+        // Pre-emphasis: less low end into the clipper keeps chords from going muddy.
+        self.low1 += self.pre_hp * (s - self.low1);
+        let x = (s - 0.7 * self.low1) * gain;
+        // Asymmetric soft clip (a little even harmonic warmth).
+        let y = (x + 0.15 * x * x / (1.0 + x.abs())).tanh();
+        // Cabinet: high-pass then two low-pass poles.
+        self.low2 += self.cab_hp * (y - self.low2);
+        let band = y - self.low2;
+        self.lp1 += self.cab_lp * (band - self.lp1);
+        self.lp2 += self.cab_lp * (self.lp1 - self.lp2);
+        self.peak_out = self.peak_out.max(self.lp2.abs());
+        self.lp2
     }
 }
 
@@ -343,11 +569,18 @@ struct CrushState {
 
 impl CrushState {
     fn new(peak: f32, a: f32, sample_rate: u32) -> CrushState {
+        let mut crush = CrushState { step: 0.0, advance: 1.0, phase: 1.0, held: 0.0 };
+        crush.set(peak, a, sample_rate);
+        crush
+    }
+
+    /// Crush by `a` (0-1), for a line whose peak is `peak`.
+    fn set(&mut self, peak: f32, a: f32, sample_rate: u32) {
         let bits = 16.0 - 12.0 * a;
-        let step = peak / 2f32.powf(bits - 1.0);
+        self.step = peak / 2f32.powf(bits - 1.0);
         // The rate it holds samples at (the same whatever the output rate).
         let rate = 44_100.0 / (1.0 + 15.0 * a * a);
-        CrushState { step, advance: (rate / sample_rate as f32).min(1.0), phase: 1.0, held: 0.0 }
+        self.advance = (rate / sample_rate as f32).min(1.0);
     }
 
     fn run(&mut self, slice: &mut [f32]) {
@@ -555,6 +788,12 @@ impl BiquadState {
                 }
             }
         }
+    }
+
+    /// Move a low- or high-pass to `hz`, keeping what it has heard.
+    fn retune(&mut self, hz: f32, sample_rate: u32, high: bool) {
+        let tuned = BiquadState::new(hz, sample_rate, high);
+        (self.b0, self.b1, self.b2, self.a1, self.a2) = (tuned.b0, tuned.b1, tuned.b2, tuned.a1, tuned.a2);
     }
 
     /// From the cookbook's b0, b1, b2, a0, a1, a2.

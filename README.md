@@ -36,7 +36,9 @@ salt-lang render hello.slt   # write hello.wav
 
 Salt has its own synthesizer for electronic sounds: write a patch of oscillators, a filter with its own
 envelope, LFOs and detuned unison ([Synth patches](docs/LANGUAGE.md#synth-patches)), and it plays
-everywhere salt does, games included, with no samples.
+everywhere salt does, games included, with no samples. Every line has an effect chain and sends, and
+[ramps](docs/LANGUAGE.md#ramps) move them over a section, as automation does in a DAW:
+`ramp pad lowpass 300 to 9000`, `ramp hihat volume 0 to 1 bars 1-4`.
 
 Without sample libraries every instrument uses salt's own synthesized sounds; with them, the same
 song plays sampled instruments ([Samples and licensing](#samples-and-licensing)). Complete songs are in
@@ -406,6 +408,7 @@ The `salt` library (`src/lib.rs`) and the `salt-lang` binary (`src/main.rs`):
 | `ext_audio` | Compressed audio through macOS AudioToolbox (macOS only) |
 | `reverb` | The hall reverb and recorded rooms (impulse responses) |
 | `effects` | A line's effect chain (`drive`, `crush`, `lowpass`, `highpass`, `eq`, `compress`) and its sends to the hall and the echo (`reverb`, `delay`) |
+| `automation` | Ramps (`ramp pad lowpass 300 to 9000 bars 5-8`): a line's settings moving over a section |
 | `snes` | The Super Nintendo sound chip (`snes N`) |
 | `realtime` | Note-by-note playback with live changes (`Player`, `Performance`) |
 | `game` | The game music player (`GameMusic`): sections, layers, stingers, export and streaming |

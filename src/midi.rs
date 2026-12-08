@@ -641,15 +641,43 @@ pub fn to_midi(engine: &MusicEngine, title: &str) -> (Vec<u8>, Vec<String>) {
                     };
                     let track = &mut tracks[index];
                     let channel = track.channel;
+                    // Volume and pan ramps, as controller curves (every 32nd note where they move).
+                    use crate::automation::Setting;
+                    let moving = member
+                        .label
+                        .as_deref()
+                        .and_then(|l| crate::automation::Automation::of(&parent.ramps, l, timing.bar_seconds, timing.bars));
+                    let ramped = |setting| moving.as_ref().is_some_and(|a| a.get(setting).is_some());
                     let volume = (first.volume * 100.0).round().clamp(0.0, 127.0) as u8;
-                    if track.volume != Some(volume) {
+                    if track.volume != Some(volume) && !ramped(Setting::Volume) {
                         track.events.push((start, 1, vec![0xB0 | channel, 7, volume]));
                         track.volume = Some(volume);
                     }
                     let pan = first.pan.map_or(64, |p| ((p + 1.0) * 63.5).round().clamp(0.0, 127.0) as u8);
-                    if track.pan != Some(pan) {
+                    if track.pan != Some(pan) && !ramped(Setting::Pan) {
                         track.events.push((start, 1, vec![0xB0 | channel, 10, pan]));
                         track.pan = Some(pan);
+                    }
+                    if let Some(moving) = &moving {
+                        let beat_seconds = 60.0 / timing.bpm.max(1.0);
+                        for step in 0..=(section_beats * 8.0).round() as usize {
+                            let beat = step as f64 / 8.0;
+                            let seconds = beat * beat_seconds;
+                            if let Some(v) = moving.at(Setting::Volume, seconds) {
+                                let v = (v * 100.0).round().clamp(0.0, 127.0) as u8;
+                                if track.volume != Some(v) {
+                                    track.events.push((tick(beat), 1, vec![0xB0 | channel, 7, v]));
+                                    track.volume = Some(v);
+                                }
+                            }
+                            if let Some(p) = moving.at(Setting::Pan, seconds) {
+                                let p = ((p + 1.0) * 63.5).round().clamp(0.0, 127.0) as u8;
+                                if track.pan != Some(p) {
+                                    track.events.push((tick(beat), 1, vec![0xB0 | channel, 10, p]));
+                                    track.pan = Some(p);
+                                }
+                            }
+                        }
                     }
                     for n in &member.notes {
                         // A slide to a new pitch is a new note where it arrives; to the same
@@ -683,18 +711,26 @@ pub fn to_midi(engine: &MusicEngine, title: &str) -> (Vec<u8>, Vec<String>) {
                         continue;
                     };
                     let periods = crate::music::drum_hit_bars(member, instrument);
+                    // A volume ramp on the drum: in its hits' velocities.
+                    let moving = crate::automation::Automation::of(&parent.ramps, instrument, timing.bar_seconds, timing.bars);
+                    let beat_seconds = 60.0 / timing.bpm.max(1.0);
                     let gains = member.instrument_gains.get(instrument);
                     let lines = member.instrument_lines.get(instrument);
                     for (k, &(beat, division)) in member.instrument_events[instrument].iter().enumerate() {
                         let gain = gains.and_then(|g| g.get(k)).copied().unwrap_or(1.0);
                         let line = lines.and_then(|l| l.get(k)).copied().unwrap_or(0);
                         let level = member.hit_lines.get(&(instrument.clone(), line)).map_or(1.0, |h| h.volume);
-                        let velocity = (90.0 * gain * level).round().clamp(1.0, 127.0) as u8;
                         let offset = (beat - 1.0) * per_bar / division.max(1.0);
                         let pattern = periods.get(k).copied().unwrap_or(1).max(1) as f64 * per_bar;
                         let mut repeat = 0.0;
                         while repeat + offset < section_beats - 1e-9 {
-                            let from = tick(crate::music::swing_in_bar(repeat + offset, swing, per_bar));
+                            let position = crate::music::swing_in_bar(repeat + offset, swing, per_bar);
+                            let level = moving
+                                .as_ref()
+                                .and_then(|a| a.at(crate::automation::Setting::Volume, position * beat_seconds))
+                                .unwrap_or(level);
+                            let velocity = (90.0 * gain * level).round().clamp(1.0, 127.0) as u8;
+                            let from = tick(position);
                             drums.push((from, 2, vec![0x99, key, velocity]));
                             drums.push((from + PPQ as u64 / 8, 0, vec![0x89, key, 0]));
                             repeat += pattern;
@@ -1539,6 +1575,41 @@ mod tests {
         assert!(back.salt.contains("kick \"x.......x.......|x...x...x.......|"), "{}", back.salt);
         assert!(back.salt.contains("X") && back.salt.contains('o'), "accents and ghosts come back: {}", back.salt);
         assert!(back.salt.contains("play a, b, a"), "a repeated section is written once: {}", back.salt);
+    }
+
+    #[test]
+    fn test_volume_and_pan_ramps_are_controller_curves() {
+        let song = compile("@salt 1\nsection a\n  pad w{Am} | w{F} |\n  hihat \"x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.\"\n  ramp pad volume 0.2 to 1\n  ramp pad pan -1 to 1 bar 2\n  ramp hihat volume 0.2 to 1\nend\n");
+        let (bytes, _) = to_midi(&song.song, "Test");
+        let file = read(&bytes).unwrap();
+        let controls = |number: u8| -> Vec<(u64, u8)> {
+            file.tracks[1]
+                .iter()
+                .filter_map(|e| match e.kind {
+                    Kind::Control { control, value, .. } if control == number => Some((e.tick, value)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let volume = controls(7);
+        assert!(volume.len() > 10, "a curve, not a step: {:?}", volume);
+        assert!(volume.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1), "rising: {:?}", volume);
+        assert_eq!((volume[0].1, volume.last().unwrap().1), (20, 100));
+        let pan = controls(10);
+        // Left until bar 2 (tick 4 beats in), then across.
+        assert_eq!(pan[0], (0, 0));
+        assert!(pan[1].0 >= 4 * PPQ as u64 && pan.last().unwrap().1 == 127, "{:?}", pan);
+        let hats: Vec<u8> = file
+            .tracks
+            .last()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e.kind {
+                Kind::On { velocity, .. } => Some(velocity),
+                _ => None,
+            })
+            .collect();
+        assert!(hats.first() < hats.last(), "the hi-hat gets louder: {:?}", hats);
     }
 
     #[test]

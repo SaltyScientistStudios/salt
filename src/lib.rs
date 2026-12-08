@@ -103,6 +103,7 @@
 
 // The engine: what games and tools build on.
 pub mod analysis;
+pub mod automation;
 pub mod brief;
 pub mod compose;
 pub mod daw;

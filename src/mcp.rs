@@ -1632,6 +1632,12 @@ end_brief
   (an echo one beat later, ping-ponging left and right). `piano reverb 0.5 volume 1.6 mf ...` puts the
   tune in the hall while `bass reverb 0 lowpass 900 ...` stays dry and dark; `snare reverb 0.7 "..."`.
   With no song-wide `reverb`, only lines that ask for it are in the hall.
+- Ramps move a line's setting over a section (automation): `ramp pad lowpass 300 to 9000` (the whole
+  section), `ramp hihat volume 0 to 1 bars 1-4`, `ramp pad pan -0.8 to 0.8 bar 8`, written among the
+  section's lines. They move `volume`, `pan`, `reverb`, `delay`, `lowpass`, `highpass`, `drive` and
+  `crush`; before a ramp the setting holds its first value, after it its last; ramps on one setting
+  take turns over different bars. Use them for builds (a filter opening into a drop, a part fading in),
+  for a pad drifting across the stereo field, and for an amp or a crusher coming in.
 - Mix with EQ before volume: `pad eq 300 -4` clears mud under the tune, `eq 2500 3` brings a melody
   forward without making it louder, `bass eq low 80 3` adds weight, `eq high 8000 -3` softens a harsh
   sample. `compress 0.4-0.6` holds a bass or a lead steady; on a drum line it fattens each hit.

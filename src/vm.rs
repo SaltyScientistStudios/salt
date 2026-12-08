@@ -802,6 +802,25 @@ impl VM {
                     let amount = Self::number(chunk, arg).clamp(0.0, 1.0) as f32;
                     self.change_effects(|e| e.delay = amount);
                 }
+                x if x == OpCode::OpRamp as u8 => {
+                    let track = Self::string(chunk, arg);
+                    let [setting, from, to, first, last] = Self::operands::<5>(chunk, chunk.read_index(arg + OPERAND_BYTES));
+                    let setting = crate::automation::Setting::from_code(setting);
+                    let (low, high) = setting.range();
+                    let ramp = crate::automation::RampSpec {
+                        track,
+                        setting,
+                        from: from.clamp(low, high) as f32,
+                        to: to.clamp(low, high) as f32,
+                        bars: (first >= 0.0 && last > first).then_some((first, last)),
+                        line,
+                    };
+                    let section = self.music_engine.current_section.clone();
+                    match section.and_then(|name| self.music_engine.sections.get_mut(&name)) {
+                        Some(section) => section.ramps.push(ramp),
+                        None => self.errors.push(crate::error::Error::new(line as usize, "'ramp' must be inside a section".to_string())),
+                    }
+                }
                 x if x == OpCode::OpHitLine as u8 => {
                     self.hit_line = (Self::number(chunk, arg) > 0.0).then(HitLine::default);
                 }

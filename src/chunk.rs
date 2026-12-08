@@ -100,6 +100,10 @@ pub enum OpCode {
     OpEq = 0x8e,
     /// `compress N`: a compressor on the line.
     OpCompress = 0x8f,
+    /// `ramp pad lowpass 400 to 8000 bars 5-8`: a line's setting moving over bars of the
+    /// section (the line's name, then setting, from, to, first bar and last bar; the bars
+    /// are -1 for the whole section).
+    OpRamp = 0x90,
 }
 
 impl OpCode {
@@ -107,7 +111,7 @@ impl OpCode {
     pub fn operand_count(byte: u8) -> usize {
         match byte {
             0x01 | 0x10 | 0x20..=0x24 | 0x32 | 0x33 | 0x41 => 0,
-            0x54 | 0x60 | 0x87 => 2,
+            0x54 | 0x60 | 0x87 | 0x90 => 2,
             0x78 => 4,
             _ => 1,
         }
@@ -648,6 +652,19 @@ impl Chunk {
 
     pub fn add_delay(&mut self, amount: f64, line: u64) -> usize {
         self.op_with_number(OpCode::OpDelay, amount, line)
+    }
+
+    pub fn add_ramp(&mut self, ramp: &crate::automation::RampSpec, line: u64) -> usize {
+        self.write_opcode(OpCode::OpRamp, line);
+        let name = self.intern(&ramp.track);
+        self.write_index(name, line);
+        let first = self.constants.len();
+        let (from_bar, to_bar) = ramp.bars.unwrap_or((-1.0, -1.0));
+        if !self.too_large {
+            self.constants.extend_from_slice(&[ramp.setting.code(), ramp.from as f64, ramp.to as f64, from_bar, to_bar]);
+        }
+        self.write_index(first, line);
+        first
     }
 
     pub fn add_hit_line(&mut self, open: bool, line: u64) -> usize {
