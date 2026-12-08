@@ -1,0 +1,202 @@
+{
+  "format": "salt-rendered-song",
+  "gain": 1.0,
+  "order": [
+    "a",
+    "b",
+    "c",
+    "x",
+    "y"
+  ],
+  "rules": {
+    "choose": {
+      "at": "end",
+      "line": 12,
+      "lines": [
+        {
+          "if": {
+            "all": []
+          },
+          "line": 13,
+          "target": {
+            "pick": [
+              "a",
+              "b",
+              "c"
+            ]
+          }
+        }
+      ]
+    },
+    "counters": [
+      {
+        "name": "rolls",
+        "start": 0
+      }
+    ],
+    "cues": [
+      "lucky"
+    ],
+    "events": [
+      "roll"
+    ],
+    "groups": [
+      {
+        "name": "tunes",
+        "sections": [
+          "a",
+          "b",
+          "c"
+        ]
+      }
+    ],
+    "rules": [
+      {
+        "do": [
+          {
+            "add": "rolls",
+            "value": 1
+          },
+          {
+            "at": "end",
+            "stinger": {
+              "pick": [
+                "x",
+                "y"
+              ]
+            }
+          }
+        ],
+        "if": {
+          "all": [
+            {
+              "chance": 0.5
+            }
+          ]
+        },
+        "line": 16,
+        "trigger": {
+          "on": "roll"
+        }
+      },
+      {
+        "do": [
+          {
+            "intensity": 1.0
+          }
+        ],
+        "if": {
+          "all": [
+            {
+              "intensity": "below",
+              "value": 1.0
+            }
+          ]
+        },
+        "line": 17,
+        "trigger": {
+          "on": "roll"
+        }
+      },
+      {
+        "do": [
+          {
+            "then": {
+              "pick": [
+                "a",
+                "b",
+                "c"
+              ]
+            }
+          }
+        ],
+        "if": {
+          "all": [
+            {
+              "chance": 0.3
+            }
+          ]
+        },
+        "line": 18,
+        "trigger": {
+          "every": 1,
+          "in": "tunes",
+          "unit": "bars"
+        }
+      },
+      {
+        "do": [
+          {
+            "cue": "lucky"
+          }
+        ],
+        "if": {
+          "all": [
+            {
+              "cmp": "at least",
+              "name": "rolls",
+              "value": 2.0
+            },
+            {
+              "in": "tunes"
+            }
+          ]
+        },
+        "line": 19,
+        "trigger": {
+          "when": true
+        }
+      }
+    ],
+    "seed": 7
+  },
+  "sample_rate": 8000,
+  "sections": [
+    {
+      "bar": 14400,
+      "bars": 1,
+      "beat": 4800,
+      "body": 14400,
+      "bpm": 100.0,
+      "level": 0.8876720666885376,
+      "name": "a"
+    },
+    {
+      "bar": 14400,
+      "bars": 1,
+      "beat": 4800,
+      "body": 14400,
+      "bpm": 100.0,
+      "level": 0.8989898562431335,
+      "name": "b"
+    },
+    {
+      "bar": 14400,
+      "bars": 1,
+      "beat": 4800,
+      "body": 14400,
+      "bpm": 100.0,
+      "level": 0.8989898562431335,
+      "name": "c"
+    },
+    {
+      "bar": 14400,
+      "bars": 1,
+      "beat": 4800,
+      "body": 14400,
+      "bpm": 100.0,
+      "level": 0.5017632246017456,
+      "name": "x"
+    },
+    {
+      "bar": 14400,
+      "bars": 1,
+      "beat": 4800,
+      "body": 14400,
+      "bpm": 100.0,
+      "level": 0.5023256540298462,
+      "name": "y"
+    }
+  ],
+  "version": 1
+}

@@ -293,7 +293,9 @@ From C, C# and the other bindings: `salt_music_trigger`, `salt_music_set_rules`,
 `salt_music_reset_rules`, `salt_music_set_counter`, `salt_music_counter`, `salt_music_set_seed`,
 `salt_music_set_input_latency`, `salt_music_clock` and `salt_music_next_cue` (C#: `Trigger`,
 `RulesEnabled`, `ResetRules`, `SetCounter`, `Counter`, `SetSeed`, `SetInputLatency`, `Clock`,
-`TakeCues`). The web player does not run rules yet: on the web, a song plays as if it had none.
+`TakeCues`). On the web, `SaltMusic` runs the same rules: `trigger`, `setRules`, `resetRules`,
+`setCounter`, `counter`, `setSeed`, `setInputLatency`, `takeCues` and `takeTrace`
+([bindings/web](../bindings/web/README.md#rules)).
 
 ## Shipping
 

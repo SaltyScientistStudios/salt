@@ -1,0 +1,8 @@
+0    play
+0.5  param boss 0.9
+9    event phase
+13   rules off
+14   go intro
+17   rules on
+18   counter phases 5
+20   then outro

@@ -15,12 +15,14 @@
 //   });
 //
 // Every SaltMusic method is on the plugin: loadSong, loadRendered, isReady, songInfo,
-// unloadSong, play, goTo, then, stinger, setIntensity, setParam, setVolume, stop, status.
+// unloadSong, play, goTo, then, stinger, setIntensity, setParam, setVolume, stop, status, and
+// for songs with rules trigger, setRules, resetRules, setCounter, counter, setSeed,
+// setInputLatency, takeCues, takeTrace.
 // Phaser must use Web Audio (the default), not HTML5 Audio.
 
 import { SaltMusic } from "./salt-music.js";
 
-const METHODS = ["loadSong", "loadRendered", "isReady", "songInfo", "unloadSong", "play", "goTo", "then", "stinger", "setIntensity", "setParam", "setVolume", "stop", "status"];
+const METHODS = ["loadSong", "loadRendered", "isReady", "songInfo", "unloadSong", "play", "goTo", "then", "stinger", "setIntensity", "setParam", "setVolume", "stop", "status", "trigger", "setRules", "resetRules", "setCounter", "counter", "setSeed", "setInputLatency", "takeCues", "takeTrace"];
 
 export class SaltMusicPlugin {
   /** Phaser makes the plugin with its plugin manager. */

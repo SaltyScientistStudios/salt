@@ -1,0 +1,39 @@
+   0.000  > play
+   0.000  -                    go c at end                  [a game call, line 13]
+          -- c --
+   2.000  > event roll
+   2.000  c bar 1              line 16 fires                [event roll, line 16]
+   2.000  c bar 1              rolls = 1                    [event roll, line 16]
+   2.000  c bar 1              stinger x at end             [event roll, line 16]
+   2.000  c bar 1              line 17 fires                [event roll, line 17]
+   2.000  c bar 1              intensity 1 over 0 s         [event roll, line 17]
+   3.600  c bar 1              line 18 fires                [c starts again, line 18]
+   3.600  c bar 1              then b                       [c starts again, line 18]
+   4.000  > event roll
+   4.000  c bar 1              line 16 fires                [event roll, line 16]
+   4.000  c bar 1              rolls = 2                    [event roll, line 16]
+   4.000  c bar 1              stinger y at end             [event roll, line 16]
+   4.000  c bar 1              line 19 fires                [event roll, line 19]
+   4.000  c bar 1              cue lucky                    [event roll, line 19]
+   4.000  cue lucky to the game (c bar 1 beat 1)
+          -- b --
+   6.000  > event roll
+   7.200  b bar 1              line 18 fires                [b starts again, line 18]
+   7.200  b bar 1              then c                       [b starts again, line 18]
+   8.000  > seed 99
+   9.000  > event roll
+          -- c --
+   9.000  c bar 1              line 18 fires                [enter c, line 18]
+   9.000  c bar 1              then b                       [enter c, line 18]
+  10.000  > reset
+  10.000  c bar 1              go b at end                  [a game call, line 13]
+          -- b --
+  11.000  > event roll
+  11.000  b bar 1              line 16 fires                [event roll, line 16]
+  11.000  b bar 1              rolls = 1                    [event roll, line 16]
+  11.000  b bar 1              stinger x at end             [event roll, line 16]
+  14.400  b bar 1              line 18 fires                [b starts again, line 18]
+  14.400  b bar 1              then c                       [b starts again, line 18]
+          -- c --
+  18.000  c bar 1              line 18 fires                [c starts again, line 18]
+  18.000  c bar 1              then b                       [c starts again, line 18]

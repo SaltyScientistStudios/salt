@@ -1,0 +1,39 @@
+@salt 1
+tempo 120
+// on enter and on leave, on bar N in a section, every N beats, then, go ... then, restart,
+// a held timer in seconds, and the game turning the rules off and on.
+param boss
+event phase
+counter phases 1
+cue roar
+
+on enter fight: cue roar
+on leave fight: stinger hit at now
+on bar 2 in fight: add phases 1
+every 3 beats in fight: stinger tick
+on phase: go finale at bar then outro
+on enter finale
+  set phases 0
+  intensity 1 over 2 beats
+end
+when boss above 0.5 held 1.5 s: go fight at end
+when phases at least 3: go fight at bar restart
+
+section intro
+  piano h1 h5 |
+end
+section fight
+  square q8 q5 q8 q5 | q8 q5 q8 q5 |
+end
+section finale
+  bell w8 |
+end
+section outro
+  piano w1 |
+end
+section hit
+  kick "x..."
+end
+section tick
+  kick "x"
+end

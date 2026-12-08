@@ -2488,7 +2488,7 @@ pub fn dry_run(source: &str, base_dir: Option<PathBuf>, timeline: &str, seconds:
     Ok(out)
 }
 
-/// Render a song's sections (one WAV per section and layer) into `dir` with a/// Render a song's sections (one WAV per section and layer) into `dir` with a
+/// Render a song's sections (one WAV per section and layer) into `dir` with a
 /// `song.json` manifest, for [`GameMusic::load_rendered`]. Returns the files written.
 pub fn export_song(engine: &MusicEngine, sample_rate: u32, dir: &Path) -> Result<Vec<PathBuf>, String> {
     // Never through a symbolic link: the folder and each file in it must be plain.
@@ -2911,6 +2911,41 @@ end_section
         music.reset_rules();
         run(&music, 0.1);
         assert_eq!(music.counter("hits"), Some(0));
+    }
+
+    /// The shared rule fixtures (tests/rules): each song's dry run with its calls matches the
+    /// expected output, and its song.json (without stems) is what the web player's check
+    /// (examples/web_rules_check.mjs) runs the same calls on. `SALT_BLESS=1` rewrites them.
+    #[test]
+    fn test_rule_fixtures_match_their_dry_runs() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/rules");
+        let bless = std::env::var_os("SALT_BLESS").is_some();
+        let mut songs: Vec<PathBuf> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "slt")).collect();
+        songs.sort();
+        assert!(!songs.is_empty());
+        for song in songs {
+            let source = std::fs::read_to_string(&song).unwrap();
+            let calls = std::fs::read_to_string(song.with_extension("calls")).unwrap();
+            let out = dry_run(&source, Some(dir.clone()), &calls, None).unwrap();
+            let compiled = driver::compile_with(&source, Some(dir.clone()), false, None, false);
+            assert!(compiled.ok(), "{:?}", compiled.errors);
+            let (mut manifest, _) = export_data(&compiled.song, 8_000);
+            for section in manifest["sections"].as_array_mut().unwrap() {
+                section.as_object_mut().unwrap().remove("stems");
+            }
+            let json = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+            let (out_path, json_path) = (song.with_extension("out"), song.with_extension("json"));
+            if bless {
+                std::fs::write(&out_path, &out).unwrap();
+                std::fs::write(&json_path, &json).unwrap();
+                continue;
+            }
+            let expected = std::fs::read_to_string(&out_path).unwrap_or_default();
+            assert!(out == expected, "{} has changed (SALT_BLESS=1 to accept):\n{}", out_path.display(), out);
+            let expected: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+            assert_eq!(manifest, expected, "{} has changed (SALT_BLESS=1 to accept)", json_path.display());
+        }
     }
 
     #[test]

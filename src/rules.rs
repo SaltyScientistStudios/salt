@@ -1919,6 +1919,9 @@ pub struct Engine {
     windows: Vec<u64>,
     /// Bar lines or beats each `every` rule has counted.
     every: Vec<u64>,
+    /// When the last bar line or beat was counted: a section that starts at that moment (a
+    /// rule's switch made there) starts on that beat, and does not count it again.
+    grid_at: Option<u64>,
     chosen: Option<u16>,
     /// The earliest time a held or within time runs out (u64::MAX for none).
     pub deadline: u64,
@@ -1941,6 +1944,7 @@ impl Engine {
             picked: vec![u16::MAX; rules + lines],
             windows: vec![0; set.windows.len()],
             every: vec![0; rules],
+            grid_at: None,
             chosen: None,
             deadline: u64::MAX,
             done: vec![false; rules],
@@ -2172,16 +2176,23 @@ impl Engine {
                         }
                     }
                 }
+                let counted = self.grid_at == Some(ctx.now);
                 for (i, rule) in set.rules.iter().enumerate() {
                     let fire = match &rule.trigger {
                         Trigger::Enter(scope) => !pass && set.contains(scope, new) && !set.contains(scope, prev),
                         Trigger::Bar { bar, scope } => *bar == 1 && set.contains(scope, new),
-                        Trigger::Every { n, scope, .. } => match scope {
+                        Trigger::Every { n, scope, .. } => {
                             // From silence (or another song) the count starts again.
-                            None => self.count(i, *n, prev.is_none() && !pass),
-                            Some(s) if set.contains(s, new) => self.count(i, *n, !pass && !set.contains(s, prev)),
-                            Some(_) => false,
-                        },
+                            let reset = match scope {
+                                None => Some(prev.is_none() && !pass),
+                                Some(s) if set.contains(s, new) => Some(!pass && !set.contains(s, prev)),
+                                Some(_) => None,
+                            };
+                            match reset {
+                                Some(reset) if reset || !counted => self.count(i, *n, reset),
+                                _ => false,
+                            }
+                        }
                         _ => false,
                     };
                     if fire {
@@ -2190,6 +2201,7 @@ impl Engine {
                 }
             }
             Cause::Grid { bar, beat } => {
+                self.grid_at = Some(ctx.now);
                 for (i, rule) in set.rules.iter().enumerate() {
                     let fire = match &rule.trigger {
                         Trigger::Bar { bar: n, scope } => bar == Some(*n) && set.contains(scope, ctx.section),
