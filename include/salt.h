@@ -78,6 +78,10 @@ int salt_music_then(SaltMusic *music, const char *section);
 int salt_music_stinger(SaltMusic *music, const char *section, int when);
 /* 0-9, fractions blend: parts tagged `layer N` play when the intensity is N or more. */
 void salt_music_set_intensity(SaltMusic *music, float intensity, float seconds);
+/* Move a parameter the song declares (`param danger`) to 0-1 over `seconds`: what follows
+   it (`ramp layer 2 volume 0 to 1 with danger`, `ramp mix lowpass 20000 to 600 with
+   underwater`) follows. -1 when no loaded song declares it. */
+int salt_music_set_param(SaltMusic *music, const char *name, float value, float seconds);
 void salt_music_set_volume(SaltMusic *music, float volume);
 void salt_music_stop(SaltMusic *music, float fade_seconds);
 

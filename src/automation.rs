@@ -232,6 +232,180 @@ impl Automation {
     }
 }
 
+/// A value the game sets while the music plays, from 0 to 1: `param danger` (starting at 0)
+/// or `param danger 0.3`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: String,
+    /// Where it starts, and where it stays until the game sets it.
+    pub default: f32,
+}
+
+/// What a parameter moves: the whole mix, or one intensity layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlTarget {
+    Mix,
+    Layer(u8),
+}
+
+/// A ramp that follows a parameter instead of time:
+/// `ramp mix lowpass 20000 to 600 with underwater`, `ramp layer 2 volume 0 to 1 with danger`.
+/// At the parameter's 0 the setting is `from`, at its 1 `to`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Control {
+    pub param: String,
+    pub target: ControlTarget,
+    pub setting: Setting,
+    pub from: f32,
+    pub to: f32,
+    /// Where it is written.
+    pub line: u64,
+}
+
+impl Control {
+    /// What a song.json carries for it.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({
+            "param": self.param,
+            "target": match self.target { ControlTarget::Mix => "mix", ControlTarget::Layer(_) => "layer" },
+            "setting": self.setting.name(),
+            "from": self.from,
+            "to": self.to,
+        });
+        if let ControlTarget::Layer(layer) = self.target {
+            value["layer"] = layer.into();
+        }
+        value
+    }
+
+    /// Read back from a song.json (None if it is not one salt writes).
+    pub fn from_json(value: &serde_json::Value) -> Option<Control> {
+        let setting = Setting::parse(value["setting"].as_str()?)?;
+        let target = match value["target"].as_str()? {
+            "mix" if matches!(setting, Setting::Volume | Setting::LowPass | Setting::HighPass) => ControlTarget::Mix,
+            "layer" if setting == Setting::Volume => ControlTarget::Layer(value["layer"].as_u64().filter(|l| *l <= 9)? as u8),
+            _ => return None,
+        };
+        let (low, high) = setting.range();
+        let number = |v: &serde_json::Value| v.as_f64().filter(|x| x.is_finite()).map(|x| x.clamp(low, high) as f32);
+        Some(Control {
+            param: value["param"].as_str().filter(|p| !p.is_empty() && p.len() <= 64)?.to_string(),
+            target,
+            setting,
+            from: number(&value["from"])?,
+            to: number(&value["to"])?,
+            line: 0,
+        })
+    }
+}
+
+/// How the mix sounds at some values of the parameters: its volume and filters, and each
+/// layer's volume.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixState {
+    pub volume: f32,
+    /// None: no low-pass (no control moves one).
+    pub lowpass: Option<f32>,
+    pub highpass: Option<f32>,
+    pub layers: [f32; 10],
+}
+
+impl Default for MixState {
+    fn default() -> Self {
+        MixState { volume: 1.0, lowpass: None, highpass: None, layers: [1.0; 10] }
+    }
+}
+
+impl MixState {
+    /// The mix that `controls` make with each parameter at `value(name)` (0 to 1). Two
+    /// controls on one volume multiply; on one filter, the one that cuts more wins.
+    pub fn of(controls: &[Control], value: impl Fn(&str) -> f32) -> MixState {
+        let mut mix = MixState::default();
+        for c in controls {
+            let v = c.setting.between(c.from, c.to, value(&c.param).clamp(0.0, 1.0) as f64);
+            match (c.target, c.setting) {
+                (ControlTarget::Mix, Setting::Volume) => mix.volume *= v,
+                (ControlTarget::Mix, Setting::LowPass) => mix.lowpass = Some(mix.lowpass.map_or(v, |l| l.min(v))),
+                (ControlTarget::Mix, Setting::HighPass) => mix.highpass = Some(mix.highpass.map_or(v, |h| h.max(v))),
+                (ControlTarget::Layer(layer), Setting::Volume) => mix.layers[(layer as usize).min(9)] *= v,
+                _ => {}
+            }
+        }
+        mix
+    }
+
+    /// Whether it changes nothing.
+    pub fn is_plain(&self) -> bool {
+        *self == MixState::default()
+    }
+}
+
+/// A parameter on its way to the value the game asked for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glide {
+    pub value: f32,
+    pub target: f32,
+    /// Change per second.
+    pub rate: f32,
+}
+
+impl Glide {
+    /// From `from`, to `target` over `seconds` (at least 20 ms, so a jump does not click).
+    pub fn new(from: f32, target: f32, seconds: f32) -> Glide {
+        let target = target.clamp(0.0, 1.0);
+        let seconds = if seconds.is_finite() { seconds.max(0.02) } else { 0.02 };
+        Glide { value: from, target, rate: (target - from).abs() / seconds }
+    }
+
+    /// `seconds` later.
+    pub fn advance(&mut self, seconds: f32) {
+        let step = self.rate * seconds;
+        self.value = if self.value < self.target { (self.value + step).min(self.target) } else { (self.value - step).max(self.target) };
+    }
+}
+
+/// The parameters' values as a player has them: what the game set (gliding), or else each
+/// one's default.
+#[derive(Debug, Clone, Default)]
+pub struct ParamValues {
+    set: std::collections::HashMap<String, Glide>,
+}
+
+impl ParamValues {
+    /// The game asks for `value` over `seconds`; it glides from where it is (its default in
+    /// `params` if it has not been set).
+    pub fn set(&mut self, name: &str, value: f32, seconds: f32, params: &[Param]) {
+        let from = self.value(name, params);
+        self.set.insert(name.to_string(), Glide::new(from, value, seconds));
+    }
+
+    pub fn value(&self, name: &str, params: &[Param]) -> f32 {
+        match self.set.get(name) {
+            Some(glide) => glide.value,
+            None => params.iter().find(|p| p.name == name).map_or(0.0, |p| p.default),
+        }
+    }
+
+    /// Move every glide `seconds` on.
+    pub fn advance(&mut self, seconds: f32) {
+        for glide in self.set.values_mut() {
+            glide.advance(seconds);
+        }
+    }
+
+    /// The mix `controls` make now.
+    pub fn mix(&self, controls: &[Control], params: &[Param]) -> MixState {
+        MixState::of(controls, |name| self.value(name, params))
+    }
+
+    /// Each parameter set so far, and where it is.
+    pub fn values(&self) -> Vec<(String, f32)> {
+        let mut values: Vec<(String, f32)> = self.set.iter().map(|(k, g)| (k.clone(), g.value)).collect();
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        values
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +448,43 @@ mod tests {
         assert!((Setting::Volume.between(0.0, 1.0, 0.5) - 0.25).abs() < 1e-6);
         assert_eq!(Setting::Volume.between(1.0, 0.0, 1.0), 0.0);
         assert!((Setting::Pan.between(-1.0, 1.0, 0.25) + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parameters_make_the_mix() {
+        let control = |param: &str, target, setting, from, to| Control { param: param.into(), target, setting, from, to, line: 1 };
+        let controls = [
+            control("underwater", ControlTarget::Mix, Setting::LowPass, 20_000.0, 500.0),
+            control("menu", ControlTarget::Mix, Setting::LowPass, 20_000.0, 2_000.0),
+            control("underwater", ControlTarget::Mix, Setting::Volume, 1.0, 0.5),
+            control("danger", ControlTarget::Layer(2), Setting::Volume, 0.0, 1.0),
+        ];
+        let params = [Param { name: "danger".into(), default: 0.25 }];
+        let mut values = ParamValues::default();
+        let start = values.mix(&controls, &params);
+        assert_eq!(start.lowpass, Some(20_000.0));
+        assert_eq!(start.volume, 1.0);
+        assert!((start.layers[2] - 0.0625).abs() < 1e-6, "the default, eased in: {}", start.layers[2]);
+        assert_eq!((start.layers[0], start.highpass), (1.0, None));
+        // Under water: the deeper cut wins, the volume halves.
+        values.set("underwater", 1.0, 0.0, &params);
+        values.advance(1.0);
+        let under = values.mix(&controls, &params);
+        assert!((under.lowpass.unwrap() - 500.0).abs() < 0.01 && (under.volume - 0.5).abs() < 1e-6, "{:?}", under);
+        // A glide takes its time from where the parameter was.
+        values.set("danger", 1.0, 2.0, &params);
+        values.advance(1.0);
+        assert!((values.value("danger", &params) - 0.625).abs() < 1e-6);
+        values.advance(5.0);
+        assert_eq!(values.value("danger", &params), 1.0);
+        // Through a song.json and back.
+        for c in &controls {
+            assert_eq!(Control::from_json(&c.to_json()), Some(Control { line: 0, ..c.clone() }));
+        }
+        assert_eq!(
+            Control::from_json(&serde_json::json!({"param": "x", "target": "layer", "layer": 12, "setting": "volume", "from": 0, "to": 1})),
+            None
+        );
     }
 
     #[test]

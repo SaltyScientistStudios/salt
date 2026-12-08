@@ -29,6 +29,7 @@
 //! music.fill(&mut buffer, 2);
 //! ```
 
+use crate::automation::{Control, MixState, Param, ParamValues};
 use crate::driver;
 use crate::music::{MusicEngine, RenderOptions, SectionTiming};
 use std::collections::{HashMap, VecDeque};
@@ -266,6 +267,9 @@ struct SongData {
     order: Vec<String>,
     /// One level for the whole song (rendering is not normalised per section).
     gain: f32,
+    /// The parameters the game sets (`param danger`), and what they move.
+    params: Vec<Param>,
+    controls: Vec<Control>,
 }
 
 /// What a loaded song contains.
@@ -278,6 +282,8 @@ pub struct SongInfo {
     pub order: Vec<String>,
     /// Warnings from the compiler (missing samples, arrangement notes).
     pub warnings: Vec<String>,
+    /// The parameters the game can set ([`GameMusic::set_param`]), with where each starts.
+    pub params: Vec<Param>,
 }
 
 /// One section of a loaded song.
@@ -303,6 +309,8 @@ pub struct Status {
     pub beat: usize,
     pub intensity: f32,
     pub playing: bool,
+    /// The song's parameters and where each is now (on its way to what the game set).
+    pub params: Vec<(String, f32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -405,6 +413,9 @@ struct State {
     layer_gains: [f64; 10],
     /// Per-sample change of the layer gains towards the intensity.
     layer_rate: f64,
+    /// The parameters the game set, and the mix they make (see [`MixRun`]).
+    params: ParamValues,
+    mix: MixRun,
     volume: f32,
     master: f64,
     master_step: f64,
@@ -460,6 +471,8 @@ impl GameMusic {
                     g
                 },
                 layer_rate: 1.0,
+                params: ParamValues::default(),
+                mix: MixRun::default(),
                 volume: 1.0,
                 master: 1.0,
                 master_step: 0.0,
@@ -705,13 +718,38 @@ impl GameMusic {
             return Err(format!("song.json plays '{}' in its order, but has no section of that name", missing));
         }
         let order = if order.is_empty() { infos.iter().map(|i| i.name.clone()).collect() } else { order };
-        let info = SongInfo { name: name.to_string(), sections: infos, order: order.clone(), warnings: Vec::new() };
+        let params: Vec<Param> = manifest["params"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let name = p["name"].as_str().filter(|n| !n.is_empty() && n.len() <= 64);
+                let default = p["default"].as_f64().filter(|d| (0.0..=1.0).contains(d)).or(p["default"].is_null().then_some(0.0));
+                match (name, default) {
+                    (Some(name), Some(default)) => Ok(Param { name: name.to_string(), default: default as f32 }),
+                    _ => Err("song.json has a parameter without a name, or with a default outside 0 to 1".to_string()),
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        let controls: Vec<Control> = manifest["controls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| Control::from_json(c).ok_or_else(|| format!("song.json has a control salt does not know: {}", c)))
+            .collect::<Result<_, _>>()?;
+        if let Some(c) = controls.iter().find(|c| !params.iter().any(|p| p.name == c.param)) {
+            return Err(format!("song.json has a control following parameter '{}', which it does not declare", c.param));
+        }
+        let info = SongInfo { name: name.to_string(), sections: infos, order: order.clone(), warnings: Vec::new(), params: params.clone() };
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
         state.loading.remove(name);
         state.failed.remove(name);
         state.infos.insert(name.to_string(), info.clone());
-        let old = state.songs.insert(name.to_string(), Arc::new(SongData { sections, order, gain })).and_then(|old| state.retire(old));
+        let old = state
+            .songs
+            .insert(name.to_string(), Arc::new(SongData { sections, order, gain, params, controls }))
+            .and_then(|old| state.retire(old));
         state.forget_missing(name);
         let swept = state.sweep();
         drop(guard);
@@ -847,6 +885,37 @@ impl GameMusic {
         state.layer_rate = 1.0 / (seconds as f64 * state.sample_rate as f64);
     }
 
+    /// Move a parameter the song declares (`param danger`) to `value` (0-1) over `seconds`;
+    /// what follows it (`ramp layer 2 volume 0 to 1 with danger`, `ramp mix lowpass 20000
+    /// to 600 with underwater`) follows. A value stays when the song changes: songs that
+    /// declare the same parameter share it. An error names the parameters loaded songs
+    /// declare when none declares this one; a value that is not a finite number is ignored.
+    pub fn set_param(&self, name: &str, value: f32, seconds: f32) -> Result<(), String> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        // The default it glides from: the playing song's, else any loaded song's.
+        let playing = state.current.as_ref().map(|c| c.song.clone()).or_else(|| state.pending.as_ref().map(|p| p.song.clone()));
+        let declared = playing
+            .and_then(|song| state.infos.get(&song))
+            .filter(|info| info.params.iter().any(|p| p.name == name))
+            .or_else(|| state.infos.values().find(|info| info.params.iter().any(|p| p.name == name)));
+        let Some(info) = declared else {
+            let mut known: Vec<&str> = state.infos.values().flat_map(|i| i.params.iter().map(|p| p.name.as_str())).collect();
+            known.sort_unstable();
+            known.dedup();
+            return Err(if known.is_empty() {
+                format!("No loaded song declares parameter '{}' (a song declares one with: param {})", name, name)
+            } else {
+                format!("No loaded song declares parameter '{}'; they declare: {}", name, known.join(", "))
+            });
+        };
+        if value.is_finite() {
+            let params = info.params.clone();
+            state.params.set(name, value, seconds, &params);
+        }
+        Ok(())
+    }
+
     /// Play a section once on top of the music (a fanfare, a sting), starting at the
     /// given moment of the playing section.
     pub fn stinger(&self, section: &str, when: When) -> Result<(), String> {
@@ -882,7 +951,10 @@ impl GameMusic {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Songs unloaded while they still rang out are freed here, on the game's thread.
         let swept = state.sweep();
-        let status = Self::status_of(&state);
+        let mut status = Self::status_of(&state);
+        if let Some(info) = status.song.as_ref().and_then(|song| state.infos.get(song)) {
+            status.params = info.params.iter().map(|p| (p.name.clone(), state.params.value(&p.name, &info.params))).collect();
+        }
         drop(state);
         drop(swept);
         status
@@ -897,6 +969,7 @@ impl GameMusic {
                 beat: (i.pos % i.section.bar.max(1)) / i.section.beat.max(1) + 1,
                 intensity: state.intensity,
                 playing: true,
+                params: Vec::new(),
             },
             // Asked to play, waiting for the audio callback (or for rendering to finish).
             None => match &state.pending {
@@ -907,6 +980,7 @@ impl GameMusic {
                     beat: 1,
                     intensity: state.intensity,
                     playing: true,
+                    params: Vec::new(),
                 },
                 None => Status { intensity: state.intensity, ..Status::default() },
             },
@@ -1148,7 +1222,27 @@ impl State {
             }
         }
 
-        let layer_gains = self.layer_gains.map(|g| g as f32);
+        // The mix the parameters make: every MIX_BLOCK samples, gliding in between.
+        if self.mix.count == 0 {
+            let seconds = MIX_BLOCK as f32 / self.sample_rate as f32;
+            self.params.advance(seconds);
+            let song = self.current.as_ref().and_then(|c| self.songs.get(&c.song));
+            let target = match song {
+                Some(song) if !song.controls.is_empty() => self.params.mix(&song.controls, &song.params),
+                _ => MixState::default(),
+            };
+            self.mix.from = self.mix.to;
+            self.mix.to = target;
+            self.mix.filter.set(target.lowpass, target.highpass, self.sample_rate);
+        }
+        self.mix.count = (self.mix.count + 1) % MIX_BLOCK;
+        let t = if self.mix.count == 0 { 1.0 } else { self.mix.count as f32 / MIX_BLOCK as f32 };
+        let (from, to) = (&self.mix.from, &self.mix.to);
+        let mut layer_gains = [0.0f32; 10];
+        for (i, g) in layer_gains.iter_mut().enumerate() {
+            *g = self.layer_gains[i] as f32 * (from.layers[i] + (to.layers[i] - from.layers[i]) * t);
+        }
+        let mix_volume = from.volume + (to.volume - from.volume) * t;
         let mut sum = 0.0f32;
         let mut underruns = 0u64;
         for instance in self.current.iter_mut().chain(self.tails.iter_mut()) {
@@ -1187,8 +1281,23 @@ impl State {
                 self.master = 1.0;
             }
         }
-        soft_clip(sum / 32768.0 * self.volume * self.master as f32)
+        let sum = self.mix.filter.step(sum);
+        soft_clip(sum / 32768.0 * mix_volume * self.volume * self.master as f32)
     }
+}
+
+/// Samples between two looks at the parameters (the mix's volumes glide in between).
+const MIX_BLOCK: usize = 32;
+
+/// The mix the game's parameters make, as the player runs it.
+#[derive(Default)]
+struct MixRun {
+    /// The mix at the start and end of this block.
+    from: MixState,
+    to: MixState,
+    filter: crate::effects::MixFilter,
+    /// Samples into the block.
+    count: usize,
 }
 
 /// A WAV file as 16-bit samples at `target` Hz.
@@ -1256,7 +1365,7 @@ fn song_info(name: &str, engine: &MusicEngine, warnings: Vec<String>) -> SongInf
     if order.is_empty() {
         order = top_sections(engine);
     }
-    SongInfo { name: name.to_string(), sections, order, warnings }
+    SongInfo { name: name.to_string(), sections, order, warnings, params: engine.params.clone() }
 }
 
 fn top_sections(engine: &MusicEngine) -> Vec<String> {
@@ -1355,6 +1464,11 @@ pub(crate) fn export_data(engine: &MusicEngine, sample_rate: u32) -> (serde_json
         "order": data.order,
         "sections": sections_json,
     });
+    let mut manifest = manifest;
+    if !data.params.is_empty() {
+        manifest["params"] = data.params.iter().map(|p| serde_json::json!({ "name": p.name, "default": p.default })).collect();
+        manifest["controls"] = data.controls.iter().map(Control::to_json).collect();
+    }
     (manifest, audio)
 }
 
@@ -1421,7 +1535,7 @@ fn render_song(engine: &MusicEngine, sample_rate: u32) -> SongData {
     if order.is_empty() {
         order = top_sections(engine);
     }
-    SongData { sections, order, gain }
+    SongData { sections, order, gain, params: engine.params.clone(), controls: engine.controls.clone() }
 }
 
 #[cfg(test)]
@@ -1498,6 +1612,104 @@ play calm, duel
         };
         let (calm, kick, full) = (loudness(0.0), loudness(1.0), loudness(2.0));
         assert!(kick > calm * 1.05 && full > kick * 1.05, "{} {} {}", calm, kick, full);
+    }
+
+    const PARAM_SONG: &str = "bpm 120
+param danger
+param underwater 0.25
+ramp layer 1 volume 0 to 1 with danger
+ramp mix lowpass 20000 to 300 with underwater
+section calm
+  piano q1 q3 q5 q8 |
+  hihat \"xxxxxxxx\"
+  strings layer 1 w1 & 3 & 5 |
+end_section
+";
+
+    fn param_player() -> GameMusic {
+        let music = GameMusic::new(8_000);
+        let info = music.load_song_with("school", PARAM_SONG, None, false).unwrap();
+        assert_eq!(info.params, vec![Param { name: "danger".into(), default: 0.0 }, Param { name: "underwater".into(), default: 0.25 }]);
+        assert!(music.wait_until_ready("school", crate::TEST_WAIT), "{:?}", music.load_error("school"));
+        music.set_intensity(1.0, 0.01);
+        music.go_to("school/calm", When::Now, 0.01).unwrap();
+        music
+    }
+
+    fn energy(audio: &[f32]) -> f64 {
+        audio.iter().map(|s| (*s as f64).powi(2)).sum()
+    }
+
+    /// The share of the energy above about 1 kHz at 8 kHz (in the change from sample to sample).
+    fn brightness(audio: &[f32]) -> f64 {
+        let changes: Vec<f32> = audio.windows(2).map(|w| w[1] - w[0]).collect();
+        energy(&changes) / energy(audio).max(1e-12)
+    }
+
+    #[test]
+    fn test_params_move_layers_and_the_mix() {
+        // Danger at 0 holds the hi-hat's layer down, whatever the intensity.
+        let music = param_player();
+        let quiet = energy(&run(&music, 1.0));
+        music.set_param("danger", 1.0, 0.01).unwrap();
+        run(&music, 0.1);
+        let loud = energy(&run(&music, 1.0));
+        assert!(loud > quiet * 1.2, "{} {}", quiet, loud);
+        let status = music.status();
+        assert_eq!(status.params, vec![("danger".to_string(), 1.0), ("underwater".to_string(), 0.25)]);
+
+        // Underwater closes a low-pass over the whole mix.
+        let music = param_player();
+        music.set_param("danger", 1.0, 0.01).unwrap();
+        run(&music, 0.1);
+        let open = brightness(&run(&music, 1.0));
+        music.set_param("underwater", 1.0, 0.05).unwrap();
+        run(&music, 0.1);
+        let closed = brightness(&run(&music, 1.0));
+        assert!(closed < open * 0.5, "{} {}", open, closed);
+
+        // A parameter glides: halfway through a 1-second move it is about halfway.
+        music.set_param("underwater", 0.0, 1.0).unwrap();
+        run(&music, 0.5);
+        let halfway = music.status().params[1].1;
+        assert!((halfway - 0.5).abs() < 0.05, "{}", halfway);
+
+        // Names no song declares are refused, saying which there are.
+        let error = music.set_param("dangr", 1.0, 0.0).unwrap_err();
+        assert!(error.contains("danger") && error.contains("underwater"), "{}", error);
+        assert!(music.set_param("danger", f32::NAN, 0.0).is_ok());
+        assert_eq!(music.status().params[0].1, 1.0);
+    }
+
+    #[test]
+    fn test_params_survive_export() {
+        let compiled = driver::compile_with(PARAM_SONG, None, false, None, false);
+        assert!(compiled.ok());
+        let dir = std::env::temp_dir().join(format!("salt_export_params_{}", std::process::id()));
+        export_song(&compiled.song, 8_000, &dir).unwrap();
+        let music = GameMusic::new(8_000);
+        let info = music.load_rendered("school", &dir).unwrap();
+        assert_eq!(info.params.len(), 2);
+        music.set_intensity(1.0, 0.01);
+        music.play("school").unwrap();
+        let quiet = energy(&run(&music, 1.0));
+        music.set_param("danger", 1.0, 0.01).unwrap();
+        run(&music, 0.1);
+        assert!(energy(&run(&music, 0.9)) > quiet * 1.2);
+
+        let good = std::fs::read_to_string(dir.join("song.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&good).unwrap();
+        assert_eq!(manifest["controls"][0]["target"], "layer");
+        let broken = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut m = manifest.clone();
+            change(&mut m);
+            std::fs::write(dir.join("song.json"), m.to_string()).unwrap();
+            GameMusic::new(8_000).load_rendered("bad", &dir).unwrap_err()
+        };
+        assert!(broken(&|m| m["params"][0]["default"] = 2.0.into()).contains("parameter"));
+        assert!(broken(&|m| m["controls"][0]["setting"] = "pan".into()).contains("control"));
+        assert!(broken(&|m| m["controls"][0]["param"] = "nobody".into()).contains("nobody"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

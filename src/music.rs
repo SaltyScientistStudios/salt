@@ -582,6 +582,10 @@ pub struct MusicEngine {
     /// (`key` or `scale`): the one in force where the section starts, or the first
     /// one written inside it. Scores and MIDI files take their key signatures from it.
     pub declared_keys: HashMap<String, Scale>,
+    /// Values the game sets while the music plays (`param danger`), in the order declared.
+    pub params: Vec<crate::automation::Param>,
+    /// Ramps that follow them (`ramp mix lowpass 20000 to 600 with underwater`).
+    pub controls: Vec<crate::automation::Control>,
 }
 
 /// A drum hit's sound: a recorded hit (16-bit, at its own rate) or one already at the
@@ -620,7 +624,7 @@ impl HitSound {
 pub enum Played {
     /// A drum hit (already through its line's effects), with what it sends to the
     /// reverb and echo.
-    Hit { at: f64, track: String, sound: HitSound, gain: f32, left: f32, right: f32, sends: crate::effects::Sends },
+    Hit { at: f64, track: String, sound: HitSound, gain: f32, left: f32, right: f32, sends: crate::effects::Sends, layer: u8 },
     /// A note held `held` seconds, skipping `offset` seconds of its attack (legato),
     /// sliding through `glide` (seconds from its start, frequency), swelling from one
     /// gain to another; on a `line` with effects (id, line start) it is mixed with the
@@ -636,6 +640,8 @@ pub enum Played {
         left: f32,
         right: f32,
         track: String,
+        /// Its intensity layer (`layer N`).
+        layer: u8,
     },
     /// The end of a line with effects or ramps: its notes, mixed, go through `effects`,
     /// following the line's ramps (`automation`, by time from `start`).
@@ -647,6 +653,7 @@ pub enum Played {
         right: f32,
         track: String,
         automation: Option<Arc<crate::automation::Automation>>,
+        layer: u8,
     },
 }
 
@@ -789,7 +796,8 @@ pub struct RenderOptions {
     pub normalize: bool,
     /// Sections to render, in order (None: the song's `play` order).
     pub sections: Option<Vec<String>>,
-    /// Only the parts in this intensity layer (None: every part).
+    /// Only the parts in this intensity layer, as they are (None: every part, mixed as the
+    /// song's parameters have it where they start: `param` and `ramp ... with`).
     pub layer: Option<u8>,
     /// Keep the stereo mix as well as the mono one.
     pub stereo: bool,
@@ -852,6 +860,8 @@ impl MusicEngine {
             swing: 0.5,
             humanize: 0.0,
             declared_keys: HashMap::new(),
+            params: Vec::new(),
+            controls: Vec::new(),
         }
     }
 
@@ -1421,6 +1431,7 @@ impl MusicEngine {
                                         left: gl,
                                         right: gr,
                                         sends,
+                                        layer: hit_layer,
                                     });
                                 }
                                 if instrument == "kick" && ducks {
@@ -1502,12 +1513,23 @@ impl MusicEngine {
                             (velocity_gain(note.velocity, layered), velocity_gain(note.velocity_end, layered))
                         });
                         let (left, right) = pan_gains(note.pan.unwrap_or_else(|| auto_pan(&note, member.label.as_deref())));
-                        played.push(Played::Note { at, held, offset, note, glide, swell, line, left, right, track: track.clone() });
+                        let layer = note.layer;
+                        played.push(Played::Note { at, held, offset, note, glide, swell, line, left, right, track: track.clone(), layer });
                     }
                     if let (Some((id, start)), Some(effects)) = (line, effects) {
                         let first = &member.notes[0];
                         let (left, right) = pan_gains(first.pan.unwrap_or_else(|| auto_pan(first, member.label.as_deref())));
-                        played.push(Played::Line { id, start, effects, left, right, track: track.clone(), automation: moving.clone() });
+                        let layer = first.layer;
+                        played.push(Played::Line {
+                            id,
+                            start,
+                            effects,
+                            left,
+                            right,
+                            track: track.clone(),
+                            automation: moving.clone(),
+                            layer,
+                        });
                     }
                 }
             }
@@ -1541,6 +1563,12 @@ impl MusicEngine {
         let mut drums_r: Vec<f32> = Vec::new();
         let mut music_r: Vec<f32> = Vec::new();
         let Plan { played, kicks: kick_times, timeline, seconds: t } = self.plan(sample_rate, options);
+        // The mix the song's parameters make where they start (a single layer plays as it is).
+        let mix = match options.layer {
+            None => crate::automation::ParamValues::default().mix(&self.controls, &self.params),
+            Some(_) => crate::automation::MixState::default(),
+        };
+        let layer_gain = |layer: &u8| mix.layers[(*layer as usize).min(9)];
         let note_count = played.iter().filter(|p| matches!(p, Played::Note { .. })).count();
         let routing = self.routing();
         // What the lines send to the hall and the echo (mono; the drums and the music
@@ -1569,7 +1597,8 @@ impl MusicEngine {
                 note_time += note_clock.elapsed();
             }
             match item {
-                Played::Hit { at, sound, gain, left, right, .. } => {
+                Played::Hit { at, sound, gain, left, right, layer, .. } => {
+                    let gain = &(gain * layer_gain(layer));
                     let drum_clock = Clock::now();
                     let index = (at * sr).round() as usize;
                     match sound {
@@ -1589,7 +1618,8 @@ impl MusicEngine {
                     }
                     drum_time += drum_clock.elapsed();
                 }
-                Played::Note { at, line, left, right, .. } => {
+                Played::Note { at, line, left, right, layer, .. } => {
+                    let (left, right) = (&(left * layer_gain(layer)), &(right * layer_gain(layer)));
                     // None: silent (a part muted to measure the others), nothing to mix.
                     let Some(voice) = ahead[position - ahead_from].take() else { continue };
                     let voice: &[f32] = &voice;
@@ -1609,8 +1639,9 @@ impl MusicEngine {
                     }
                     note_time += note_clock.elapsed();
                 }
-                Played::Line { id, start, effects, left, right, automation, .. } => {
+                Played::Line { id, start, effects, left, right, automation, layer, .. } => {
                     if let Some(mut line_buffer) = line_buffers.remove(id).filter(|b| !b.is_empty()) {
+                        let gain = layer_gain(layer);
                         let moving = automation.as_deref().map(|a| crate::effects::Moving { automation: a, seconds_per_frame: 1.0 / sr });
                         crate::effects::ChainRun::default().step_moving(&mut line_buffer, &effects.chain, sample_rate, usize::MAX, moving);
                         let line_start = (start * sr).round() as usize;
@@ -1629,6 +1660,7 @@ impl MusicEngine {
                                     }
                                 }
                                 for (k, s) in line_buffer.iter().enumerate() {
+                                    let s = &(s * gain);
                                     let (l, r, hall, echo) = a.placement(k as f64 / sr, *left, *right, base, &routing);
                                     let i = line_start + k;
                                     music[i] += s * l;
@@ -1643,9 +1675,9 @@ impl MusicEngine {
                                 }
                             }
                             None => {
-                                mix_into(&mut music, line_start, &line_buffer, *left);
-                                mix_into(&mut music_r, line_start, &line_buffer, *right);
-                                send(item, &mut music_hall, &mut music_echo, line_start, &line_buffer, 0.5 * (left + right));
+                                mix_into(&mut music, line_start, &line_buffer, left * gain);
+                                mix_into(&mut music_r, line_start, &line_buffer, right * gain);
+                                send(item, &mut music_hall, &mut music_echo, line_start, &line_buffer, gain * 0.5 * (left + right));
                             }
                         }
                     }
@@ -1760,6 +1792,20 @@ impl MusicEngine {
             fade_out(&mut right, arrangement_len, (sr * 0.05) as usize);
             (left, right)
         };
+        // The parameters' filters and volume over the whole mix (on a loop, from where its end
+        // leaves them).
+        if mix.volume != 1.0 || mix.lowpass.is_some() || mix.highpass.is_some() {
+            for channel in [&mut out_left, &mut out_right] {
+                let mut filter = crate::effects::MixFilter::default();
+                filter.set(mix.lowpass, mix.highpass, sample_rate);
+                if seamless_loop {
+                    channel.iter().for_each(|s| {
+                        filter.step(*s);
+                    });
+                }
+                channel.iter_mut().for_each(|s| *s = filter.step(*s) * mix.volume);
+            }
+        }
         // A mono copy only when mono is asked for (a stereo render keeps just left and right).
         let out: Vec<f32> =
             if options.stereo { Vec::new() } else { out_left.iter().zip(out_right.iter()).map(|(l, r)| 0.5 * (l + r)).collect() };

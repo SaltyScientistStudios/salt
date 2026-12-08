@@ -10,6 +10,7 @@
 //   music.setIntensity(1, 2);                              // layer 1 fades in over 2 seconds
 //   music.goTo("fight", "bar");                            // at the next bar line
 //   music.stinger("victory");                              // on the next beat, on top
+//   music.setParam("underwater", 1, 0.5);                  // a `param` the song declares
 //
 // `loadSong(name, sourceText)` renders a .slt song in the browser instead (salt-worker.js and
 // salt.wasm next to this file), with salt's built-in sounds.
@@ -24,6 +25,8 @@ const LATENCY = 0.03; // the soonest a change can be scheduled
 const SWITCH_FADE = 0.08; // a switch at a beat or bar fades the old section this fast
 const NOW_FADE = 0.5; // a switch "now" crossfades this long
 const WHENS = ["now", "beat", "bar", "end"];
+const BUTTERWORTH_Q_DB = -3.0103; // a Web Audio low- or high-pass's Q is in dB: 1/sqrt(2)
+const PARAM_POINTS_PER_SECOND = 60; // a parameter's move, as a curve of this many points a second
 
 export class SaltMusic {
   /**
@@ -39,21 +42,37 @@ export class SaltMusic {
     this.loading = new Map();
     this.generation = 0;
 
-    // Layers 0-9 -> mix -> volume -> master (stop fades) -> soft clip -> out.
+    // Layers 0-9 -> each layer's parameter gain -> mix -> the parameters' low-pass, high-pass
+    // and volume -> volume -> master (stop fades) -> soft clip -> out.
     this.mix = ctx.createGain();
+    this.lowpass = ctx.createBiquadFilter();
+    this.lowpass.type = "lowpass";
+    this.highpass = ctx.createBiquadFilter();
+    this.highpass.type = "highpass";
+    for (const filter of [this.lowpass, this.highpass]) filter.Q.value = BUTTERWORTH_Q_DB;
+    this.lowpass.frequency.value = ctx.sampleRate / 2;
+    this.highpass.frequency.value = 0;
+    this.paramVolume = ctx.createGain();
     this.volumeNode = ctx.createGain();
     this.masterNode = ctx.createGain();
     const halve = ctx.createGain();
     halve.gain.value = 0.5;
     this.clip = ctx.createWaveShaper();
     this.clip.curve = softClipCurve();
-    this.mix.connect(this.volumeNode).connect(this.masterNode).connect(halve).connect(this.clip).connect(destination || ctx.destination);
-    this.layers = Array.from({ length: 10 }, (_, layer) => {
+    this.mix.connect(this.lowpass).connect(this.highpass).connect(this.paramVolume).connect(this.volumeNode).connect(this.masterNode).connect(halve).connect(this.clip).connect(destination || ctx.destination);
+    this.paramLayers = Array.from({ length: 10 }, () => {
       const gain = ctx.createGain();
-      gain.gain.value = layer === 0 ? 1 : 0;
       gain.connect(this.mix);
       return gain;
     });
+    this.layers = Array.from({ length: 10 }, (_, layer) => {
+      const gain = ctx.createGain();
+      gain.gain.value = layer === 0 ? 1 : 0;
+      gain.connect(this.paramLayers[layer]);
+      return gain;
+    });
+    this.params = new Map(); // name -> { from, to, start, end } (seconds of the audio clock)
+    this.mixSong = null; // the song whose parameters the mix follows
 
     this.intensity = 0;
     this.current = null; // the section instance the music is in (or will be, once scheduled)
@@ -205,6 +224,58 @@ export class SaltMusic {
     });
   }
 
+  /**
+   * Move a parameter the song declares (`param danger`) to `value` (0-1) over `seconds`: what
+   * follows it (`ramp layer 2 volume 0 to 1 with danger`, `ramp mix lowpass 20000 to 600 with
+   * underwater`) follows. Songs that declare the same parameter share it.
+   */
+  setParam(name, value, seconds = 0.5) {
+    const songs = [...this.songs.values()];
+    if (!songs.some((song) => song.params.some((p) => p.name === name))) {
+      const known = [...new Set(songs.flatMap((song) => song.params.map((p) => p.name)))].sort();
+      throw new Error(known.length ? `No loaded song declares parameter '${name}'; they declare: ${known.join(", ")}` : `No loaded song declares parameter '${name}' (a song declares one with: param ${name})`);
+    }
+    if (!Number.isFinite(value)) return;
+    const now = this.context.currentTime;
+    const span = Number.isFinite(seconds) ? Math.max(0.02, seconds) : 0.02;
+    this.params.set(name, { from: this.paramValue(name, now), to: Math.min(1, Math.max(0, value)), start: now, end: now + span });
+    this.applyMix(span);
+  }
+
+  /** A parameter's value at `time` on the audio clock (its default until the game sets it). */
+  paramValue(name, time = this.context.currentTime) {
+    const p = this.params.get(name);
+    if (p) return time >= p.end ? p.to : p.from + (p.to - p.from) * Math.max(0, (time - p.start) / (p.end - p.start));
+    const song = this.songs.get(this.mixSong) ?? [...this.songs.values()].find((s) => s.params.some((q) => q.name === name));
+    return song?.params.find((q) => q.name === name)?.default ?? 0;
+  }
+
+  /** Move the mix to what the playing song's parameters make, over the next `seconds`. */
+  applyMix(seconds) {
+    const ctx = this.context;
+    this.mixSong = this.current?.song ?? this.pending?.song ?? null;
+    const song = this.songs.get(this.mixSong);
+    const controls = song?.controls ?? [];
+    const now = ctx.currentTime;
+    const points = Math.max(2, Math.min(512, Math.ceil(seconds * PARAM_POINTS_PER_SECOND) + 1));
+    const curves = { volume: new Float32Array(points), lowpass: new Float32Array(points), highpass: new Float32Array(points), layers: Array.from({ length: 10 }, () => new Float32Array(points)) };
+    for (let i = 0; i < points; i++) {
+      const mix = mixOf(controls, (name) => this.paramValue(name, now + (seconds * i) / (points - 1)));
+      curves.volume[i] = mix.volume;
+      curves.lowpass[i] = mix.lowpass ?? ctx.sampleRate / 2;
+      curves.highpass[i] = mix.highpass ?? 0;
+      mix.layers.forEach((g, layer) => (curves.layers[layer][i] = g));
+    }
+    const follow = (param, curve) => {
+      holdNow(param, now);
+      param.setValueCurveAtTime(curve, now, seconds);
+    };
+    follow(this.paramVolume.gain, curves.volume);
+    follow(this.lowpass.frequency, curves.lowpass);
+    follow(this.highpass.frequency, curves.highpass);
+    this.paramLayers.forEach((node, layer) => follow(node.gain, curves.layers[layer]));
+  }
+
   /** The overall volume (1 is normal). */
   setVolume(volume) {
     if (!Number.isFinite(volume)) return;
@@ -243,10 +314,16 @@ export class SaltMusic {
     if (instance && !this.stopping) {
       const s = instance.section;
       const pos = Math.max(0, now - instance.start);
-      return { song: instance.song, section: s.name, bar: Math.floor(pos / s.bar) + 1, beat: Math.floor((pos % s.bar) / s.beat) + 1, intensity: this.intensity, playing: true };
+      return { song: instance.song, section: s.name, bar: Math.floor(pos / s.bar) + 1, beat: Math.floor((pos % s.bar) / s.beat) + 1, intensity: this.intensity, playing: true, params: this.paramsOf(instance.song) };
     }
-    if (this.pending) return { song: this.pending.song, section: this.pending.section, bar: 1, beat: 1, intensity: this.intensity, playing: true };
-    return { song: null, section: null, bar: 0, beat: 0, intensity: this.intensity, playing: false };
+    if (this.pending) return { song: this.pending.song, section: this.pending.section, bar: 1, beat: 1, intensity: this.intensity, playing: true, params: this.paramsOf(this.pending.song) };
+    return { song: null, section: null, bar: 0, beat: 0, intensity: this.intensity, playing: false, params: {} };
+  }
+
+  /** A song's parameters and where each is now. */
+  paramsOf(name) {
+    const song = this.songs.get(name);
+    return Object.fromEntries((song?.params ?? []).map((p) => [p.name, this.paramValue(p.name)]));
   }
 
   /** Stop everything and let go of the audio nodes and the worker. */
@@ -266,6 +343,8 @@ export class SaltMusic {
     const ctx = this.context;
     if (ctx.state !== "running") return;
     const horizon = ctx.currentTime + (globalThis.document?.hidden ? LOOKAHEAD_HIDDEN : LOOKAHEAD);
+    // Another song took over: the mix follows its parameters.
+    if ((this.current?.song ?? this.pending?.song ?? null) !== this.mixSong) this.applyMix(0.05);
     for (let guard = 0; guard < 16; guard++) {
       // A switch, once its song has loaded and its moment is near.
       const p = this.pending;
@@ -434,6 +513,20 @@ export class SaltMusic {
       for (const stem of stems) stem.buffer = buffer(stem);
       sections.set(s.name, { name: s.name, body: s.body / rate, bar: s.bar / rate, beat: s.beat / rate, level, bpm: s.bpm ?? 120, bars: s.bars ?? 1, stems });
     }
+    const params = (manifest.params || []).map((p) => {
+      const value = p.default ?? 0;
+      if (typeof p.name !== "string" || !p.name || !(value >= 0 && value <= 1)) throw new Error("song.json has a parameter without a name, or with a default outside 0 to 1");
+      return { name: p.name, default: value };
+    });
+    const controls = (manifest.controls || []).map((c) => {
+      const ranges = { volume: [0, 2], lowpass: [20, 20000], highpass: [20, 20000] };
+      const known = (c.target === "mix" && c.setting in ranges) || (c.target === "layer" && c.setting === "volume" && c.layer >= 0 && c.layer <= 9);
+      if (!known || !Number.isFinite(c.from) || !Number.isFinite(c.to)) throw new Error(`song.json has a control salt does not know: ${JSON.stringify(c)}`);
+      if (!params.some((p) => p.name === c.param)) throw new Error(`song.json has a control following parameter '${c.param}', which it does not declare`);
+      const [low, high] = ranges[c.setting];
+      const clamp = (v) => Math.min(high, Math.max(low, v));
+      return { param: c.param, target: c.target, layer: c.layer | 0, setting: c.setting, from: clamp(c.from), to: clamp(c.to) };
+    });
     let order = (manifest.order || []).filter((n) => sections.has(n));
     if (!order.length) order = [...sections.keys()];
     const info = {
@@ -441,8 +534,9 @@ export class SaltMusic {
       sections: [...sections.values()].map((s) => ({ name: s.name, layers: [...new Set(s.stems.map((t) => t.layer))].sort((a, b) => a - b), bpm: s.bpm, bars: s.bars, seconds: s.body })),
       order,
       warnings: [],
+      params: params.map((p) => ({ ...p })),
     };
-    return { name, gain, sections, info };
+    return { name, gain, sections, info, params, controls };
   }
 
   startLoading(name) {
@@ -494,6 +588,31 @@ export class SaltMusic {
       this.worker.postMessage({ ...message, id });
     });
   }
+}
+
+/** Where `u` (0-1) of the way from `from` to `to` lands, as salt has it: frequencies evenly in pitch, volume evenly in loudness (easing in and out of silence). */
+function between(setting, from, to, u) {
+  u = Math.min(1, Math.max(0, u));
+  if (setting === "lowpass" || setting === "highpass") {
+    const [a, b] = [Math.max(1, from), Math.max(1, to)];
+    return a * Math.pow(b / a, u);
+  }
+  if (from > 0 && to > 0) return from * Math.pow(to / from, u);
+  if (from <= 0) return to * u * u;
+  return from * (1 - u) * (1 - u);
+}
+
+/** The mix `controls` make with each parameter at `value(name)`: volumes multiply; of two filters, the one that cuts more wins. */
+function mixOf(controls, value) {
+  const mix = { volume: 1, lowpass: null, highpass: null, layers: new Array(10).fill(1) };
+  for (const c of controls) {
+    const v = between(c.setting, c.from, c.to, value(c.param));
+    if (c.target === "layer") mix.layers[Math.min(9, c.layer)] *= v;
+    else if (c.setting === "volume") mix.volume *= v;
+    else if (c.setting === "lowpass") mix.lowpass = mix.lowpass === null ? v : Math.min(mix.lowpass, v);
+    else if (c.setting === "highpass") mix.highpass = mix.highpass === null ? v : Math.max(mix.highpass, v);
+  }
+  return mix;
 }
 
 function checkWhen(when) {

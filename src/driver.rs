@@ -460,6 +460,27 @@ pub fn summary(song: &MusicEngine) -> String {
     if song.reverb > 0.0 {
         out.push_str(&format!(" (reverb {:.2})", song.reverb));
     }
+    // What the game's parameters move: `Parameters: danger (from 0): layer 2 volume; underwater (from 0.2): mix lowpass`.
+    if !song.params.is_empty() {
+        let params: Vec<String> = song
+            .params
+            .iter()
+            .map(|p| {
+                let moves: Vec<String> = song
+                    .controls
+                    .iter()
+                    .filter(|c| c.param == p.name)
+                    .map(|c| match c.target {
+                        crate::automation::ControlTarget::Mix => format!("mix {}", c.setting.name()),
+                        crate::automation::ControlTarget::Layer(l) => format!("layer {} {}", l, c.setting.name()),
+                    })
+                    .collect();
+                let moves = if moves.is_empty() { "nothing follows it".to_string() } else { moves.join(", ") };
+                format!("{} (from {}): {}", p.name, p.default, moves)
+            })
+            .collect();
+        out.push_str(&format!("\nParameters: {}", params.join("; ")));
+    }
     out
 }
 
@@ -469,6 +490,62 @@ mod tests {
 
     fn errors_of(source: &str) -> Vec<String> {
         compile_with(source, None, false, None, false).errors
+    }
+
+    #[test]
+    fn test_parameters_and_what_follows_them() {
+        use crate::automation::{Control, ControlTarget, Param, Setting};
+        let song = compile_with(
+            "param danger\nparam underwater 0.2\nramp layer 2 volume 0 to 1 with danger\nramp mix lowpass 20000 to 600 with underwater\nsection a\n  piano wC4 |\nend\n",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(song.ok(), "{:?}", song.errors);
+        assert_eq!(
+            song.song.params,
+            vec![Param { name: "danger".into(), default: 0.0 }, Param { name: "underwater".into(), default: 0.2 }]
+        );
+        assert_eq!(
+            song.song.controls[1],
+            Control {
+                param: "underwater".into(),
+                target: ControlTarget::Mix,
+                setting: Setting::LowPass,
+                from: 20000.0,
+                to: 600.0,
+                line: 4
+            }
+        );
+        assert_eq!(song.song.controls[0].target, ControlTarget::Layer(2));
+        let section = "section a\n  piano wC4 |\nend\n";
+        for (source, expected) in [
+            ("param danger\nparam danger\n", "declared twice"),
+            ("param danger 2\n", "from 0 to 1"),
+            ("ramp mix lowpass 20000 to 600\n", "Expected 'with'"),
+            ("param danger\nramp mix pan 0 to 1 with danger\n", "volume, lowpass or highpass"),
+            ("param danger\nramp layer 12 volume 0 to 1 with danger\n", "layer from 0 to 9"),
+            ("param danger\nramp layer 1 lowpass 300 to 900 with danger\n", "moves its volume"),
+            ("param danger\nramp mix volume 1 to 0 with dangr\n", "Did you mean 'danger'"),
+            ("ramp mix volume 1 to 0 with nobody\n", "param nobody"),
+            ("param danger\nramp mix volume 1 to 0 bars 1-2\n", "not bars"),
+            ("param danger\nramp mix lowpass 5 to 600 with danger\n", "goes from 20 to 20000"),
+        ] {
+            let errors = errors_of(&format!("{}{}", source, section));
+            assert!(errors.len() == 1 && errors[0].contains(expected), "{}: {:?}", source, errors);
+        }
+        for (inside, expected) in [
+            ("  param inner\n", "outside section 'a'"),
+            ("  ramp mix volume 0 to 1 with danger\n", "outside section 'a'"),
+            ("  ramp piano volume 0 to 1 with danger\n", "not with a parameter"),
+        ] {
+            let errors = errors_of(&format!("param danger\nsection a\n  piano wC4 |\n{}end\n", inside));
+            assert!(errors.len() == 1 && errors[0].contains(expected), "{}: {:?}", inside, errors);
+        }
+        // A line named `mix` is still a line.
+        let errors = errors_of("sample mix = \"x.wav\"\nsection a\n  mix \"x...\"\n  ramp mix volume 0 to 1\nend\n");
+        assert!(errors.iter().all(|e| !e.contains("parameter") && !e.contains("outside")), "{:?}", errors);
     }
 
     #[test]

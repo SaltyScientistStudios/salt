@@ -104,6 +104,11 @@ pub enum OpCode {
     /// section (the line's name, then setting, from, to, first bar and last bar; the bars
     /// are -1 for the whole section).
     OpRamp = 0x90,
+    /// `param danger 0.3`: a value the game sets (its name, then its starting value).
+    OpParam = 0x91,
+    /// `ramp layer 2 volume 0 to 1 with danger`: the mix or a layer following a parameter
+    /// (the parameter's name, then the target (-1 the mix, else a layer), setting, from and to).
+    OpControl = 0x92,
 }
 
 impl OpCode {
@@ -111,7 +116,7 @@ impl OpCode {
     pub fn operand_count(byte: u8) -> usize {
         match byte {
             0x01 | 0x10 | 0x20..=0x24 | 0x32 | 0x33 | 0x41 => 0,
-            0x54 | 0x60 | 0x87 | 0x90 => 2,
+            0x54 | 0x60 | 0x87 | 0x90..=0x92 => 2,
             0x78 => 4,
             _ => 1,
         }
@@ -662,6 +667,32 @@ impl Chunk {
         let (from_bar, to_bar) = ramp.bars.unwrap_or((-1.0, -1.0));
         if !self.too_large {
             self.constants.extend_from_slice(&[ramp.setting.code(), ramp.from as f64, ramp.to as f64, from_bar, to_bar]);
+        }
+        self.write_index(first, line);
+        first
+    }
+
+    pub fn add_param(&mut self, param: &crate::automation::Param, line: u64) -> usize {
+        self.op_with_string_and_numbers(OpCode::OpParam, &param.name, &[param.default as f64], line)
+    }
+
+    pub fn add_control(&mut self, control: &crate::automation::Control, line: u64) -> usize {
+        let target = match control.target {
+            crate::automation::ControlTarget::Mix => -1.0,
+            crate::automation::ControlTarget::Layer(layer) => layer as f64,
+        };
+        let values = [target, control.setting.code(), control.from as f64, control.to as f64];
+        self.op_with_string_and_numbers(OpCode::OpControl, &control.param, &values, line)
+    }
+
+    /// Emit `op`, a string operand, then an index to `values.len()` consecutive constants.
+    fn op_with_string_and_numbers(&mut self, op: OpCode, s: &str, values: &[f64], line: u64) -> usize {
+        self.write_opcode(op, line);
+        let name = self.intern(s);
+        self.write_index(name, line);
+        let first = self.constants.len();
+        if !self.too_large {
+            self.constants.extend_from_slice(values);
         }
         self.write_index(first, line);
         first

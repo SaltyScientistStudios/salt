@@ -274,6 +274,41 @@ end
 - The live player, the game's stems and `perform` play ramps as the render does. A MIDI file
   (`salt-lang score song.slt -o song.mid`) carries volume and pan ramps as controller curves.
 
+### Parameters
+
+A parameter is a number from 0 to 1 that the game sets while the music plays: how much danger
+the player is in, how deep underwater, how close to the boss. Ramps written outside the sections
+follow it instead of the bars.
+
+```salt
+@salt 1
+tempo 100
+param danger                                  // starts at 0
+param underwater 0.2                          // starts at 0.2
+ramp layer 2 volume 0 to 1 with danger        // layer 2 comes in as danger rises
+ramp mix lowpass 20000 to 600 with underwater // the whole mix goes dark and muffled
+ramp mix volume 1 to 0.6 with underwater
+
+section explore
+  harp octave 3 e1 e5 e8 e5 e1 e5 e8 e5 |
+  layer 2
+  strings octave 3 w1 & 3 & 5 |
+end
+```
+
+- `param <name>` declares one, starting at 0; `param <name> 0.3` starts it at 0.3. Declare
+  parameters outside the sections, with the song's settings.
+- `ramp mix <setting> <from> to <to> with <param>` moves the whole mix: `volume`, `lowpass` or
+  `highpass`. `ramp layer <N> volume <from> to <to> with <param>` turns an intensity layer (0-9)
+  up or down. At the parameter's 0 the setting is `from`, at its 1 `to`, and between them it
+  moves as a ramp does (filters evenly in pitch, volume evenly in loudness).
+- Several ramps on one volume multiply; of two on one filter, the one that cuts more wins. A
+  layer's ramp works with the intensity: a layer plays at its intensity gain times its ramp's.
+- The game sets a parameter with `set_param("danger", 0.8, 0.5)` (the value, and the seconds it
+  glides there): [GAMES.md](GAMES.md). Songs that declare the same parameter share its value.
+- The render plays the song with every parameter where it starts; so does the live player, until
+  it is told otherwise. Stingers play through the mix's filters and volume, not the layers'.
+
 ## Phrases
 
 Write a motif once, then reuse, repeat, move and harmonise it:
@@ -424,7 +459,8 @@ With a sampled `drumkit`, `X` and `o` play the kit's own loud and soft recording
 
 `layer N` (0-9) after an instrument or drum name marks a part that plays only when the game raises
 the intensity to N; a bare `layer N` line tags the lines after it. Sections are game states and
-short sections can be stingers. See [GAMES.md](GAMES.md).
+short sections can be stingers. [Parameters](#parameters) let the game move layers and the whole
+mix by its own numbers. See [GAMES.md](GAMES.md).
 
 ## Briefs: what the song is meant to be
 

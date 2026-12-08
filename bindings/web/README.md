@@ -82,6 +82,7 @@ const music = new SaltMusic(); // or { context, destination, workerUrl }
 await music.loadRendered("battle", "music/battle/");
 music.play("battle");                  // from the first section, following the song's play order
 music.setIntensity(1, 2);              // layer 1 fades in over 2 seconds
+music.setParam("underwater", 0.8, 0.5); // a `param` the song declares, over half a second
 music.goTo("fight", "bar");            // at the next bar line, then repeats
 music.then("victory");                 // after the playing section ends
 music.stinger("victory", "beat");      // once, on top, at the next beat
@@ -98,6 +99,7 @@ music.stop(1);                         // fade out over a second
 | `then(section)` | play `section` once the current one ends; queued sections play in turn, the last repeats |
 | `stinger(section, when = "beat")` | play every layer of `section` once on top |
 | `setIntensity(value, seconds = 1)` | 0 to 9; layer N plays from intensity N, fractions blend it in part way |
+| `setParam(name, value, seconds = 0.5)` | 0 to 1: moves a parameter the song declares (`param danger`) and the layers and mix that follow it; throws when no loaded song declares it |
 | `setVolume(value)`, `stop(seconds = 1)` | overall volume (1 is normal); fade out and stop |
 | `status()` | `{ song, section, bar, beat, intensity, playing }` |
 | `destroy()` | stop and let go of the audio nodes and the worker |

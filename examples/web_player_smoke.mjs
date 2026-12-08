@@ -10,6 +10,9 @@ class Param {
   linearRampToValueAtTime() {}
   cancelAndHoldAtTime() {}
   cancelScheduledValues() {}
+  setValueCurveAtTime(curve) {
+    this.curve = curve;
+  }
 }
 class Node {
   connect(node) {
@@ -34,6 +37,9 @@ class Context {
   }
   createWaveShaper() {
     return new Node();
+  }
+  createBiquadFilter() {
+    return Object.assign(new Node(), { frequency: new Param(350), Q: new Param(1) });
   }
   createBufferSource() {
     return new Source();
@@ -137,6 +143,32 @@ function run(music, context, from, to) {
   music.reply = { ok: true, report: { manifest: { sample_rate: rate, sections: [section("tiny", 1)] } }, stems: [new Int16Array(1)] };
   await assert.rejects(music.loadSong("tiny", "..."), /too short/);
   assert.equal(music.loading.size, 0);
+}
+
+// Parameters: a layer and the mix's low-pass follow them; their starts hold until set.
+{
+  const context = new Context();
+  const music = player(context);
+  const params = [{ name: "danger", default: 0 }, { name: "underwater", default: 0.5 }];
+  const controls = [
+    { param: "danger", target: "layer", layer: 1, setting: "volume", from: 0, to: 1 },
+    { param: "underwater", target: "mix", setting: "lowpass", from: 20000, to: 500 },
+  ];
+  music.reply = { ...good(), report: { manifest: { ...manifest, params, controls }, warnings: [] } };
+  const info = await music.loadSong("s", "...");
+  assert.deepEqual(info.params, params);
+  music.play("s");
+  run(music, context, 0, 0.1);
+  const last = (param) => param.curve[param.curve.length - 1];
+  assert.equal(last(music.paramLayers[1].gain), 0, "danger starts at 0");
+  assert.ok(Math.abs(last(music.lowpass.frequency) - 3162.3) < 1, "halfway from 20000 to 500 Hz in pitch");
+  music.setParam("danger", 1, 1);
+  assert.equal(last(music.paramLayers[1].gain), 1);
+  context.currentTime += 0.5;
+  assert.ok(Math.abs(music.status().params.danger - 0.5) < 1e-9);
+  assert.throws(() => music.setParam("dangr", 1), /danger, underwater/);
+  music.reply = { ...good(), report: { manifest: { ...manifest, params, controls: [{ ...controls[0], param: "nobody" }] }, warnings: [] } };
+  await assert.rejects(music.loadSong("t", "..."), /nobody/);
 }
 
 console.log("web player smoke test passed");

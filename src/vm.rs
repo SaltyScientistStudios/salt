@@ -821,6 +821,28 @@ impl VM {
                         None => self.errors.push(crate::error::Error::new(line as usize, "'ramp' must be inside a section".to_string())),
                     }
                 }
+                x if x == OpCode::OpParam as u8 => {
+                    let name = Self::string(chunk, arg);
+                    let [default] = Self::operands::<1>(chunk, chunk.read_index(arg + OPERAND_BYTES));
+                    let param = crate::automation::Param { name, default: default.clamp(0.0, 1.0) as f32 };
+                    self.music_engine.params.push(param);
+                }
+                x if x == OpCode::OpControl as u8 => {
+                    use crate::automation::{Control, ControlTarget, Setting};
+                    let param = Self::string(chunk, arg);
+                    let [target, setting, from, to] = Self::operands::<4>(chunk, chunk.read_index(arg + OPERAND_BYTES));
+                    let setting = Setting::from_code(setting);
+                    let (low, high) = setting.range();
+                    let target = if target < 0.0 { ControlTarget::Mix } else { ControlTarget::Layer(target.min(9.0) as u8) };
+                    self.music_engine.controls.push(Control {
+                        param,
+                        target,
+                        setting,
+                        from: from.clamp(low, high) as f32,
+                        to: to.clamp(low, high) as f32,
+                        line,
+                    });
+                }
                 x if x == OpCode::OpHitLine as u8 => {
                     self.hit_line = (Self::number(chunk, arg) > 0.0).then(HitLine::default);
                 }

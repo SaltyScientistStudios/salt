@@ -803,14 +803,50 @@ impl BiquadState {
 
     fn run(&mut self, slice: &mut [f32]) {
         for s in slice.iter_mut() {
-            let x = *s as f64;
-            let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
-            self.x2 = self.x1;
-            self.x1 = x;
-            self.y2 = self.y1;
-            self.y1 = y;
-            *s = y as f32;
+            *s = self.tick(*s as f64) as f32;
         }
+    }
+
+    fn tick(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// The low- and high-pass that game parameters move over a whole mix (one channel):
+/// `ramp mix lowpass 20000 to 600 with underwater`. Open (passing everything through)
+/// while no parameter moves it.
+#[derive(Debug, Default)]
+pub struct MixFilter {
+    low: Option<BiquadState>,
+    high: Option<BiquadState>,
+}
+
+impl MixFilter {
+    /// Tune it (None: that filter is open), keeping what it has heard.
+    pub fn set(&mut self, lowpass: Option<f32>, highpass: Option<f32>, sample_rate: u32) {
+        for (slot, hz, high) in [(&mut self.low, lowpass, false), (&mut self.high, highpass, true)] {
+            match (hz, slot.as_mut()) {
+                (Some(hz), Some(state)) => state.retune(hz, sample_rate, high),
+                (Some(hz), None) => *slot = Some(BiquadState::new(hz, sample_rate, high)),
+                (None, _) => *slot = None,
+            }
+        }
+    }
+
+    pub fn step(&mut self, x: f32) -> f32 {
+        let mut y = x as f64;
+        if let Some(low) = self.low.as_mut() {
+            y = low.tick(y);
+        }
+        if let Some(high) = self.high.as_mut() {
+            y = high.tick(y);
+        }
+        y as f32
     }
 }
 
