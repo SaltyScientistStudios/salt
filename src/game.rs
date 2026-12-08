@@ -2941,7 +2941,8 @@ end_section
                 std::fs::write(&json_path, &json).unwrap();
                 continue;
             }
-            let expected = std::fs::read_to_string(&out_path).unwrap_or_default();
+            // A Windows checkout may turn the file's line ends into CRLF.
+            let expected = std::fs::read_to_string(&out_path).unwrap_or_default().replace("\r\n", "\n");
             assert!(out == expected, "{} has changed (SALT_BLESS=1 to accept):\n{}", out_path.display(), out);
             let expected: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
             assert_eq!(manifest, expected, "{} has changed (SALT_BLESS=1 to accept)", json_path.display());

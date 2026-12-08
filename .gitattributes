@@ -1,0 +1,2 @@
+# The rule fixtures are compared byte for byte, by Rust and by the web player.
+tests/rules/* text eol=lf
