@@ -1,0 +1,38 @@
+@salt 1
+tempo 120
+// choose with hysteresis and a pick, events with a rate limit, a counter and a cue,
+// a `within` window, and `every` in a group with a chance.
+param danger
+event hit
+event spotted
+counter alarm
+cue drop
+group calm = day, day_b
+
+choose at bar
+  combat if danger at least 0.6 held 1 bar
+  combat if danger at least 0.3 and in combat
+  pick day, day_b
+end
+
+on hit at most once per beat: stinger thud, add alarm 1
+when alarm at least 3: cue drop, intensity 2 over 1 bar
+when not spotted within 4 bars and in combat: go searching at end
+every 2 bars in calm if chance 0.5: stinger thud at bar
+
+section day
+  piano q1 q3 q5 q8 |
+end
+section day_b
+  piano q8 q5 q3 q1 |
+end
+section combat
+  square q8 q8 q5 q5 |
+  kick layer 1 "x.x."
+end
+section searching
+  sine h1 h5 |
+end
+section thud
+  kick "x..."
+end

@@ -1,0 +1,241 @@
+{
+  "controls": [],
+  "format": "salt-rendered-song",
+  "gain": 1.0,
+  "order": [
+    "intro",
+    "fight",
+    "finale",
+    "outro",
+    "hit",
+    "tick"
+  ],
+  "params": [
+    {
+      "default": 0.0,
+      "name": "boss"
+    }
+  ],
+  "rules": {
+    "counters": [
+      {
+        "name": "phases",
+        "start": 1
+      }
+    ],
+    "cues": [
+      "roar"
+    ],
+    "events": [
+      "phase"
+    ],
+    "groups": [],
+    "rules": [
+      {
+        "do": [
+          {
+            "cue": "roar"
+          }
+        ],
+        "if": {
+          "all": []
+        },
+        "line": 10,
+        "trigger": {
+          "enter": "fight"
+        }
+      },
+      {
+        "do": [
+          {
+            "at": "now",
+            "stinger": "hit"
+          }
+        ],
+        "if": {
+          "all": []
+        },
+        "line": 11,
+        "trigger": {
+          "leave": "fight"
+        }
+      },
+      {
+        "do": [
+          {
+            "add": "phases",
+            "value": 1
+          }
+        ],
+        "if": {
+          "all": []
+        },
+        "line": 12,
+        "trigger": {
+          "bar": 2,
+          "in": "fight"
+        }
+      },
+      {
+        "do": [
+          {
+            "at": "beat",
+            "stinger": "tick"
+          }
+        ],
+        "if": {
+          "all": []
+        },
+        "line": 13,
+        "trigger": {
+          "every": 3,
+          "in": "fight",
+          "unit": "beats"
+        }
+      },
+      {
+        "do": [
+          {
+            "at": "bar",
+            "go": "finale",
+            "then": "outro"
+          }
+        ],
+        "if": {
+          "all": []
+        },
+        "line": 14,
+        "trigger": {
+          "on": "phase"
+        }
+      },
+      {
+        "do": [
+          {
+            "set": "phases",
+            "value": 0
+          },
+          {
+            "intensity": 1.0,
+            "over": [
+              2.0,
+              "beats"
+            ]
+          }
+        ],
+        "if": {
+          "all": []
+        },
+        "line": 15,
+        "trigger": {
+          "enter": "finale"
+        }
+      },
+      {
+        "do": [
+          {
+            "at": "end",
+            "go": "fight"
+          }
+        ],
+        "if": {
+          "all": [
+            {
+              "cmp": "above",
+              "name": "boss",
+              "value": 0.5
+            }
+          ],
+          "held": [
+            1.5,
+            "s"
+          ]
+        },
+        "line": 19,
+        "trigger": {
+          "when": true
+        }
+      },
+      {
+        "do": [
+          {
+            "at": "bar",
+            "go": "fight",
+            "restart": true
+          }
+        ],
+        "if": {
+          "all": [
+            {
+              "cmp": "at least",
+              "name": "phases",
+              "value": 3.0
+            }
+          ]
+        },
+        "line": 20,
+        "trigger": {
+          "when": true
+        }
+      }
+    ]
+  },
+  "sample_rate": 8000,
+  "sections": [
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.25654786825180054,
+      "name": "intro"
+    },
+    {
+      "bar": 16000,
+      "bars": 2,
+      "beat": 4000,
+      "body": 32000,
+      "bpm": 120.0,
+      "level": 0.23239320516586304,
+      "name": "fight"
+    },
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.2462976723909378,
+      "name": "finale"
+    },
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.23949682712554932,
+      "name": "outro"
+    },
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.8989898562431335,
+      "name": "hit"
+    },
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.8989898562431335,
+      "name": "tick"
+    }
+  ],
+  "version": 1
+}

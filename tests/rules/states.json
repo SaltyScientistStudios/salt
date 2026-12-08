@@ -1,0 +1,239 @@
+{
+  "controls": [],
+  "format": "salt-rendered-song",
+  "gain": 1.0,
+  "order": [
+    "day",
+    "day_b",
+    "combat",
+    "searching",
+    "thud"
+  ],
+  "params": [
+    {
+      "default": 0.0,
+      "name": "danger"
+    }
+  ],
+  "rules": {
+    "choose": {
+      "at": "bar",
+      "line": 12,
+      "lines": [
+        {
+          "if": {
+            "all": [
+              {
+                "cmp": "at least",
+                "name": "danger",
+                "value": 0.6
+              }
+            ],
+            "held": [
+              1.0,
+              "bars"
+            ]
+          },
+          "line": 13,
+          "target": "combat"
+        },
+        {
+          "if": {
+            "all": [
+              {
+                "cmp": "at least",
+                "name": "danger",
+                "value": 0.3
+              },
+              {
+                "in": "combat"
+              }
+            ]
+          },
+          "line": 14,
+          "target": "combat"
+        },
+        {
+          "if": {
+            "all": []
+          },
+          "line": 15,
+          "target": {
+            "pick": [
+              "day",
+              "day_b"
+            ]
+          }
+        }
+      ]
+    },
+    "counters": [
+      {
+        "name": "alarm",
+        "start": 0
+      }
+    ],
+    "cues": [
+      "drop"
+    ],
+    "events": [
+      "hit",
+      "spotted"
+    ],
+    "groups": [
+      {
+        "name": "calm",
+        "sections": [
+          "day",
+          "day_b"
+        ]
+      }
+    ],
+    "rules": [
+      {
+        "do": [
+          {
+            "at": "beat",
+            "stinger": "thud"
+          },
+          {
+            "add": "alarm",
+            "value": 1
+          }
+        ],
+        "if": {
+          "all": []
+        },
+        "limit": "beat",
+        "line": 18,
+        "trigger": {
+          "on": "hit"
+        }
+      },
+      {
+        "do": [
+          {
+            "cue": "drop"
+          },
+          {
+            "intensity": 2.0,
+            "over": [
+              1.0,
+              "bars"
+            ]
+          }
+        ],
+        "if": {
+          "all": [
+            {
+              "cmp": "at least",
+              "name": "alarm",
+              "value": 3.0
+            }
+          ]
+        },
+        "line": 19,
+        "trigger": {
+          "when": true
+        }
+      },
+      {
+        "do": [
+          {
+            "at": "end",
+            "go": "searching"
+          }
+        ],
+        "if": {
+          "all": [
+            {
+              "event": "spotted",
+              "not": true,
+              "within": [
+                4.0,
+                "bars"
+              ]
+            },
+            {
+              "in": "combat"
+            }
+          ]
+        },
+        "line": 20,
+        "trigger": {
+          "when": true
+        }
+      },
+      {
+        "do": [
+          {
+            "at": "bar",
+            "stinger": "thud"
+          }
+        ],
+        "if": {
+          "all": [
+            {
+              "chance": 0.5
+            }
+          ]
+        },
+        "line": 21,
+        "trigger": {
+          "every": 2,
+          "in": "calm",
+          "unit": "bars"
+        }
+      }
+    ]
+  },
+  "sample_rate": 8000,
+  "sections": [
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.25724032521247864,
+      "name": "day"
+    },
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.26765936613082886,
+      "name": "day_b"
+    },
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.8989898562431335,
+      "name": "combat"
+    },
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.2666066884994507,
+      "name": "searching"
+    },
+    {
+      "bar": 16000,
+      "bars": 1,
+      "beat": 4000,
+      "body": 16000,
+      "bpm": 120.0,
+      "level": 0.7969192862510681,
+      "name": "thud"
+    }
+  ],
+  "version": 1
+}

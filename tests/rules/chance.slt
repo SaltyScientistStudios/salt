@@ -1,0 +1,35 @@
+@salt 1
+tempo 100
+time_signature 3/4
+seed 7
+// picks never repeat the last pick, chance draws from the seed, a `then` queue, stingers
+// at the end of a section, and `in` with `intensity`.
+event roll
+counter rolls
+cue lucky
+group tunes = a, b, c
+
+choose at end
+  pick a, b, c
+end
+
+on roll if chance 0.5: add rolls 1, stinger pick x, y at end
+on roll if intensity below 1: intensity 1
+every 1 bars in tunes if chance 0.3: then pick a, b, c
+when rolls at least 2 and in tunes: cue lucky
+
+section a
+  flute q1 q3 q5 |
+end
+section b
+  flute q5 q3 q1 |
+end
+section c
+  flute q8 q5 q3 |
+end
+section x
+  bell q8 q_ q_ |
+end
+section y
+  bell q12 q_ q_ |
+end

@@ -101,12 +101,40 @@ music.stop(1);                         // fade out over a second
 | `setIntensity(value, seconds = 1)` | 0 to 9; layer N plays from intensity N, fractions blend it in part way |
 | `setParam(name, value, seconds = 0.5)` | 0 to 1: moves a parameter the song declares (`param danger`) and the layers and mix that follow it; throws when no loaded song declares it |
 | `setVolume(value)`, `stop(seconds = 1)` | overall volume (1 is normal); fade out and stop |
-| `status()` | `{ song, section, bar, beat, intensity, playing }` |
-
-The web player does not run a song's [rules](../../docs/LANGUAGE.md#rules-music-that-answers-the-game)
-(`choose`, `on`, `when`, `every`) yet: a song with rules plays here as if it had none, and the game
-switches sections itself.
+| `status()` | `{ song, section, bar, beat, intensity, playing, params, counters, rules, rulesError, droppedInputs, droppedCues }` |
 | `destroy()` | stop and let go of the audio nodes and the worker |
+
+### Rules
+
+A song's [rules](../../docs/LANGUAGE.md#rules-music-that-answers-the-game) (`choose`, `on`,
+`when`, `every`) run here as they do in `GameMusic`: the same switches on the same beats, the same
+`pick` and `chance` draws from the same seed.
+
+```js
+music.trigger("hit");          // an event the song declares (`event hit`): its `on hit` rules run
+music.setCounter("phase", 2);  // a counter it declares, to restore a checkpoint, say
+for (const cue of music.takeCues()) game.events.emit(cue.name); // `cue roar` in a rule
+```
+
+| Method | What it does |
+| --- | --- |
+| `trigger(event)` | report an event the song declares; throws for one no loaded song declares |
+| `setRules(on)`, `resetRules()` | turn the rules off (the game alone moves the music) and back on; start them over (counters, timers, picks, waiting cues) |
+| `setCounter(name, value)`, `counter(name)` | set or read a counter the song declares (whole numbers) |
+| `setSeed(seed)` | the seed of `pick` and `chance`, for every song (by default one from the song's name) |
+| `takeCues()` | the cues the song sent since the last call, oldest first: `{ name, song, section, bar, beat, at }`, `at` on `context.currentTime` |
+| `takeTrace()` | what the rules did lately (up to 256 lines): `{ at, song, section, bar, line, cause, what, outcome }` |
+| `setInputLatency(seconds)` | how far ahead calls take effect while rules are involved (see below) |
+
+The music is decided a little ahead of what is heard (a quarter second; a second and a half in a
+hidden tab). While a song with rules plays, or is about to, every call the game makes (`goTo`,
+`setIntensity`, `trigger` and the rest) takes effect at that horizon, in the order made, so the
+rules see the game's calls and the music's own bar lines and beats in one order, as `GameMusic`
+does. `setInputLatency(0.25)` in a game that also ships with `GameMusic` keeps the two in step.
+A song without rules works as before: calls take effect at once.
+
+`examples/web_rules_check.mjs` runs the songs in `tests/rules` here and checks that what the rules
+did reads exactly as `salt-lang rules` prints it.
 
 Browsers start audio only after the player clicks or presses a key. Call
 `music.context.resume()` from an input handler, or pass the game's own context (Phaser does this

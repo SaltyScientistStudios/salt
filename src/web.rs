@@ -577,89 +577,220 @@ const PAGE: &str = r##"<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>salt live player</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23d6b25e'/><rect x='8' y='13' width='4' height='11' rx='2' fill='%231d1708'/><rect x='14' y='7' width='4' height='17' rx='2' fill='%231d1708'/><rect x='20' y='11' width='4' height='13' rx='2' fill='%231d1708'/></svg>">
 <style>
-  :root { --bg:#15131d; --panel:#1f1c2b; --line:#34304a; --text:#e9e6f5; --dim:#9b96b5; --accent:#c9a54a; --err:#ff7a7a; --warn:#f0c674; }
-  * { box-sizing: border-box; }
-  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--text); }
-  header { display:flex; align-items:center; gap:14px; padding:14px 18px; border-bottom:1px solid var(--line); }
-  h1 { font-size:15px; margin:0; font-weight:600; letter-spacing:.02em; }
-  #file { color:var(--dim); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  main { padding:16px 18px; display:grid; gap:14px; }
-  .controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:7px 14px; cursor:pointer; }
-  button:hover { border-color:var(--accent); }
-  #toggle { min-width:96px; font-weight:600; background:var(--accent); color:#1a1608; border-color:var(--accent); }
-  #status { color:var(--dim); font-variant-numeric: tabular-nums; }
-  #timeline { position:relative; height:46px; background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:hidden; }
-  .seg { position:absolute; top:0; bottom:0; border-right:1px solid var(--line); padding:5px 7px; font-size:12px; color:var(--dim); cursor:pointer; overflow:hidden; white-space:nowrap; }
-  .seg.active { background:rgba(201,165,74,.16); color:var(--text); }
-  .seg:hover { background:rgba(255,255,255,.05); }
-  #head { position:absolute; top:0; bottom:0; width:2px; background:var(--accent); pointer-events:none; }
-  .box { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; white-space:pre-wrap; font:12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
-  #errors { border-color:var(--err); color:var(--err); }
-  #warnings { border-color:var(--warn); color:var(--warn); }
-  textarea { width:100%; min-height:360px; resize:vertical; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font:13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; tab-size:2; }
-  .row { display:flex; gap:10px; align-items:center; }
-  .hint { color:var(--dim); font-size:12px; }
+  :root {
+    color-scheme: dark;
+    --bg:#110f18; --bg2:#0c0b12; --panel:#1a1725; --panel2:#24203a; --line:#2b2740; --line2:#3b3655;
+    --text:#ece9f7; --dim:#9a95b3; --faint:#6b6684;
+    --accent:#d6b25e; --ink:#1d1708; --soft:rgba(214,178,94,.14);
+    --err:#ff8080; --warn:#f0c674; --ok:#7fd1a0;
+    --shadow:0 1px 0 rgba(255,255,255,.03) inset, 0 10px 30px rgba(0,0,0,.28);
+    --mono:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --tint:.13; --tint-on:.3; --played:rgba(255,255,255,.045);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --bg:#f5f3fa; --bg2:#fbfaff; --panel:#ffffff; --panel2:#f1eef8; --line:#e3dfee; --line2:#cec8e0;
+      --text:#1d1a29; --dim:#615c77; --faint:#938eaa;
+      --accent:#a97b10; --ink:#fffaf0; --soft:rgba(169,123,16,.12);
+      --err:#c83a3a; --warn:#946400; --ok:#2f8a57;
+      --shadow:0 1px 2px rgba(30,20,60,.06), 0 8px 24px rgba(30,20,60,.06);
+      --tint:.16; --tint-on:.34; --played:rgba(40,20,80,.05);
+    }
+  }
+  * { box-sizing:border-box; }
   [hidden] { display:none !important; }
-  #live { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:grid; gap:10px; }
-  #live label { display:flex; gap:7px; align-items:center; cursor:pointer; font-weight:600; }
-  #tracks { display:grid; grid-template-columns: minmax(90px,max-content) max-content max-content minmax(140px,240px) max-content; justify-content:start; gap:6px 10px; align-items:center; }
-  #tracks button { padding:3px 9px; font-size:12px; }
-  #tracks button.on { background:var(--accent); color:#1a1608; border-color:var(--accent); }
-  #tracks select, #live select { font:inherit; font-size:12px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:3px 6px; }
-  input[type=range] { accent-color: var(--accent); }
-  .num { font-variant-numeric: tabular-nums; min-width:3.2em; display:inline-block; text-align:right; }
-  #rec { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:grid; gap:8px; }
-  #rec.armed { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
-  #rec strong { font-weight:600; }
-  #recbtn { min-width:110px; font-weight:600; }
-  #recbtn.on { background:var(--err); color:#1a0808; border-color:var(--err); }
-  #recprompt.ask { color:var(--accent); font-size:13px; }
-  #meter { width:140px; height:8px; background:var(--bg); border:1px solid var(--line); border-radius:4px; overflow:hidden; }
-  #meterbar { height:100%; width:0; background:var(--accent); transition:width .05s; }
+  body { margin:0; min-height:100vh; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--text);
+    background:radial-gradient(1100px 380px at 0% -8%, var(--soft), transparent 65%), var(--bg); }
+  button, select, input, textarea { font:inherit; color:inherit; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .hint { color:var(--dim); font-size:12px; }
+  .num { font-variant-numeric:tabular-nums; min-width:3.2em; display:inline-block; text-align:right; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .spacer { flex:1; }
+
+  /* header: who is playing, and the transport, always in reach */
+  header { position:sticky; top:0; z-index:10; border-bottom:1px solid var(--line);
+    background:color-mix(in srgb, var(--bg) 84%, transparent); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); }
+  .bar { max-width:1320px; margin:0 auto; padding:10px 20px; display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+  .brand { display:flex; align-items:center; gap:9px; flex:none; }
+  .brand svg { width:24px; height:24px; display:block; }
+  h1 { font-size:15px; margin:0; font-weight:650; letter-spacing:.01em; }
+  #file { flex:1 1 160px; min-width:0; display:flex; align-items:center; gap:8px; font-size:13px; }
+  #file .path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left; }
+  #dir { color:var(--faint); }
+  #name { color:var(--text); font-weight:550; }
+  .chip { flex:none; font:11px/1.6 var(--mono); color:var(--dim); border:1px solid var(--line2); border-radius:6px; padding:0 6px; }
+  .chip.bump { animation:bump 1.2s ease-out; }
+  @keyframes bump { 0% { color:var(--ink); background:var(--accent); border-color:var(--accent); } 100% { } }
+  .transport { display:flex; align-items:center; gap:10px; flex:none; }
+  .clock { font:500 15px/1 var(--mono); font-variant-numeric:tabular-nums; letter-spacing:-.01em; }
+  .clock .of { color:var(--faint); }
+  .pill { font-size:12px; font-weight:600; padding:2px 10px; border-radius:999px; background:var(--soft); color:var(--accent); max-width:14em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pill:empty { display:none; }
+  #status:empty { display:none; }
+
+  button { font-size:13px; background:var(--panel2); border:1px solid var(--line2); border-radius:8px; padding:6px 12px; cursor:pointer;
+    transition:background .12s, border-color .12s, color .12s, transform .06s; }
+  button:hover { border-color:var(--accent); }
+  button:active { transform:translateY(1px); }
+  .primary, #toggle { background:var(--accent); color:var(--ink); border-color:var(--accent); font-weight:600; }
+  .primary:hover, #toggle:hover { filter:brightness(1.07); }
+  #toggle { display:inline-flex; align-items:center; justify-content:center; gap:7px; min-width:92px; border-radius:999px; padding:7px 16px; }
+  #toggle svg, .icon svg { width:14px; height:14px; display:block; fill:currentColor; }
+  #toggle .i-stop, #toggle.playing .i-play { display:none; }
+  #toggle.playing .i-stop { display:block; }
+  .icon { width:34px; height:34px; padding:0; display:inline-flex; align-items:center; justify-content:center; border-radius:999px; }
+
+  main { max-width:1320px; margin:0 auto; padding:18px 20px 48px; display:grid; gap:16px;
+    grid-template-columns:minmax(0, 1fr); grid-template-areas:"tl" "alerts" "side" "editor" "summary"; }
+  @media (min-width:1060px) {
+    main { grid-template-columns:minmax(0, 1fr) 410px; grid-template-areas:"tl tl" "alerts side" "editor side" "summary side"; align-items:start; }
+    aside { grid-row:2 / span 3; }
+  }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; box-shadow:var(--shadow); min-width:0; }
+  .head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:10px 14px; border-bottom:1px solid var(--line); min-height:46px; }
+  .body { padding:12px 14px; display:grid; gap:10px; }
+  h2 { margin:0; font-size:11.5px; font-weight:650; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); }
+
+  /* timeline: one block per section; the same section name keeps its colour */
+  #timeline { grid-area:tl; position:relative; height:60px; border-radius:12px; overflow:hidden; background:var(--panel); border:1px solid var(--line); box-shadow:var(--shadow); }
+  .seg { position:absolute; top:0; bottom:0; padding:9px 9px 0; cursor:pointer; overflow:hidden; white-space:nowrap;
+    background:hsl(var(--h) 55% 58% / var(--tint)); border-top:3px solid hsl(var(--h) 60% 62%); box-shadow:inset -1px 0 0 var(--line);
+    transition:background .15s; display:flex; flex-direction:column; gap:1px; }
+  .seg:hover { background:hsl(var(--h) 55% 58% / calc(var(--tint) + .08)); }
+  .seg.active { background:hsl(var(--h) 55% 58% / var(--tint-on)); }
+  .seg .n { font-size:12.5px; font-weight:600; color:var(--text); overflow:hidden; text-overflow:ellipsis; }
+  .seg .t { font:11px var(--mono); color:var(--dim); }
+  .seg { container-type:inline-size; }
+  @container (max-width:30px) { .seg .t { visibility:hidden; } }
+  #played { position:absolute; top:0; bottom:0; left:0; width:0; background:var(--played); pointer-events:none; z-index:1; }
+  #head { position:absolute; top:0; bottom:0; width:2px; margin-left:-1px; background:var(--accent); box-shadow:0 0 10px var(--accent); pointer-events:none; z-index:2; transition:opacity .2s; }
+  #timeline.stopped #head { opacity:.45; box-shadow:none; }
+
+  .alerts { grid-area:alerts; display:grid; gap:12px; }
+  .alerts:not(:has(> :not([hidden]))) { display:none; }
+  .box { white-space:pre-wrap; font:12.5px/1.5 var(--mono); overflow-x:auto; }
+  .alert { border-radius:12px; padding:12px 14px; border:1px solid; border-left-width:4px; }
+  .alert::before { display:block; font:650 11.5px system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; margin-bottom:6px; }
+  #errors { border-color:var(--err); color:var(--err); background:color-mix(in srgb, var(--err) 7%, var(--panel)); }
+  #errors::before { content:"Error"; }
+  #warnings { border-color:var(--warn); color:var(--warn); background:color-mix(in srgb, var(--warn) 7%, var(--panel)); }
+  #warnings::before { content:"Warnings"; }
+
+  .editor { grid-area:editor; overflow:hidden; }
+  .dirty { font-size:12px; color:var(--accent); display:flex; align-items:center; gap:6px; }
+  .dirty::before { content:""; width:7px; height:7px; border-radius:50%; background:var(--accent); }
+  textarea { display:block; width:100%; min-height:440px; resize:vertical; background:var(--bg2); border:0; border-radius:0; padding:14px 16px;
+    font:13px/1.6 var(--mono); tab-size:2; color:var(--text); }
+  textarea:focus-visible { outline:none; box-shadow:inset 0 0 0 1px var(--accent); }
+  .foot { padding:8px 14px; border-top:1px solid var(--line); }
+  kbd { font:11px var(--mono); border:1px solid var(--line2); border-bottom-width:2px; border-radius:4px; padding:0 4px; color:var(--dim); }
+  .summary { grid-area:summary; }
+  #summary { color:var(--dim); }
+
+  aside { grid-area:side; display:grid; gap:16px; align-content:start; min-width:0; }
+  /* live controls */
+  .switch { display:flex; align-items:center; gap:9px; cursor:pointer; font-weight:600; }
+  .switch input { appearance:none; -webkit-appearance:none; margin:0; width:32px; height:18px; border-radius:999px; background:var(--line2); position:relative; cursor:pointer; transition:background .15s; flex:none; }
+  .switch input::after { content:""; position:absolute; top:2px; left:2px; width:14px; height:14px; border-radius:50%; background:var(--text); transition:transform .15s; }
+  .switch input:checked { background:var(--accent); }
+  .switch input:checked::after { transform:translateX(14px); background:var(--ink); }
+  #rthint { display:block; }
+  .knobs { display:flex; gap:10px 18px; flex-wrap:wrap; align-items:center; }
+  .knobs > span { display:inline-flex; align-items:center; gap:7px; }
+  #tracks { display:grid; grid-template-columns:minmax(48px, max-content) auto auto minmax(60px, 1fr) max-content; gap:7px 8px; align-items:center; }
+  #tracks > span:not(.hint) { font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #tracks button { padding:2px 0; width:26px; font-size:11.5px; font-weight:650; }
+  #tracks button.on[data-kind=solo] { background:var(--accent); color:var(--ink); border-color:var(--accent); }
+  #tracks button.on[data-kind=mute] { background:var(--warn); color:var(--ink); border-color:var(--warn); }
+  #tracks input[type=range] { width:100%; max-width:240px; }
+  select { font-size:12px; background:var(--bg2); border:1px solid var(--line2); border-radius:6px; padding:3px 6px; max-width:132px; }
+  input[type=range] { accent-color:var(--accent); }
+  #underruns { color:var(--warn); }
+
+  /* recording */
+  #rec { transition:border-color .2s, box-shadow .2s; }
+  #rec.armed { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent), 0 0 28px var(--soft); }
+  #recprompt.ask { color:var(--accent); font-size:13px; font-weight:550; }
+  #recbtn { min-width:112px; font-weight:600; }
+  #recbtn.on { background:var(--err); color:#1a0808; border-color:var(--err); animation:rec 1.4s ease-in-out infinite; }
+  @keyframes rec { 50% { box-shadow:0 0 0 5px color-mix(in srgb, var(--err) 22%, transparent); } }
+  #meter { width:140px; height:8px; background:var(--bg2); border:1px solid var(--line2); border-radius:4px; overflow:hidden; }
+  #meterbar { height:100%; width:0; background:linear-gradient(90deg, var(--ok), var(--warn) 70%, var(--err)) 0 0 / 140px 100%; transition:width .05s; }
+  .check { display:flex; gap:8px; align-items:flex-start; cursor:pointer; }
+  .check input { margin:2px 0 0; accent-color:var(--accent); }
+
+  @media (max-width:640px) { .bar, main { padding-left:12px; padding-right:12px; } .transport { width:100%; } }
+  @media (prefers-reduced-motion:reduce) { * { animation:none !important; transition:none !important; } }
 </style>
 </head>
 <body>
-<header><h1>salt live</h1><span id="file"></span></header>
+<header><div class="bar">
+  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--accent)"/><rect x="8" y="13" width="4" height="11" rx="2" fill="var(--ink)"/><rect x="14" y="7" width="4" height="17" rx="2" fill="var(--ink)"/><rect x="20" y="11" width="4" height="13" rx="2" fill="var(--ink)"/></svg><h1>salt live</h1></div>
+  <div id="file"><span class="path"><bdi><span id="dir"></span><span id="name"></span></bdi></span><span class="chip" id="ver" title="Version: goes up each time a change is applied"></span></div>
+  <div class="transport">
+    <button id="toggle" title="Play or stop (Space)"><svg class="i-play" viewBox="0 0 16 16"><path d="M4 2.5v11a.5.5 0 0 0 .76.43l9-5.5a.5.5 0 0 0 0-.86l-9-5.5A.5.5 0 0 0 4 2.5z"/></svg><svg class="i-stop" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg><span id="toggletext">Play</span></button>
+    <button id="restart" class="icon" title="Restart from the top" aria-label="Restart"><svg viewBox="0 0 16 16"><path d="M8 3a5 5 0 1 1-4.9 6h1.53A3.5 3.5 0 1 0 8 4.5V7L4.5 3.75 8 .5V3z"/></svg></button>
+    <span class="clock"><span id="time">0:00.0</span><span class="of"> / <span id="total">0:00.0</span></span></span>
+    <span class="pill" id="sec"></span>
+    <span class="hint" id="status">loading…</span>
+  </div>
+</div></header>
 <main>
-  <div class="controls">
-    <button id="toggle">Play</button>
-    <button id="restart">Restart</button>
-    <span id="status">loading…</span>
+  <div id="timeline" class="stopped"><div id="played"></div><div id="head"></div></div>
+  <div class="alerts">
+    <div id="errors" class="box alert" hidden></div>
+    <div id="warnings" class="box alert" hidden></div>
   </div>
-  <div id="timeline"><div id="head"></div></div>
-  <div id="rec">
-    <div class="row"><strong>Record a melody</strong><span class="hint" id="recprompt">Hum or sing a line and salt writes it down as notes for Claude.</span></div>
-    <div class="row" style="flex-wrap:wrap">
-      <button id="recbtn">● Record</button>
-      <span class="num" id="rectime"></span>
-      <div id="meter" title="Microphone level"><div id="meterbar"></div></div>
-      <label class="hint"><input type="checkbox" id="along"> Play the song while I record (wear headphones, so the mic hears only you)</label>
-    </div>
-    <div class="hint" id="recstatus">Hum on "da" or "doo": each note's start is what salt listens for.</div>
-  </div>
-  <div id="live">
-    <div class="row"><label><input type="checkbox" id="rt"> Live controls</label><span class="hint" id="rthint">Plays the song note by note so you can change it while it plays. Takes as long as a render to prepare.</span></div>
-    <div id="rtcontrols" hidden>
-      <div class="row" style="flex-wrap:wrap; gap:16px">
-        <span>Speed <input type="range" id="speed" min="0.5" max="1.5" step="0.01" value="1"> <span class="num" id="speedv">1.00×</span> <button id="speed1">1×</button></span>
-        <span>Transpose <button id="tdown">−</button> <span class="num" id="tv">0</span> <button id="tup">+</button> <span class="hint">semitones</span></span>
-        <span class="hint" id="underruns"></span>
+  <aside>
+    <section id="live" class="card">
+      <div class="head"><label class="switch"><input type="checkbox" id="rt"> Live controls</label></div>
+      <div class="body">
+        <span class="hint" id="rthint">Plays the song note by note so you can change it while it plays. Takes as long as a render to prepare.</span>
+        <div id="rtcontrols" class="body" style="padding:0" hidden>
+          <div class="knobs">
+            <span>Speed <input type="range" id="speed" min="0.5" max="1.5" step="0.01" value="1"> <span class="num" id="speedv">1.00×</span> <button id="speed1">1×</button></span>
+            <span>Transpose <button id="tdown" aria-label="Down a semitone">−</button> <span class="num" id="tv" style="min-width:1.6em;text-align:center">0</span> <button id="tup" aria-label="Up a semitone">+</button></span>
+            <span class="hint" id="underruns"></span>
+          </div>
+          <div id="tracks"></div>
+        </div>
       </div>
-      <div id="tracks"></div>
-    </div>
-  </div>
-  <div id="errors" class="box" hidden></div>
-  <div id="warnings" class="box" hidden></div>
-  <textarea id="source" spellcheck="false"></textarea>
-  <div class="row"><button id="apply">Apply</button><span class="hint">Ctrl/⌘+Enter applies. Changes swap in at the next bar.</span></div>
-  <div id="summary" class="box"></div>
+    </section>
+    <section id="rec" class="card">
+      <div class="head"><h2>Record a melody</h2></div>
+      <div class="body">
+        <span class="hint" id="recprompt">Hum or sing a line and salt writes it down as notes for Claude.</span>
+        <div class="row">
+          <button id="recbtn">● Record</button>
+          <span class="num" id="rectime"></span>
+          <div id="meter" title="Microphone level"><div id="meterbar"></div></div>
+        </div>
+        <label class="check hint"><input type="checkbox" id="along"> Play the song while I record (wear headphones, so the mic hears only you)</label>
+        <div class="hint" id="recstatus">Hum on "da" or "doo": each note's start is what salt listens for.</div>
+      </div>
+    </section>
+  </aside>
+  <section class="card editor">
+    <div class="head"><h2>Song</h2><span class="dirty" id="dirty" hidden>Edited, not applied yet</span><span class="spacer"></span><span class="hint"><kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>Enter</kbd></span><button id="apply" class="primary">Apply</button></div>
+    <textarea id="source" spellcheck="false" aria-label="The song"></textarea>
+    <div class="foot hint">Changes swap in at the next bar.</div>
+  </section>
+  <section class="card summary">
+    <div class="head"><h2>Summary</h2></div>
+    <div class="body"><div id="summary" class="box"></div></div>
+  </section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-let state = null, shownVersion = -1, dirty = false, segKey = "";
+let state = null, shownVersion = -1, dirty = false, segKey = "", lastVersion = null;
 const fmt = t => { const m = Math.floor(t / 60), s = t - m * 60; return m + ":" + s.toFixed(1).padStart(4, "0"); };
+const clock = t => Math.floor(t / 60) + ":" + String(Math.floor(t % 60)).padStart(2, "0");
+// The same section name gets the same colour each time it comes back.
+const hue = name => { let h = 0; for (const c of name) h = (h * 31 + c.codePointAt(0)) >>> 0; return [38, 205, 275, 150, 335, 15, 240, 180, 95][h % 9]; };
 
 async function call(path, body) {
   const get = body === undefined && path === "/api/state";
@@ -669,15 +800,29 @@ async function call(path, body) {
 
 function render(s) {
   state = s;
-  $("file").textContent = s.path || "(song sent from chat)";
-  $("toggle").textContent = s.playing ? "Stop" : "Play";
-  $("status").textContent = (s.section ? s.section + " · " : "") + fmt(s.position) + " / " + fmt(s.duration) + " · v" + s.version;
+  const path = s.path || "", cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
+  $("dir").textContent = path.slice(0, cut);
+  $("name").textContent = path ? path.slice(cut) : "song sent from chat";
+  $("file").title = path;
+  document.title = (s.playing ? "▶ " : "") + (path ? path.slice(cut) + " · " : "") + "salt live";
+  $("toggle").classList.toggle("playing", s.playing);
+  $("toggletext").textContent = s.playing ? "Stop" : "Play";
+  $("time").textContent = fmt(s.position);
+  $("total").textContent = fmt(s.duration);
+  $("sec").textContent = s.section || "";
+  $("status").textContent = "";
+  if (s.version !== lastVersion) {
+    $("ver").textContent = "v" + s.version;
+    if (lastVersion !== null) { $("ver").classList.remove("bump"); void $("ver").offsetWidth; $("ver").classList.add("bump"); }
+    lastVersion = s.version;
+  }
   $("errors").hidden = !s.errors.length;
   $("errors").textContent = s.errors.length ? "Not applied, the previous version keeps playing:\n\n" + s.errors.join("\n\n") : "";
   $("warnings").hidden = !s.warnings.length;
   $("warnings").textContent = s.warnings.join("\n");
   $("summary").textContent = s.summary;
   if (s.version !== shownVersion && !dirty) { $("source").value = s.source; shownVersion = s.version; }
+  $("dirty").hidden = !dirty;
 
   const key = JSON.stringify(s.sections) + s.duration;
   const tl = $("timeline");
@@ -687,16 +832,23 @@ function render(s) {
     s.sections.forEach(sec => {
       const d = document.createElement("div");
       d.className = "seg";
+      d.dataset.name = sec.name;
+      d.style.setProperty("--h", hue(sec.name));
       d.style.left = (sec.start / s.duration * 100) + "%";
       d.style.width = ((sec.end - sec.start) / s.duration * 100) + "%";
-      d.textContent = sec.name;
-      d.title = "Jump to " + sec.name;
+      const n = document.createElement("span"); n.className = "n"; n.textContent = sec.name;
+      const t = document.createElement("span"); t.className = "t"; t.textContent = clock(sec.start);
+      d.append(n, t);
+      d.title = "Jump to " + sec.name + " (" + clock(sec.start) + ")";
       d.onclick = () => call("/api/seek?section=" + encodeURIComponent(sec.name));
-      tl.insertBefore(d, $("head"));
+      tl.insertBefore(d, $("played"));
     });
   }
-  tl.querySelectorAll(".seg").forEach(e => e.classList.toggle("active", e.textContent === s.section));
-  $("head").style.left = (s.duration ? s.position / s.duration * 100 : 0) + "%";
+  tl.querySelectorAll(".seg").forEach(e => e.classList.toggle("active", e.dataset.name === s.section));
+  tl.classList.toggle("stopped", !s.playing);
+  const at = (s.duration ? s.position / s.duration * 100 : 0) + "%";
+  $("head").style.left = at;
+  $("played").style.width = at;
   if (s.realtime) renderLive(s.realtime);
   renderRecord(s.record);
 }
@@ -818,10 +970,16 @@ $("tdown").onclick = () => control("transpose=" + ((state.realtime.transpose || 
 $("tup").onclick = () => control("transpose=" + ((state.realtime.transpose || 0) + 1));
 $("toggle").onclick = () => call(state && state.playing ? "/api/stop" : "/api/play");
 $("restart").onclick = () => call("/api/restart");
-$("source").oninput = () => { dirty = true; };
-const apply = async () => { const text = $("source").value; dirty = false; await call("/api/source", text); if (!state.errors.length) shownVersion = state.version; };
+$("source").oninput = () => { dirty = true; $("dirty").hidden = false; };
+const apply = async () => { const text = $("source").value; dirty = false; $("dirty").hidden = true; await call("/api/source", text); if (!state.errors.length) shownVersion = state.version; };
 $("apply").onclick = apply;
 $("source").onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); apply(); } };
+// Space plays and stops, unless the key is typing or pressing something.
+document.addEventListener("keydown", e => {
+  if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.target.closest("textarea, input, select, button, label")) return;
+  e.preventDefault();
+  $("toggle").click();
+});
 setInterval(() => call("/api/state").catch(() => { $("status").textContent = "player not running"; }), 200);
 call("/api/state");
 </script>

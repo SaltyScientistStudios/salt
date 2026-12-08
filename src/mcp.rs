@@ -1744,7 +1744,8 @@ now|beat|bar|end] [fade T] [then <section>] [restart]`, `then <section>`, `sting
 `pick a, b` in place of a section, `intensity x [over T]`, `stop [at ...] [over T]`, `set|add <counter>
 n`, `cue <name>`. Times take units (`2 bars`, `1 beat`, `1.5 s`). `go X` while X plays does nothing.
 game_music's action "event" triggers an event; game_status shows the counters, cues and what the rules
-did. Rules only name the song's own sections. The web player does not run rules yet.
+did. Rules only name the song's own sections. The web player (SaltMusic) runs them too: trigger,
+setCounter, takeCues.
 
 ## Music the game plays live (and which samples may ship)
 A game can play a song note by note while it runs with salt's real-time player

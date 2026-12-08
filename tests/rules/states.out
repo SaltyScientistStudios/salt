@@ -1,0 +1,33 @@
+   0.000  > play
+   0.000  -                    go day_b at bar              [a game call, line 15]
+          -- day_b --
+   1.000  > param danger 0.8
+   3.000  day_b bar 1          go combat at bar             [beat, line 13]
+          -- combat --
+   4.000  combat bar 1         line 20 fires                [enter combat, line 20]
+   4.000  combat bar 1         go searching at end          [enter combat, line 20]
+   5.000  > event spotted
+   6.000  > event hit
+   6.000  combat bar 1         line 18 fires                [event hit, line 18]
+   6.000  combat bar 1         stinger thud at beat         [event hit, line 18]
+   6.000  combat bar 1         alarm = 1                    [event hit, line 18]
+          -- searching --
+   6.100  > event hit
+   7.000  > event hit
+   7.000  searching bar 1      line 18 fires                [event hit, line 18]
+   7.000  searching bar 1      stinger thud at beat         [event hit, line 18]
+   7.000  searching bar 1      alarm = 2                    [event hit, line 18]
+   8.000  > event hit
+   8.000  searching bar 1      line 18 fires                [event hit, line 18]
+   8.000  searching bar 1      stinger thud at beat         [event hit, line 18]
+   8.000  searching bar 1      alarm = 3                    [event hit, line 18]
+   8.000  searching bar 1      line 19 fires                [event hit, line 19]
+   8.000  searching bar 1      cue drop                     [event hit, line 19]
+   8.000  searching bar 1      intensity 2 over 2 s         [event hit, line 19]
+   8.000  cue drop to the game (searching bar 1 beat 4)
+  12.000  > param danger 0.4
+  12.000  searching bar 1      go day at bar                [a game call, line 15]
+          -- day --
+  16.000  > param danger 0.1
+  20.000  day bar 1            line 21 fires                [day starts again, line 21]
+  20.000  day bar 1            stinger thud at bar          [day starts again, line 21]

@@ -1,0 +1,9 @@
+0    play
+1    param danger 0.8
+5    event spotted
+6    event hit
+6.1  event hit       // the same beat: skipped
+7    event hit
+8    event hit
+12   param danger 0.4    // still combat: the second line holds it
+16   param danger 0.1
