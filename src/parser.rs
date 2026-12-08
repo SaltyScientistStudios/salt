@@ -163,6 +163,10 @@ pub struct Parser<'a> {
     /// Time signature outside sections, and the current section's override.
     global_time_signature: (f64, f64),
     section_time_signature: Option<(f64, f64)>,
+    /// The lines the current section plays, by name (`pad`, `hihat`), for its ramps.
+    section_lines: HashSet<String>,
+    /// The current section's ramps and the token naming each one's line.
+    section_ramps: Vec<(crate::automation::RampSpec, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -210,6 +214,8 @@ impl<'a> Parser<'a> {
             patch_names: HashSet::new(),
             global_time_signature: (4.0, 4.0),
             section_time_signature: None,
+            section_lines: HashSet::new(),
+            section_ramps: Vec::new(),
         }
     }
 
@@ -321,6 +327,11 @@ impl<'a> Parser<'a> {
             TokenType::Identifier if self.peek().lexeme == "phrase" => self.parse_phrase_definition(),
             TokenType::Identifier if self.peek().lexeme == "drumkit" => self.parse_drumkit(chunk),
             TokenType::Identifier if self.peek().lexeme == "brief" => self.skip_brief(),
+            TokenType::Identifier
+                if self.peek().lexeme == "ramp" && !self.instrument_names.contains("ramp") && !self.sample_names.contains("ramp") =>
+            {
+                self.parse_ramp(chunk)
+            }
             TokenType::Identifier if self.instrument_names.contains(self.peek().lexeme) => self.parse_synth_notes(chunk),
             TokenType::Identifier if self.sample_names.contains(self.peek().lexeme) => {
                 let name = self.peek().lexeme.to_string();
@@ -610,13 +621,17 @@ impl<'a> Parser<'a> {
             return;
         };
 
-        if let Some(open) = self.current_section.take() {
+        if let Some(open) = self.current_section.clone() {
+            self.check_ramps();
+            self.current_section = None;
             self.report(
                 Error::new(line, format!("Section '{}' starts before section '{}' was closed", name, open))
                     .with_suggestion("Add 'end_section' before starting a new section".to_string()),
             );
             chunk.add_end_section(line as u64);
         }
+        self.section_lines.clear();
+        self.section_ramps.clear();
         if self.defined_sections.contains(&name) {
             self.error_at(line as u64, format!("Section '{}' is defined twice", name));
         } else {
@@ -633,6 +648,9 @@ impl<'a> Parser<'a> {
 
     fn parse_end_section(&mut self, chunk: &mut Chunk) {
         let line = self.advance().line; // consume 'end_section'
+        if self.current_section.is_some() {
+            self.check_ramps();
+        }
         if self.current_section.take().is_none() {
             self.error_at(line as u64, "'end_section' without a matching 'section'".to_string());
             return;
@@ -719,6 +737,7 @@ impl<'a> Parser<'a> {
             self.skip_to_end_of_line();
             return;
         }
+        self.section_lines.insert(instrument.to_string());
         if !self.parse_drum_line_settings(chunk, line as u64) {
             return;
         }
@@ -989,6 +1008,9 @@ impl<'a> Parser<'a> {
                 return;
             }
         };
+        if let Some(name) = instrument {
+            self.section_lines.insert(name.to_string());
+        }
         let count = self.synth_counts.entry(parent.clone()).or_insert(0);
         *count += 1;
         // '~' cannot appear in a section name, so this never collides with one.
@@ -1761,6 +1783,172 @@ impl<'a> Parser<'a> {
 
     /// `octave N`, `wave name`, `volume N`, `reverb N`, and the line effects (`drive`,
     /// `crush`, `snes`, `lowpass`, `highpass`, `delay`).
+    /// A number, with its sign: `-0.8` scans as one number, `- 0.8` as a minus and a number.
+    fn signed_number(&mut self) -> Option<f64> {
+        let negative = self.match_token(TokenType::Minus);
+        let value = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>().ok()).flatten()?;
+        Some(if negative { -value } else { value })
+    }
+
+    /// `ramp pad lowpass 400 to 8000 [bars 5-8 | bar 5]`: a line's setting moving over
+    /// bars of the section (see [`crate::automation`]).
+    fn parse_ramp(&mut self, chunk: &mut Chunk) {
+        use crate::automation::{RampSpec, Setting};
+        let line = self.advance().line as u64; // consume 'ramp'
+        let names: Vec<&str> = Setting::ALL.iter().map(|s| s.name()).collect();
+        let usage = "ramp pad lowpass 400 to 8000 (over the section), or ramp pad volume 0 to 1 bars 1-4".to_string();
+        if self.current_section.is_none() {
+            self.report(
+                Error::new(line as usize, "'ramp' must be inside a section".to_string())
+                    .with_suggestion(format!("Write it among the section's lines: {}", usage)),
+            );
+            self.skip_to_end_of_line();
+            return;
+        }
+        // The line it moves.
+        let name_token = self.current;
+        let track = match self.peek() {
+            t if is_name(t) || t.lexeme == "808" => {
+                let word = self.advance().lexeme;
+                drum_name(word).unwrap_or(word).to_string()
+            }
+            _ => {
+                self.report(Error::new(line as usize, format!("Expected the line to ramp after 'ramp', like: {}", usage)));
+                self.skip_to_end_of_line();
+                return;
+            }
+        };
+        // What it moves.
+        let word = self.peek().lexeme;
+        let Some(setting) = is_name(self.peek()).then(|| Setting::parse(word)).flatten() else {
+            let mut error = Error::new(line as usize, format!("Expected what to ramp after 'ramp {}': {}", track, names.join(", ")));
+            if let Some(guess) = closest_match(word, names.iter().copied()) {
+                error = error.with_suggestion(format!("Did you mean '{}'?", guess));
+            } else {
+                error = error.with_suggestion(format!("Like: ramp {} lowpass 400 to 8000", track));
+            }
+            self.report(error);
+            self.skip_to_end_of_line();
+            return;
+        };
+        self.advance();
+        let (low, high) = setting.range();
+        let example = format!("ramp {} {}", track, setting.example());
+        let out_of_range = |value: f64| !(low..=high).contains(&value);
+        let from = self.signed_number();
+        let to = if self.peek().lexeme == "to" {
+            self.advance();
+            self.signed_number()
+        } else {
+            None
+        };
+        let (Some(from), Some(to)) = (from, to) else {
+            self.report(Error::new(
+                line as usize,
+                format!("Expected a value, 'to' and another value after '{}', like: {}", setting.name(), example),
+            ));
+            self.skip_to_end_of_line();
+            return;
+        };
+        if out_of_range(from) || out_of_range(to) {
+            let bad = if out_of_range(from) { from } else { to };
+            self.report(Error::new(
+                line as usize,
+                format!(
+                    "A {} ramp goes from {} to {}, not {}: like {}",
+                    setting.name(),
+                    fmt_number(low),
+                    fmt_number(high),
+                    fmt_number(bad),
+                    example
+                ),
+            ));
+            self.skip_to_end_of_line();
+            return;
+        }
+        // Over which bars: `bars 5-8`, `bars 5 to 8`, `bar 5`, or the whole section.
+        let mut bars = None;
+        if matches!(self.peek().lexeme, "bars" | "bar") {
+            let one = self.advance().lexeme == "bar";
+            let first = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>().ok()).flatten();
+            let last = if one {
+                first
+            } else if self.check(TokenType::Minus) || self.peek().lexeme == "to" {
+                self.advance();
+                self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>().ok()).flatten()
+            } else if self.check(TokenType::Number) && self.peek().lexeme.starts_with('-') {
+                // `5-8` can scan as 5 and -8.
+                self.advance().lexeme[1..].parse::<f64>().ok()
+            } else {
+                None
+            };
+            match (first, last) {
+                (Some(a), Some(b)) if a >= 1.0 && b >= a && a.fract() == 0.0 && b.fract() == 0.0 && b <= MAX_BEATS_PER_LINE => {
+                    bars = Some((a - 1.0, b));
+                }
+                _ => {
+                    let message = if one {
+                        format!("Expected a bar number after 'bar' (the first bar is 1), like: {} bar 4", example)
+                    } else {
+                        format!("Expected the first and last bar after 'bars' (the first bar is 1), like: {} bars 1-4", example)
+                    };
+                    self.report(Error::new(line as usize, message));
+                    self.skip_to_end_of_line();
+                    return;
+                }
+            }
+        }
+        let ramp = RampSpec { track, setting, from: from as f32, to: to as f32, bars, line };
+        // One course per setting: ramps on it follow each other.
+        let overlaps = self.section_ramps.iter().any(|(other, _)| {
+            other.track == ramp.track
+                && other.setting == ramp.setting
+                && match (other.bars, ramp.bars) {
+                    (Some((a, b)), Some((c, d))) => a < d && c < b,
+                    _ => true,
+                }
+        });
+        if overlaps {
+            let mut error =
+                Error::new(line as usize, format!("Two ramps move the {} of '{}' over the same bars", setting.name(), ramp.track))
+                    .with_suggestion("Give each ramp bars of its own, like: bars 1-4 and bars 5-8".to_string());
+            if let Some((column, length)) = self.tokens.get(name_token).and_then(|t| self.span_of(t)) {
+                error = error.at(column, length);
+            }
+            self.report(error);
+            self.skip_to_end_of_line();
+            return;
+        }
+        chunk.add_ramp(&ramp, line);
+        self.section_ramps.push((ramp, name_token));
+        self.end_statement("the ramp");
+    }
+
+    /// At the end of a section: every ramp moves a line the section plays.
+    fn check_ramps(&mut self) {
+        let ramps = std::mem::take(&mut self.section_ramps);
+        let section = self.current_section.clone().unwrap_or_default();
+        for (ramp, token) in &ramps {
+            if self.section_lines.contains(&ramp.track) {
+                continue;
+            }
+            let mut error = Error::new(ramp.line as usize, format!("No line in section '{}' plays '{}' to ramp", section, ramp.track));
+            let mut lines: Vec<&str> = self.section_lines.iter().map(|s| s.as_str()).collect();
+            lines.sort();
+            error = match closest_match(&ramp.track, lines.iter().copied()) {
+                Some(guess) => error.with_suggestion(format!("Did you mean '{}'?", guess)),
+                None if lines.is_empty() => {
+                    error.with_suggestion("A ramp moves one of the section's lines: write the line too".to_string())
+                }
+                None => error.with_suggestion(format!("The section's lines: {}", lines.join(", "))),
+            };
+            if let Some((column, length)) = self.tokens.get(*token).and_then(|t| self.span_of(t)) {
+                error = error.at(column, length);
+            }
+            self.report(error);
+        }
+    }
+
     fn parse_voice_setting(&mut self, chunk: &mut Chunk, keyword: &str) {
         let line = self.advance().line as u64;
         self.match_token(TokenType::Equal);

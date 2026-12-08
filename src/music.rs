@@ -6,6 +6,7 @@
 //! default), which [`write_wav`] saves. For playback that responds while it
 //! plays, see [`crate::realtime`] and [`crate::game`].
 
+use crate::automation::Setting;
 #[cfg(feature = "playback")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::HashMap;
@@ -511,6 +512,8 @@ pub struct Section {
     pub humanize: Option<f64>,
     /// The instrument an instrument line plays (for messages).
     pub label: Option<String>,
+    /// Ramps written in the section (`ramp pad lowpass 400 to 8000`), on its lines.
+    pub ramps: Vec<crate::automation::RampSpec>,
 }
 
 impl Section {
@@ -533,6 +536,7 @@ impl Section {
             swing: None,
             humanize: None,
             label: None,
+            ramps: Vec::new(),
         }
     }
 }
@@ -633,8 +637,17 @@ pub enum Played {
         right: f32,
         track: String,
     },
-    /// The end of a line with effects: its notes, mixed, go through `effects`.
-    Line { id: usize, start: f64, effects: Arc<crate::effects::Effects>, left: f32, right: f32, track: String },
+    /// The end of a line with effects or ramps: its notes, mixed, go through `effects`,
+    /// following the line's ramps (`automation`, by time from `start`).
+    Line {
+        id: usize,
+        start: f64,
+        effects: Arc<crate::effects::Effects>,
+        left: f32,
+        right: f32,
+        track: String,
+        automation: Option<Arc<crate::automation::Automation>>,
+    },
 }
 
 impl Played {
@@ -1169,7 +1182,14 @@ impl MusicEngine {
         let lines = self.sections.values().flat_map(|section| {
             section.notes.iter().map(|n| n.effects.sends()).chain(section.hit_lines.values().map(|h| h.effects.sends()))
         });
-        for sends in lines {
+        // Ramps send too: a reverb ramp sends its own amounts, up to the most it reaches.
+        let ramped = self.sections.values().flat_map(|section| &section.ramps).filter_map(|ramp| match ramp.setting {
+            Setting::Reverb => Some(crate::effects::Sends { reverb: Some(ramp.from.max(ramp.to)), delay: 0.0 }),
+            Setting::Delay => Some(crate::effects::Sends { reverb: None, delay: ramp.from.max(ramp.to) }),
+            _ => None,
+        });
+        let ramps_own = self.sections.values().any(|section| section.ramps.iter().any(|r| r.setting == Setting::Reverb));
+        for sends in lines.chain(ramped) {
             if let Some(r) = sends.reverb {
                 custom |= r != default;
                 // With no song-wide reverb, the hall is as big as the most any line sends.
@@ -1179,9 +1199,39 @@ impl MusicEngine {
             }
             echo |= sends.delay > 0.0;
         }
+        // A line whose reverb moves sends its own amount, even where it matches the song's.
+        custom |= ramps_own;
         // The echo keeps the tempo the song opens with.
         let bpm = self.arrangement().first().and_then(|name| self.layout(name)).map_or(self.bpm, |l| l.bpm);
         Routing { hall, default, custom: custom && hall > 0.0, echo_beat: echo.then(|| 60.0 / bpm.max(1.0)) }
+    }
+
+    /// Ramps whose bars reach past the end of their section.
+    pub(crate) fn ramp_problems(&self) -> Vec<crate::error::Error> {
+        let mut problems = Vec::new();
+        for name in &self.section_order {
+            let Some(section) = self.sections.get(name).filter(|s| s.parent.is_none() && !s.ramps.is_empty()) else { continue };
+            let Some(layout) = self.layout(name) else { continue };
+            for ramp in &section.ramps {
+                let Some((first, last)) = ramp.bars.filter(|(_, last)| *last > layout.bars as f64) else { continue };
+                let bars = if last - first > 1.0 { format!("bars {}-{}", first + 1.0, last) } else { format!("bar {}", last) };
+                let fit = if layout.bars > 1 { format!("bars 1-{}", layout.bars) } else { "bar 1".to_string() };
+                problems.push(
+                    crate::error::Error::new(
+                        ramp.line as usize,
+                        format!(
+                            "The ramp's {} reach past the end of section '{}', which is {} bar{} long",
+                            bars,
+                            name,
+                            layout.bars,
+                            if layout.bars == 1 { "" } else { "s" }
+                        ),
+                    )
+                    .with_suggestion(format!("Keep it within {}, or leave out 'bars' to ramp over the whole section", fit)),
+                );
+            }
+        }
+        problems
     }
 
     /// Timing of a section as it plays (with its instrument lines).
@@ -1223,7 +1273,8 @@ impl MusicEngine {
         let mut timeline = Vec::new();
         let mut drum_cache: HashMap<String, (Option<Arc<Vec<f32>>>, Option<Arc<Vec<f32>>>)> = HashMap::new();
         let mut snes_hits: HashMap<usize, Arc<Vec<f32>>> = HashMap::new();
-        let mut chained_hits: HashMap<(usize, usize), Arc<Vec<f32>>> = HashMap::new();
+        // Drum hits through their line's chain: by sound, line and the ramped effects' values.
+        let mut chained_hits: HashMap<(usize, usize, [u32; 4]), Arc<Vec<f32>>> = HashMap::new();
         let mut lines = 0usize;
         let mut t = 0.0;
 
@@ -1274,6 +1325,9 @@ impl MusicEngine {
                             member.hit_lines.get(&(instrument.clone(), line))
                         };
                         let periods = drum_hit_bars(member, instrument);
+                        // The drum's ramps in this section: read at each hit.
+                        let moving =
+                            crate::automation::Automation::of(&layout.members[0].ramps, instrument, layout.bar_seconds, layout.bars);
                         for (k, &(beat, division)) in member.instrument_events[instrument].iter().enumerate() {
                             let pattern_beats = periods[k] as f64 * layout.beats_per_bar;
                             let gain = gains.and_then(|g| g.get(k)).copied().unwrap_or(1.0);
@@ -1303,7 +1357,10 @@ impl MusicEngine {
                                 // one, cycling through the recorded variations (no "machine gun").
                                 let chosen = layers.and_then(|l| pick_drum_layer(l, gain, instrument, &mut hit_counter));
                                 let settings = line_settings(k);
-                                let (gl, gr) = pan_gains(settings.and_then(|s| s.pan).unwrap_or_else(|| drum_pan(instrument)));
+                                let seconds = position * beat_seconds;
+                                let ramped = |setting| moving.as_ref().and_then(|a| a.at(setting, seconds));
+                                let pan = ramped(Setting::Pan).or(settings.and_then(|s| s.pan)).unwrap_or_else(|| drum_pan(instrument));
+                                let (gl, gr) = pan_gains(pan);
                                 // A line with its own `snes` is not put through the song's chip.
                                 let own_snes = settings.is_some_and(|s| s.own_snes);
                                 let sound = if own_snes { &dry } else { &sound };
@@ -1327,27 +1384,43 @@ impl MusicEngine {
                                     (None, None) => None,
                                 };
                                 if let Some((sound, hit_gain)) = hit {
-                                    // The line's effects, once per recorded sound and reused.
-                                    let sound = match settings.filter(|s| !s.effects.chain.is_empty()) {
-                                        Some(s) => {
-                                            let key = (sound.identity(), Arc::as_ptr(&s.effects) as usize);
-                                            let done = chained_hits.entry(key).or_insert_with(|| {
-                                                let mut hit = sound.render(sample_rate);
-                                                crate::effects::apply_chain(&mut hit, &s.effects.chain, sample_rate);
-                                                Arc::new(hit)
-                                            });
-                                            HitSound::Rendered(done.clone())
-                                        }
-                                        None => sound,
+                                    // The line's effects (as its ramps have them at this hit), once
+                                    // per recorded sound and chain, and reused.
+                                    let written: &[crate::effects::Effect] = settings.map_or(&[], |s| &s.effects.chain);
+                                    let chain = match &moving {
+                                        Some(a) => std::borrow::Cow::Owned(crate::effects::chain_at(written, a, seconds, false)),
+                                        None => std::borrow::Cow::Borrowed(written),
                                     };
+                                    let sound = if chain.is_empty() {
+                                        sound
+                                    } else {
+                                        let ramp_values = [Setting::LowPass, Setting::HighPass, Setting::Drive, Setting::Crush]
+                                            .map(|setting| ramped(setting).map_or(u32::MAX, f32::to_bits));
+                                        let line = settings.map_or(0, |s| Arc::as_ptr(&s.effects) as usize);
+                                        let key = (sound.identity(), line, ramp_values);
+                                        let done = chained_hits.entry(key).or_insert_with(|| {
+                                            let mut hit = sound.render(sample_rate);
+                                            crate::effects::apply_chain(&mut hit, &chain, sample_rate);
+                                            Arc::new(hit)
+                                        });
+                                        HitSound::Rendered(done.clone())
+                                    };
+                                    let mut sends = settings.map(|s| s.effects.sends()).unwrap_or_default();
+                                    if let Some(reverb) = ramped(Setting::Reverb) {
+                                        sends.reverb = Some(reverb);
+                                    }
+                                    if let Some(delay) = ramped(Setting::Delay) {
+                                        sends.delay = delay;
+                                    }
+                                    let volume = ramped(Setting::Volume).unwrap_or_else(|| settings.map_or(1.0, |s| s.volume));
                                     played.push(Played::Hit {
                                         at,
                                         track: instrument.clone(),
                                         sound,
-                                        gain: hit_gain * settings.map_or(1.0, |s| s.volume),
+                                        gain: hit_gain * volume,
                                         left: gl,
                                         right: gr,
-                                        sends: settings.map(|s| s.effects.sends()).unwrap_or_default(),
+                                        sends,
                                     });
                                 }
                                 if instrument == "kick" && ducks {
@@ -1361,7 +1434,22 @@ impl MusicEngine {
                     // own first, then put through them as a whole (chords distort together, as
                     // on a guitar).
                     let track = member.label.clone().unwrap_or_else(|| "notes".to_string());
+                    let moving = match member.label {
+                        Some(_) => crate::automation::Automation::of(&layout.members[0].ramps, &track, layout.bar_seconds, layout.bars)
+                            .map(Arc::new),
+                        None => None,
+                    };
                     let effects = member.notes.iter().find(|n| !n.effects.chain.is_empty()).map(|n| n.effects.clone());
+                    // A line with ramps is mixed on its own too, and its ramped effects join its chain.
+                    let effects = match (&moving, member.notes.first()) {
+                        (Some(a), Some(first)) => {
+                            let base = effects.unwrap_or_else(|| first.effects.clone());
+                            let chain = crate::effects::chain_at(&base.chain, a, 0.0, true);
+                            Some(Arc::new(crate::effects::Effects { chain, ..(*base).clone() }))
+                        }
+                        _ => effects,
+                    };
+                    let ramped_volume = moving.as_ref().is_some_and(|a| a.get(Setting::Volume).is_some());
                     let line = effects.is_some().then(|| {
                         lines += 1;
                         (lines, iteration_start)
@@ -1376,6 +1464,10 @@ impl MusicEngine {
                         let mut at = iteration_start + start * beat_seconds;
                         let mut held = (end - start) * beat_seconds;
                         let mut note = note.clone();
+                        // A ramped volume replaces the line's (a part muted to measure the others stays muted).
+                        if ramped_volume && note.volume > 0.0 {
+                            note.volume = 1.0;
+                        }
                         if layout.humanize > 0.0 {
                             // Players land a little early or late and vary their touch;
                             // chord tones spread slightly instead of striking as one.
@@ -1415,7 +1507,7 @@ impl MusicEngine {
                     if let (Some((id, start)), Some(effects)) = (line, effects) {
                         let first = &member.notes[0];
                         let (left, right) = pan_gains(first.pan.unwrap_or_else(|| auto_pan(first, member.label.as_deref())));
-                        played.push(Played::Line { id, start, effects, left, right, track: track.clone() });
+                        played.push(Played::Line { id, start, effects, left, right, track: track.clone(), automation: moving.clone() });
                     }
                 }
             }
@@ -1517,13 +1609,45 @@ impl MusicEngine {
                     }
                     note_time += note_clock.elapsed();
                 }
-                Played::Line { id, start, effects, left, right, .. } => {
+                Played::Line { id, start, effects, left, right, automation, .. } => {
                     if let Some(mut line_buffer) = line_buffers.remove(id).filter(|b| !b.is_empty()) {
-                        crate::effects::apply_chain(&mut line_buffer, &effects.chain, sample_rate);
+                        let moving = automation.as_deref().map(|a| crate::effects::Moving { automation: a, seconds_per_frame: 1.0 / sr });
+                        crate::effects::ChainRun::default().step_moving(&mut line_buffer, &effects.chain, sample_rate, usize::MAX, moving);
                         let line_start = (start * sr).round() as usize;
-                        mix_into(&mut music, line_start, &line_buffer, *left);
-                        mix_into(&mut music_r, line_start, &line_buffer, *right);
-                        send(item, &mut music_hall, &mut music_echo, line_start, &line_buffer, 0.5 * (left + right));
+                        match automation.as_deref().filter(|a| a.places()) {
+                            Some(a) => {
+                                // Its place and sends move: worked out sample by sample.
+                                let sends = item.sends();
+                                let base = (
+                                    if routing.custom { routing.reverb_gain(sends) } else { 0.0 },
+                                    if routing.echo_beat.is_some() { sends.delay } else { 0.0 },
+                                );
+                                let end = line_start + line_buffer.len();
+                                for bus in [&mut music, &mut music_r] {
+                                    if bus.len() < end {
+                                        bus.resize(end, 0.0);
+                                    }
+                                }
+                                for (k, s) in line_buffer.iter().enumerate() {
+                                    let (l, r, hall, echo) = a.placement(k as f64 / sr, *left, *right, base, &routing);
+                                    let i = line_start + k;
+                                    music[i] += s * l;
+                                    music_r[i] += s * r;
+                                    let mid = s * 0.5 * (l + r);
+                                    if hall > 0.0 {
+                                        mix_into(&mut music_hall, i, &[mid], hall);
+                                    }
+                                    if echo > 0.0 {
+                                        mix_into(&mut music_echo, i, &[mid], echo);
+                                    }
+                                }
+                            }
+                            None => {
+                                mix_into(&mut music, line_start, &line_buffer, *left);
+                                mix_into(&mut music_r, line_start, &line_buffer, *right);
+                                send(item, &mut music_hall, &mut music_echo, line_start, &line_buffer, 0.5 * (left + right));
+                            }
+                        }
                     }
                 }
             }
@@ -3662,5 +3786,147 @@ mod tests {
         assert_eq!(differ(&render("snes 1", "snes 0"), &render("", "")), 0.0);
         assert_eq!(differ(&render("snes 1", "snes 1"), &render("", "snes 1")), 0.0);
         assert!(differ(&render("snes 1", ""), &render("", "")) > 1e-3);
+    }
+
+    /// Largest difference between two renders, both sides.
+    fn largest_difference(a: &RenderedSong, b: &RenderedSong) -> f32 {
+        let n = a.left.len().min(b.left.len());
+        a.left[..n]
+            .iter()
+            .zip(&b.left[..n])
+            .chain(a.right[..n].iter().zip(&b.right[..n]))
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Energy of both sides from `from` to `to` seconds.
+    fn energy(song: &RenderedSong, from: f64, to: f64) -> (f64, f64) {
+        let at = |t: f64| ((t * song.sample_rate as f64) as usize).min(song.left.len());
+        let sum = |side: &[f32]| side[at(from)..at(to)].iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+        (sum(&song.left), sum(&song.right))
+    }
+
+    #[test]
+    fn test_a_ramp_that_stays_put_plays_as_the_setting() {
+        // A line with `lowpass 800` and one with a ramp from 800 to 800 sound the same.
+        let line = "saw octave 3 q1 & 3 & 5 q5 h1 | w4 & 6 |";
+        let song = |settings: &str, ramp: &str| {
+            raw_render(&format!(
+                "@salt 1\nreverb 0.3\nsection a\n  {} \n  kick \"x...x...x...x...\"\n{}\nend\nplay a\n",
+                line.replacen("saw ", &format!("saw {} ", settings), 1),
+                ramp
+            ))
+        };
+        for (setting, value) in [
+            ("lowpass", "800"),
+            ("highpass", "400"),
+            ("drive", "0.5"),
+            ("crush", "0.4"),
+            ("pan", "-0.6"),
+            ("reverb", "0.7"),
+            ("delay", "0.4"),
+        ] {
+            let written = song(&format!("{} {}", setting, value), "");
+            let ramped = song("", &format!("  ramp saw {} {} to {}", setting, value, value));
+            let worst = largest_difference(&written, &ramped);
+            assert!(worst < 1e-5, "{} {}: largest difference {}", setting, value, worst);
+        }
+        // Volume goes another way (after the chain, not into the notes): the same to rounding.
+        let worst = largest_difference(&song("volume 0.5", ""), &song("", "  ramp saw volume 0.5 to 0.5"));
+        assert!(worst < 1e-4, "volume: largest difference {}", worst);
+        // A drum line too: its ramps are read at each hit.
+        let drums = |settings: &str, ramp: &str| {
+            raw_render(&format!("@salt 1\nsection a\n  hihat {} \"x.x.x.x.x.x.x.x.\"\n{}\nend\nplay a\n", settings, ramp))
+        };
+        let worst = largest_difference(
+            &drums("volume 0.6 lowpass 3000", ""),
+            &drums("", "  ramp hihat volume 0.6 to 0.6\n  ramp hihat lowpass 3000 to 3000"),
+        );
+        assert!(worst < 1e-5, "drums: largest difference {}", worst);
+    }
+
+    #[test]
+    fn test_ramps_move_a_line_over_its_section() {
+        let bar = 2.0; // 4/4 at 120 bpm
+        let held = "@salt 1\nsection a\n  saw octave 3 w1 & 5 | w1 & 5 | w1 & 5 | w1 & 5 |\n{}\nend\nplay a\n";
+        let render = |ramp: &str| raw_render(&held.replace("{}", ramp));
+        // A fade in: the first bar is far quieter than the last.
+        let faded = render("  ramp saw volume 0 to 1");
+        let (first, last) = (energy(&faded, 0.1, bar), energy(&faded, 3.0 * bar, 4.0 * bar - 0.1));
+        assert!(first.0 * 4.0 < last.0, "fades in: {:?} then {:?}", first, last);
+        // Over bars 3-4 only: the first two bars play at the ramp's start, silence.
+        let late = render("  ramp saw volume 0 to 1 bars 3-4");
+        assert!(energy(&late, 0.0, 2.0 * bar - 0.05).0 < 1e-9, "silent until the ramp starts");
+        // Left to right.
+        let panned = render("  ramp saw pan -1 to 1");
+        let (early, end) = (energy(&panned, 0.1, bar), energy(&panned, 3.0 * bar, 4.0 * bar - 0.1));
+        assert!(early.0 > 10.0 * early.1 && end.1 > 10.0 * end.0, "moves across: {:?} then {:?}", early, end);
+        // A filter opening: the share of high frequencies grows.
+        let opening = render("  ramp saw lowpass 200 to 12000");
+        let bright = |song: &RenderedSong, from: f64, to: f64| {
+            let range = (from * 22_050.0) as usize..(to * 22_050.0) as usize;
+            let side = &song.left[range];
+            let edges: f64 = side.windows(2).map(|w| ((w[1] - w[0]) as f64).powi(2)).sum();
+            edges / side.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().max(1e-12)
+        };
+        let (closed, open) = (bright(&opening, 0.1, bar), bright(&opening, 3.0 * bar, 4.0 * bar - 0.1));
+        assert!(open > 4.0 * closed, "the filter opens: {} then {}", closed, open);
+        // The amp comes in from nothing: until its ramp starts the line is as it was.
+        let driven = render("  ramp saw drive 0 to 1 bars 3-4");
+        let plain = render("");
+        let start = (2.0 * bar * 22_050.0) as usize;
+        let worst = driven.left[..start].iter().zip(&plain.left[..start]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-5, "clean before the ramp: {}", worst);
+        assert!(largest_difference(&driven, &plain) > 0.05, "driven by the end");
+    }
+
+    #[test]
+    fn test_a_drum_ramp_and_a_repeated_section() {
+        // The hi-hat fades in each time the section plays.
+        let song = raw_render(
+            "@salt 1\nsection a\n  hihat \"x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.\"\n  ramp hihat volume 0.05 to 1\nend\nplay a, a\n",
+        );
+        let bar = 2.0;
+        for pass in 0..2 {
+            let start = pass as f64 * 2.0 * bar;
+            let (first, second) = (energy(&song, start, start + bar), energy(&song, start + bar, start + 2.0 * bar));
+            assert!(first.0 * 2.0 < second.0, "pass {}: {:?} then {:?}", pass, first, second);
+        }
+        // The two passes are the same.
+        let half = (2.0 * bar * 22_050.0) as usize;
+        let worst = song.left[..half].iter().zip(&song.left[half..2 * half]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-6, "both passes ramp alike: {}", worst);
+    }
+
+    #[test]
+    fn test_ramp_mistakes_are_reported_where_they_are_written() {
+        let errors = |source: &str| crate::driver::compile_with(source, None, false, None, false).errors.join("\n");
+        let song = |ramp: &str| format!("@salt 1\nsection a\n  pad w{{Am}} | w{{F}} |\n  hihat \"x.x.x.x.\"\n  {}\nend\n", ramp);
+        assert!(errors(&song("ramp pad lowpass 400 to 8000")).is_empty());
+        assert!(errors(&song("ramp hi_hat volume 0 to 1 bars 1-2")).is_empty(), "drum names by any of their names");
+        assert!(errors(&song("ramp pad volume 0 to 1 bars 1 to 2")).is_empty());
+        assert!(errors(&song("ramp pad pan -1 to 1 bar 2")).is_empty());
+        let past = errors(&song("ramp pad volume 0 to 1 bars 2-4"));
+        assert!(past.contains("past the end of section 'a', which is 2 bars long"), "{}", past);
+        let unknown = errors(&song("ramp pads lowpass 400 to 8000"));
+        assert!(unknown.contains("No line in section 'a' plays 'pads'") && unknown.contains("Did you mean 'pad'?"), "{}", unknown);
+        let setting = errors(&song("ramp pad lowpas 400 to 8000"));
+        assert!(setting.contains("Expected what to ramp") && setting.contains("Did you mean 'lowpass'?"), "{}", setting);
+        let range = errors(&song("ramp pad lowpass 4 to 8000"));
+        assert!(range.contains("A lowpass ramp goes from 20 to 20000"), "{}", range);
+        let to = errors(&song("ramp pad lowpass 400 8000"));
+        assert!(to.contains("Expected a value, 'to' and another value"), "{}", to);
+        let bars = errors(&song("ramp pad volume 0 to 1 bars 0-2"));
+        assert!(bars.contains("the first bar is 1"), "{}", bars);
+        let both = errors(&format!(
+            "{}  ramp pad volume 1 to 0 bars 2-2\nend\n",
+            song("ramp pad volume 0 to 1 bars 1-2").trim_end_matches("end\n")
+        ));
+        assert!(both.contains("Two ramps move the volume of 'pad' over the same bars"), "{}", both);
+        let after =
+            errors(&format!("{}  ramp pad volume 1 to 0 bar 2\nend\n", song("ramp pad volume 0 to 1 bar 1").trim_end_matches("end\n")));
+        assert!(after.is_empty(), "one after the other: {}", after);
+        let outside = errors("@salt 1\nramp pad volume 0 to 1\nsection a\n  pad w1 |\nend\n");
+        assert!(outside.contains("'ramp' must be inside a section"), "{}", outside);
     }
 }

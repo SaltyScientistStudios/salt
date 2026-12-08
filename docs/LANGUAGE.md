@@ -236,6 +236,44 @@ end
 - Game stems and the real-time player use the same chains and sends: an exported stem
   carries its lines' reverb and echo.
 
+### Ramps
+
+A ramp moves one of a line's settings over a section, the way automation does in a DAW: a filter
+that opens, a part that fades in, a pad that drifts from left to right.
+
+```salt
+@salt 1
+tempo 124
+reverb 0.3
+
+section build
+  pad    w{Am} | w{F} | w{C} | w{G} | w{Am} | w{F} | w{C} | w{G} |
+  bass   octave 2 hA1 hA1 | hF1 hF1 | hC2 hC2 | hG1 hG1 | hA1 hA1 | hF1 hF1 | hC2 hC2 | hG1 hG1 |
+  hihat  "x.x.x.x.x.x.x.x."
+  ramp pad lowpass 300 to 9000          // across the whole section
+  ramp pad pan -0.8 to 0.8 bars 5-8     // over bars 5 to 8
+  ramp hihat volume 0 to 1 bars 1-4     // fades in, then holds
+  ramp bass drive 0 to 0.6 bar 8        // one bar
+end
+```
+
+- `ramp <line> <setting> <from> to <to>`, then `bars A-B` (or `bars A to B`), `bar A`, or nothing
+  for the whole section. Bars count from 1, from the start of the first to the end of the last.
+- It moves `volume`, `pan`, `reverb`, `delay`, `lowpass`, `highpass`, `drive` or `crush`, over the
+  values the line setting of the same name takes.
+- The line is named as it is written: an instrument line's instrument (`pad`, `strat`), a drum
+  (`hihat`, `kick`) or a `sample`. Every line of that name in the section follows the ramp.
+- Before its ramp starts, a setting holds the ramp's first value; after it ends, its last. Several
+  ramps on one setting take turns (`bars 1-4`, then `bars 5-8`); two over the same bars are an
+  error. In that section the ramp replaces what the line sets (`pad lowpass 900 ...` plays the
+  ramp's values instead), and an effect the line does not have joins the end of its chain.
+- Filters move evenly in pitch (300 to 9000 Hz passes 1640 Hz halfway), volume evenly in
+  loudness (a fade from 0 comes in gently), the rest in a straight line. `drive` and `crush`
+  ramped to 0 fade the effect out.
+- A section that plays again ramps again. A drum line's ramps are read at each hit.
+- The live player, the game's stems and `perform` play ramps as the render does. A MIDI file
+  (`salt-lang score song.slt -o song.mid`) carries volume and pan ramps as controller curves.
+
 ## Phrases
 
 Write a motif once, then reuse, repeat, move and harmonise it:

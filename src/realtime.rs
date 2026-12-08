@@ -24,6 +24,7 @@
 //! - A line with effects (`drive`, `crush`, `lowpass`...) is rendered a section at a
 //!   time, so changes reach it at its next pass.
 
+use crate::automation::Automation;
 use crate::effects::{ChainRun, Echo, Effects};
 use crate::music::{mix_into, render_played_note, HitSound, MusicEngine, NoteEvent, Played, RenderOptions, Routing, TimelineEntry};
 use crate::sampler::SamplerRef;
@@ -101,12 +102,14 @@ enum Event {
         right: f32,
     },
     Note(Box<PlannedNote>),
-    /// A line with effects: its notes are mixed, then run through them together.
+    /// A line with effects or ramps: its notes are mixed, then run through them together,
+    /// following its ramps.
     Line {
         notes: Vec<PlannedNote>,
         effects: Arc<Effects>,
         left: f32,
         right: f32,
+        automation: Option<Arc<Automation>>,
     },
     Kick,
 }
@@ -160,6 +163,17 @@ struct Voice {
     /// A line of the version played before an edit: it plays on until this version's
     /// line on its track has joined, then fades as that one fades in.
     waiting: bool,
+    /// A line whose place or sends move (its ramps).
+    moving: Option<VoiceMoving>,
+}
+
+/// A line's ramps as its voice reads them while mixing.
+struct VoiceMoving {
+    automation: Arc<Automation>,
+    /// Seconds of the line per frame of its audio (it was made at the speed then).
+    seconds_per_frame: f64,
+    /// Frames of the line before the voice's audio (a line faded out partway).
+    offset: usize,
 }
 
 impl Voice {
@@ -436,11 +450,12 @@ impl Performance {
                         }
                     }
                 }
-                Played::Line { id, start, effects, left, right, track } => {
+                Played::Line { id, start, effects, left, right, track, automation } => {
                     let notes = lines.remove(&id).unwrap_or_default();
                     if !notes.is_empty() {
                         let track = track_of(&track, false);
-                        events.push(Scheduled { at: start, track, event: Event::Line { notes, effects, left, right }, sends });
+                        let event = Event::Line { notes, effects, left, right, automation };
+                        events.push(Scheduled { at: start, track, event, sends });
                     }
                 }
             }
@@ -761,6 +776,7 @@ impl Performance {
         }
         let (track, sends) = (self.events[index].track, self.events[index].sends);
         let fade_in = (LINE_FADE_SECONDS * self.sample_rate as f64) as usize;
+        let moving = self.voice_moving(index);
         self.voices.push(Voice {
             data,
             start: self.frame,
@@ -773,7 +789,18 @@ impl Performance {
             line: true,
             fade_in,
             waiting: false,
+            moving,
         });
+    }
+
+    /// The ramps a line's voice reads while mixing (None when its place and sends stay put).
+    fn voice_moving(&self, index: usize) -> Option<VoiceMoving> {
+        let Event::Line { automation: Some(automation), .. } = &self.events[index].event else { return None };
+        automation.places().then(|| VoiceMoving {
+            automation: automation.clone(),
+            seconds_per_frame: self.speed / self.sample_rate as f64,
+            offset: 0,
+        })
     }
 
     /// Fade out the lines with effects that are playing (the song jumps away from them).
@@ -795,6 +822,7 @@ impl Performance {
                     s * into * (1.0 - i as f32 / fade as f32)
                 })
                 .collect();
+            let moving = voice.moving.take().map(|m| VoiceMoving { offset: m.offset + from + voice.skip, ..m });
             *voice = Voice {
                 data: Arc::new(faded),
                 start: self.frame.max(voice.start),
@@ -802,6 +830,7 @@ impl Performance {
                 line: false,
                 fade_in: 0,
                 waiting: false,
+                moving,
                 ..*voice
             };
         }
@@ -839,7 +868,7 @@ impl Performance {
     /// Mix up to `notes` frames of a line's notes, then run up to `chain` frames of its chain.
     /// Returns the frames used of each, and whether the line is done.
     fn advance_line(&self, job: &mut LineJob, notes: usize, chain: usize) -> (usize, usize, bool) {
-        let Event::Line { notes: planned, effects, .. } = &self.events[job.index].event else {
+        let Event::Line { notes: planned, effects, automation, .. } = &self.events[job.index].event else {
             return (0, 0, true);
         };
         let track = self.events[job.index].track;
@@ -864,7 +893,8 @@ impl Performance {
         if job.buffer.is_empty() {
             return (mixed, 0, true);
         }
-        let (done, used) = job.chain.step(&mut job.buffer, &effects.chain, self.sample_rate, chain);
+        let moving = automation.as_deref().map(|a| crate::effects::Moving { automation: a, seconds_per_frame: self.speed / sr });
+        let (done, used) = job.chain.step_moving(&mut job.buffer, &effects.chain, self.sample_rate, chain, moving);
         (mixed, used, done)
     }
 
@@ -913,6 +943,7 @@ impl Performance {
         }
         let [music_l, music_r, drums_l, drums_r] = &mut self.bus;
         let [music_hall, drums_hall, music_echo, drums_echo] = &mut self.send_bus;
+        let routing = &self.routing;
         for b in [
             &mut *music_l,
             &mut *music_r,
@@ -938,13 +969,22 @@ impl Performance {
                 let s = if k < voice.fade_in { s * k as f32 / voice.fade_in as f32 } else { s };
                 let i = (f - start) as usize;
                 let g = gains.map_or(1.0, |g| g[i]);
-                l[i] += s * voice.left * g;
-                r[i] += s * voice.right * g;
-                if voice.sends.0 > 0.0 {
-                    hall[i] += s * mid * g * voice.sends.0;
+                let (left, right, mid, sends) = match &voice.moving {
+                    // A line whose place and sends move (as offline: see `MusicEngine::render_with`).
+                    Some(m) => {
+                        let seconds = (k + voice.skip + m.offset) as f64 * m.seconds_per_frame;
+                        let (left, right, hall, echo) = m.automation.placement(seconds, voice.left, voice.right, voice.sends, routing);
+                        (left, right, 0.5 * (left + right), (hall, echo))
+                    }
+                    None => (voice.left, voice.right, mid, voice.sends),
+                };
+                l[i] += s * left * g;
+                r[i] += s * right * g;
+                if sends.0 > 0.0 {
+                    hall[i] += s * mid * g * sends.0;
                 }
-                if voice.sends.1 > 0.0 {
-                    echo[i] += s * mid * g * voice.sends.1;
+                if sends.1 > 0.0 {
+                    echo[i] += s * mid * g * sends.1;
                 }
             }
             voice.end() > end
@@ -1081,6 +1121,7 @@ impl Performance {
                     line: false,
                     fade_in: 0,
                     waiting: false,
+                    moving: None,
                 });
                 continue;
             }
@@ -1101,7 +1142,21 @@ impl Performance {
                 Event::Line { left, right, .. } => (*left, *right, true),
                 Event::Hit { .. } | Event::Kick => unreachable!(),
             };
-            self.voices.push(Voice { data, start, left, right, track, drums: false, sends, skip: 0, line, fade_in: 0, waiting: false });
+            let moving = self.voice_moving(index);
+            self.voices.push(Voice {
+                data,
+                start,
+                left,
+                right,
+                track,
+                drums: false,
+                sends,
+                skip: 0,
+                line,
+                fade_in: 0,
+                waiting: false,
+                moving,
+            });
         }
     }
 
@@ -1731,6 +1786,29 @@ mod tests {
     fn test_line_effects_and_sends_match_the_offline_render() {
         // Lines with their own chains and sends, drums too, in a looping song.
         live_matches_render("@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nsidechain 0.5\nsection a\n  piano reverb 0.7 delay 0.3 octave 4 qD4 qF4 qA4 qC5 | h{Dm7} h{Gm7} |\n  bass reverb 0 crush 0.4 lowpass 900 octave 2 hD2 hA1 | hG1 hA1 |\n  kick \"x...x...x...x...\"\n  snare reverb 0.8 volume 0.7 highpass 200 \"....x.......x...\"\n  hihat delay 0.2 \"x.x.x.x.x.x.x.x.\"\nend\nplay a\n");
+    }
+
+    #[test]
+    fn test_ramps_match_the_offline_render() {
+        // Every kind of ramp, on note lines and drum lines, over parts of a section and all of
+        // it, in a section that plays twice.
+        live_matches_render("@salt 1\ntempo 120\nkey D minor\nreverb 0.3\nsidechain 0.3\nsection a\n  piano delay 0.2 octave 4 qD4 qF4 qA4 qC5 | h{Dm7} h{Gm7} |\n  bass lowpass 900 octave 2 hD2 hA1 | hG1 hA1 |\n  pad octave 3 w{Dm} | w{Gm} |\n  kick \"x...x...x...x...\"\n  hihat \"x.x.x.x.x.x.x.x.\"\n  ramp piano pan -0.8 to 0.8\n  ramp piano reverb 0 to 0.8 bar 2\n  ramp piano delay 0.2 to 0 bar 2\n  ramp bass lowpass 200 to 4000\n  ramp bass drive 0 to 0.6 bar 2\n  ramp pad volume 0 to 1 bar 1\n  ramp pad highpass 20 to 600 bar 2\n  ramp pad crush 0.5 to 0\n  ramp hihat volume 0.2 to 1\n  ramp hihat lowpass 2000 to 12000\n  ramp hihat pan 0.6 to -0.6\nend\nplay a, a\n");
+    }
+
+    #[test]
+    fn test_ramps_keep_to_the_song_at_another_speed() {
+        // Two bars panned from left to right: at double speed the line is right by the second
+        // second, not halfway across.
+        let engine = compile("@salt 1\ntempo 120\nsection a\n  saw octave 3 w1 & 5 | w1 & 5 |\n  ramp saw pan -1 to 1\nend\nplay a\n");
+        let rate = 22_050;
+        let mut performance = Performance::new(&engine, rate, Levels::measure(&engine, rate, false), false);
+        performance.set_speed(2.0);
+        let (left, right) = perform(&mut performance, 2 * rate as usize);
+        let energy = |side: &[f32], from: f64, to: f64| {
+            side[(from * rate as f64) as usize..(to * rate as f64) as usize].iter().map(|x| (*x as f64).powi(2)).sum::<f64>()
+        };
+        assert!(energy(&left, 0.05, 0.4) > 10.0 * energy(&right, 0.05, 0.4), "starts on the left");
+        assert!(energy(&right, 1.6, 1.95) > 10.0 * energy(&left, 1.6, 1.95), "on the right by the end of its two bars");
     }
 
     #[test]

@@ -82,6 +82,9 @@ does the same as the command beside it.
   `eq high 8000 -2`), `compress`, then the sends `reverb N` (how much
   of the line goes to the song's hall; `reverb 0` keeps it dry) and `delay N` (a beat-long echo):
   `piano reverb 0.5 volume 1.6 mf ...`, `bass reverb 0 lowpass 900 ...`, `snare reverb 0.7 "..."`.
+- `ramp` moves a line's setting over a section, as automation does in a DAW: `ramp pad lowpass 300 to
+  9000`, `ramp hihat volume 0 to 1 bars 1-4`, `ramp pad pan -0.8 to 0.8 bar 8` (volume, pan, reverb,
+  delay, lowpass, highpass, drive, crush). Builds, fade-ins and sweeps come from ramps.
 - Hear it as the game will before calling it done: play it as game music at intensity 0 (is layer 0
   complete on its own?), raise the intensity, switch sections at the next bar and at the section's
   end, and fire the stingers. Then export the stems and `song.json` for the game.

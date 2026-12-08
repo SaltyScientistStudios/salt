@@ -87,6 +87,7 @@ pub fn compile_with(source: &str, base_dir: Option<PathBuf>, echo: bool, file: O
     let mut runtime = std::mem::take(&mut vm.errors);
     let mut warnings = std::mem::take(&mut vm.warnings);
 
+    runtime.extend(song.ramp_problems());
     let length = song.duration_seconds();
     if length > MAX_SONG_SECONDS {
         runtime.push(
@@ -440,6 +441,19 @@ pub fn summary(song: &MusicEngine) -> String {
             voices,
             notes
         ));
+        if !section.ramps.is_empty() {
+            // Which lines move, and what: `ramps: pad lowpass, pad pan (bars 5-8), hihat volume (bars 1-4)`.
+            let ramps: Vec<String> = section
+                .ramps
+                .iter()
+                .map(|r| match r.bars {
+                    Some((a, b)) if b - a > 1.0 => format!("{} {} (bars {}-{})", r.track, r.setting.name(), a + 1.0, b),
+                    Some((_, b)) => format!("{} {} (bar {})", r.track, r.setting.name(), b),
+                    None => format!("{} {}", r.track, r.setting.name()),
+                })
+                .collect();
+            out.push_str(&format!("            ramps: {}\n", ramps.join(", ")));
+        }
         t += length;
     }
     out.push_str(&format!("Total length: {:.2}s", song.duration_seconds()));
