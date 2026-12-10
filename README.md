@@ -44,9 +44,9 @@ salt-lang live hello.slt     # loop it with a web player at http://127.0.0.1:787
 salt-lang render hello.slt   # write hello.wav
 ```
 
-It sounds like this (click for the MP3):
+It sounds like this ([play and edit it in your browser](https://saltyscientiststudios.github.io/salt/?song=hello), or [the MP3](docs/media/hello.mp3)):
 
-<a href="docs/media/hello.mp3"><img src="docs/media/hello.png" width="600" alt="hello.slt rendered: piano roll and waveform"></a>
+<a href="https://saltyscientiststudios.github.io/salt/?song=hello"><img src="docs/media/hello.png" width="600" alt="hello.slt rendered: piano roll and waveform"></a>
 
 Each line of the verse is a lane; here are its notes, sixteenth by sixteenth:
 
@@ -87,35 +87,39 @@ seven genres (lo-fi, rock, orchestral, chiptune, trap, funk, jazz); and the whol
 
 ## Listen
 
+**[Play them in your browser](https://saltyscientiststudios.github.io/salt/)**: the playground runs salt compiled to WebAssembly, so
+you can edit a song and hear the change, or play it as a game would, switching sections and
+raising the intensity.
+
 Five of the example songs, rendered with salt's own synthesized sounds only
 (`salt-lang render song.slt --no-samples`): no sample libraries, nothing but the `.slt` file.
-Click a card for the MP3; the piano roll is the song's notes, the strip below it the audio.
+Click a card to play it in the playground; the piano roll is the song's notes, the strip below it the audio.
 
 <table>
 <tr>
 <td width="50%" valign="top">
-<a href="docs/media/iron_gate.mp3"><img src="docs/media/iron_gate.png" width="400" alt="Iron Gate: a battle theme"></a><br>
-<a href="examples/songs/theme_battle_snes.slt"><code>theme_battle_snes.slt</code></a>: a string ostinato drives a trumpet tune; it loops for the whole fight, with a victory stinger
+<a href="https://saltyscientiststudios.github.io/salt/?song=theme_battle_snes"><img src="docs/media/iron_gate.png" width="400" alt="Iron Gate: a battle theme"></a><br>
+<a href="examples/songs/theme_battle_snes.slt"><code>theme_battle_snes.slt</code></a>: a string ostinato drives a trumpet tune; it loops for the whole fight, with a victory stinger (<a href="https://saltyscientiststudios.github.io/salt/?song=theme_battle_snes">play and edit</a> · <a href="docs/media/iron_gate.mp3">MP3</a>)
 </td>
 <td width="50%" valign="top">
-<a href="docs/media/willow_lane.mp3"><img src="docs/media/willow_lane.png" width="400" alt="Willow Lane: a village loop"></a><br>
-<a href="examples/songs/theme_village.slt"><code>theme_village.slt</code></a>: a calm loop in 3/4; a second layer comes in as the game's intensity rises
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<a href="docs/media/wide_horizon.mp3"><img src="docs/media/wide_horizon.png" width="400" alt="Wide Horizon: a game main theme"></a><br>
-<a href="examples/songs/theme_adventure.slt"><code>theme_adventure.slt</code></a>: a main theme that builds from solo piano to the full band, then goes up a step
-</td>
-<td width="50%" valign="top">
-<a href="docs/media/slick_shoes.mp3"><img src="docs/media/slick_shoes.png" width="400" alt="Slick Shoes: a funk vamp"></a><br>
-<a href="examples/songs/funk_slick_shoes.slt"><code>funk_slick_shoes.slt</code></a>: sixteenth-note funk where the bass and horns answer each other
+<a href="https://saltyscientiststudios.github.io/salt/?song=theme_village"><img src="docs/media/willow_lane.png" width="400" alt="Willow Lane: a village loop"></a><br>
+<a href="examples/songs/theme_village.slt"><code>theme_village.slt</code></a>: a calm loop in 3/4; a second layer comes in as the game's intensity rises (<a href="https://saltyscientiststudios.github.io/salt/?song=theme_village">play and edit</a> · <a href="docs/media/willow_lane.mp3">MP3</a>)
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
-<a href="docs/media/megabolt_stage.mp3"><img src="docs/media/megabolt_stage.png" width="400" alt="Megabolt Stage: chiptune"></a><br>
-<a href="examples/songs/chiptune_megabolt_stage.slt"><code>chiptune_megabolt_stage.slt</code></a>: a square-wave lead over a triangle bass
+<a href="https://saltyscientiststudios.github.io/salt/?song=theme_adventure"><img src="docs/media/wide_horizon.png" width="400" alt="Wide Horizon: a game main theme"></a><br>
+<a href="examples/songs/theme_adventure.slt"><code>theme_adventure.slt</code></a>: a main theme that builds from solo piano to the full band, then goes up a step (<a href="https://saltyscientiststudios.github.io/salt/?song=theme_adventure">play and edit</a> · <a href="docs/media/wide_horizon.mp3">MP3</a>)
+</td>
+<td width="50%" valign="top">
+<a href="https://saltyscientiststudios.github.io/salt/?song=funk_slick_shoes"><img src="docs/media/slick_shoes.png" width="400" alt="Slick Shoes: a funk vamp"></a><br>
+<a href="examples/songs/funk_slick_shoes.slt"><code>funk_slick_shoes.slt</code></a>: sixteenth-note funk where the bass and horns answer each other (<a href="https://saltyscientiststudios.github.io/salt/?song=funk_slick_shoes">play and edit</a> · <a href="docs/media/slick_shoes.mp3">MP3</a>)
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="https://saltyscientiststudios.github.io/salt/?song=chiptune_megabolt_stage"><img src="docs/media/megabolt_stage.png" width="400" alt="Megabolt Stage: chiptune"></a><br>
+<a href="examples/songs/chiptune_megabolt_stage.slt"><code>chiptune_megabolt_stage.slt</code></a>: a square-wave lead over a triangle bass (<a href="https://saltyscientiststudios.github.io/salt/?song=chiptune_megabolt_stage">play and edit</a> · <a href="docs/media/megabolt_stage.mp3">MP3</a>)
 </td>
 <td width="50%" valign="top">
 With the free sample libraries installed (<code>salt-lang setup download shippable</code>), the same files play sampled guitar, harp, clarinet, strings and drum kits instead.

@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>salt playground: music as plain text</title>
+<meta name="description" content="Play and edit salt songs in your browser: a music language and audio engine for games and AI agents.">
+<style>
+  :root { --bg: #0f1419; --panel: #161b22; --line: #30363d; --fg: #e6edf3; --dim: #8b949e; --accent: #3b82f6; --err: #f87171; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+  a { color: #7dd3fc; }
+  header { padding: 20px 24px 8px; display: flex; gap: 28px; align-items: center; flex-wrap: wrap; }
+  header pre { margin: 0; color: var(--dim); font-size: 11px; line-height: 1.15; }
+  header p { margin: 4px 0; color: var(--dim); max-width: 46em; }
+  header h1 { margin: 0; font-size: 20px; }
+  main { display: grid; grid-template-columns: 240px 1fr; gap: 16px; padding: 12px 24px 24px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+  nav { display: flex; flex-direction: column; gap: 4px; }
+  nav button { text-align: left; background: var(--panel); border: 1px solid var(--line); color: var(--fg); padding: 8px 10px; border-radius: 6px; cursor: pointer; font: inherit; }
+  nav button small { display: block; color: var(--dim); font-size: 12px; }
+  nav button.on { border-color: var(--accent); }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  .bar button, .modes button { background: #21262d; color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
+  .bar button.primary { background: var(--accent); border-color: var(--accent); color: white; }
+  .bar button:disabled { opacity: .5; cursor: default; }
+  .modes button.on { border-color: var(--accent); color: white; }
+  #state { color: var(--dim); font-size: 13px; }
+  textarea { width: 100%; height: 52vh; min-height: 280px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 10px; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; resize: vertical; tab-size: 2; }
+  #timeline { position: relative; display: flex; height: 34px; margin: 10px 0 4px; border-radius: 6px; overflow: hidden; background: var(--bg); cursor: pointer; }
+  #timeline div.sec { border-right: 1px solid var(--line); font: 11px ui-monospace, monospace; color: var(--dim); padding: 9px 6px; white-space: nowrap; overflow: hidden; }
+  #timeline div.sec.now { color: var(--fg); background: #1f2937; }
+  #head { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent); left: 0; pointer-events: none; }
+  #game { display: none; margin-top: 10px; }
+  #game .bar button.now { border-color: var(--accent); }
+  #errors { color: var(--err); white-space: pre-wrap; font: 12px ui-monospace, monospace; margin: 8px 0 0; }
+  footer { padding: 0 24px 24px; color: var(--dim); font-size: 13px; }
+  code { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<header>
+<pre>               ____
+   _________ _/ / /_    ----------------------o---
+  / ___/ __ `/ / __/    ---------------o----------
+ (__  ) /_/ / / /_      ---------o----------------
+/____/\__,_/_/\__/      ---o----------------------</pre>
+  <div>
+    <h1>salt playground</h1>
+    <p>Salt songs are plain text. Pick one, press Play, then change the text and press Play again
+      (<kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Enter</kbd>). Everything renders here in your browser with salt compiled to WebAssembly,
+      using salt's own synthesized sounds. <a href="https://github.com/SaltyScientistStudios/salt">salt on GitHub</a> ·
+      <a href="https://github.com/SaltyScientistStudios/salt/blob/main/docs/LANGUAGE.md">the language</a></p>
+  </div>
+</header>
+<main>
+  <nav id="songs"></nav>
+  <section class="panel">
+    <div class="bar">
+      <button id="play" class="primary">▶ Play</button>
+      <button id="stop">■ Stop</button>
+      <span class="modes"><button id="mode-song" class="on" title="The whole song in stereo, as salt-lang render writes it">Song</button>
+      <button id="mode-game" title="As a game plays it: switch sections and raise the intensity">Game</button></span>
+      <span id="state"></span>
+    </div>
+    <div id="timeline"><div id="head"></div></div>
+    <div id="game">
+      <div class="bar" id="sections"></div>
+      <div class="bar">
+        <label for="intensity">Intensity</label>
+        <input id="intensity" type="range" min="0" max="3" step="1" value="0">
+        <span id="intensity-value">0</span>
+      </div>
+    </div>
+    <textarea id="source" wrap="off" spellcheck="false" aria-label="song source"></textarea>
+    <div id="errors"></div>
+  </section>
+</main>
+<footer>Sampled instruments (<code>instrument x = "…" or flute</code>) play their built-in fallback here; with sample libraries installed,
+<code>salt-lang</code> plays the real ones. Install: <code>cargo install salt-lang</code>.</footer>
+
+<script type="module">
+import { SaltMusic } from "./salt-music.js";
+
+const $ = (id) => document.getElementById(id);
+const songs = await (await fetch("songs/songs.json")).json();
+let current = null;          // song entry
+let mode = "song";
+let ctx = null, node = null, rendered = null, startedAt = 0, offset = 0, renderedSource = null;
+let music = null, gameSource = null, gameName = 0, gameSong = null, gameInfo = null;
+const worker = new Worker("salt-worker.js");
+let nextId = 1;
+const pending = new Map();
+worker.onmessage = (e) => { const cb = pending.get(e.data.id); pending.delete(e.data.id); cb && cb(e.data); };
+const render = (source, sampleRate) => new Promise((resolve) => { const id = nextId++; pending.set(id, resolve); worker.postMessage({ id, source, sampleRate }); });
+
+function setState(text) { $("state").textContent = text; }
+function showErrors(list) { $("errors").textContent = (list || []).join("\n\n"); }
+
+for (const s of songs) {
+  const b = document.createElement("button");
+  b.innerHTML = `${s.title}<small>${s.about}</small>`;
+  b.onclick = () => select(s);
+  s.button = b;
+  $("songs").append(b);
+}
+
+async function select(s) {
+  stop();
+  current = s;
+  for (const t of songs) t.button.classList.toggle("on", t === s);
+  $("source").value = await (await fetch(`songs/${s.file}`)).text();
+  rendered = null; renderedSource = null; showErrors([]); drawTimeline([]);
+  setState("");
+  history.replaceState(null, "", `?song=${s.file.replace(/\.slt$/, "")}`);
+}
+
+function drawTimeline(sections, total) {
+  const tl = $("timeline");
+  tl.querySelectorAll(".sec").forEach((d) => d.remove());
+  for (const sec of sections) {
+    const d = document.createElement("div");
+    d.className = "sec";
+    d.style.width = `${((sec.end - sec.start) / total) * 100}%`;
+    d.textContent = sec.name;
+    d.title = `${sec.name} at ${sec.start.toFixed(1)}s`;
+    tl.insertBefore(d, $("head"));
+  }
+}
+
+function ensureContext() {
+  ctx ||= new AudioContext();
+  if (ctx.state === "suspended") ctx.resume();
+  return ctx;
+}
+
+async function playSong(from = 0) {
+  const source = $("source").value;
+  const c = ensureContext();
+  if (!rendered || renderedSource !== source) {
+    setState("rendering…");
+    $("play").disabled = true;
+    const t0 = performance.now();
+    const r = await render(source, c.sampleRate);
+    $("play").disabled = false;
+    if (!r.ok) { showErrors(r.report.errors); setState("not played: fix the errors below"); return; }
+    showErrors(r.report.warnings.length ? ["Warnings:", ...r.report.warnings] : []);
+    const buf = c.createBuffer(2, r.left.length, c.sampleRate);
+    buf.copyToChannel(r.left, 0); buf.copyToChannel(r.right, 1);
+    rendered = { buf, report: r.report }; renderedSource = source;
+    drawTimeline(r.report.sections, r.report.seconds);
+    setState(`rendered ${r.report.seconds.toFixed(0)} s of music in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+  }
+  stopNode();
+  node = c.createBufferSource();
+  node.buffer = rendered.buf; node.loop = true;
+  node.connect(c.destination);
+  node.start(0, from);
+  startedAt = c.currentTime - from;
+  requestAnimationFrame(tick);
+}
+
+function tick() {
+  if (!node || !rendered) return;
+  const total = rendered.report.seconds;
+  const t = (ctx.currentTime - startedAt) % total;
+  $("head").style.left = `${(t / total) * 100}%`;
+  const secs = $("timeline").querySelectorAll(".sec");
+  rendered.report.sections.forEach((s, i) => secs[i]?.classList.toggle("now", t >= s.start && t < s.end));
+  requestAnimationFrame(tick);
+}
+
+$("timeline").onclick = (e) => {
+  if (mode !== "song" || !rendered) return;
+  const box = $("timeline").getBoundingClientRect();
+  playSong(((e.clientX - box.left) / box.width) * rendered.report.seconds);
+};
+
+function stopNode() { if (node) { try { node.stop(); } catch {} node.disconnect(); node = null; } }
+function stop() { stopNode(); music?.stop(0.3); $("head").style.left = "0"; }
+
+async function playGame() {
+  const source = $("source").value;
+  const c = ensureContext();
+  music ||= new SaltMusic({ context: c, workerUrl: "salt-worker.js" });
+  if (gameSource !== source) {
+    setState("rendering sections and layers…");
+    $("play").disabled = true;
+    try {
+      const name = `song${++gameName}`;
+      const info = await music.loadSong(name, source);
+      gameSource = source; gameSong = name; gameInfo = info;
+      showErrors(info.warnings?.length ? ["Warnings:", ...info.warnings] : []);
+    } catch (err) {
+      showErrors(String(err.message || err).split("\n\n")); setState("not played: fix the errors below");
+      $("play").disabled = false; return;
+    }
+    $("play").disabled = false;
+    const info = gameInfo;
+    const layers = Math.max(0, ...info.sections.flatMap((s) => s.layers));
+    $("intensity").max = String(Math.max(layers, 1));
+    $("sections").replaceChildren(...info.sections.map((s) => {
+      const b = document.createElement("button");
+      b.textContent = s.name;
+      b.title = `${s.bars} bars at ${s.bpm} bpm${s.layers.length > 1 ? `, layers ${s.layers.join(", ")}` : ""}: switch at the next bar`;
+      b.onclick = () => music.goTo(s.name, "bar");
+      return b;
+    }));
+    setState(`${info.sections.length} sections${layers ? `, layers up to ${layers}` : ""}: click a section to switch at the next bar`);
+  }
+  music.setIntensity(Number($("intensity").value), 0.5);
+  music.play(gameSong);
+  pollGame();
+}
+
+function pollGame() {
+  if (mode !== "game" || !music) return;
+  const st = music.status();
+  for (const b of $("sections").children) b.classList.toggle("now", b.textContent === st.section);
+  if (st.playing) setState(`playing ${st.section}, bar ${st.bar}`);
+  setTimeout(pollGame, 200);
+}
+
+$("intensity").oninput = () => { $("intensity-value").textContent = $("intensity").value; music?.setIntensity(Number($("intensity").value), 1); };
+$("play").onclick = () => (mode === "song" ? playSong() : playGame());
+$("stop").onclick = stop;
+$("source").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); $("play").click(); }
+});
+function setMode(m) {
+  stop(); mode = m;
+  $("mode-song").classList.toggle("on", m === "song");
+  $("mode-game").classList.toggle("on", m === "game");
+  $("timeline").style.display = m === "song" ? "" : "none";
+  $("game").style.display = m === "game" ? "block" : "none";
+  setState(m === "game" ? "Game mode: the song as a game plays it (mono), sections and intensity layers under your control" : "");
+}
+$("mode-song").onclick = () => setMode("song");
+$("mode-game").onclick = () => setMode("game");
+
+const wanted = new URLSearchParams(location.search).get("song");
+await select(songs.find((s) => s.file === `${wanted}.slt`) || songs[0]);
+</script>
+</body>
+</html>
