@@ -1,5 +1,15 @@
 # salt
 
+```text
+               ____
+   _________ _/ / /_    ----------------------o---
+  / ___/ __ `/ / __/    ---------------o----------
+ (__  ) /_/ / / /_      ---------o----------------
+/____/\__,_/_/\__/      ---o----------------------
+
+   music as plain text: write it, check it, hear it, ship it in your game
+```
+
 **An AI-friendly music language and audio engine for games, and for anything else that needs music.**
 
 Salt songs are plain text (`.slt` files). They compile with precise, compiler-style errors, render
@@ -34,6 +44,30 @@ salt-lang live hello.slt     # loop it with a web player at http://127.0.0.1:787
 salt-lang render hello.slt   # write hello.wav
 ```
 
+It sounds like this (click for the MP3):
+
+<a href="docs/media/hello.mp3"><img src="docs/media/hello.png" width="600" alt="hello.slt rendered: piano roll and waveform"></a>
+
+Each line of the verse is a lane; here are its notes, sixteenth by sixteenth:
+
+```text
+             bar 1            bar 2            bar 3            bar 4
+chords      |Am      F       |C       G       |Am      F       |Am              |
+flute   G6  |................|................|............o===|................|
+        E6  |........o===....|................|........o===....|................|
+        D6  |............o===|................|................|................|
+        C6  |......o=........|o=======........|......o=........|................|
+        B5  |................|........o=======|................|................|
+        A5  |o=====..........|................|o=====..........|o===============|
+bass    C3  |................|o=======........|................|................|
+        A2  |o=======........|................|o=======........|o===============|
+        G2  |................|........o=======|................|................|
+        F2  |........o=======|................|........o=======|................|
+kick        |x.......x.x.....|x.......x.x.....|x.......x.x.....|x.......x.x.....|
+snare       |....x.......x...|....x.......x...|....x.......x...|....x.......x...|
+hihat       |x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|
+```
+
 Salt has its own synthesizer for electronic sounds: write a patch of oscillators, a filter with its own
 envelope, LFOs and detuned unison ([Synth patches](docs/LANGUAGE.md#synth-patches)), and it plays
 everywhere salt does, games included, with no samples. Every line has an effect chain and sends, and
@@ -51,8 +85,47 @@ song plays sampled instruments ([Samples and licensing](#samples-and-licensing))
 seven genres (lo-fi, rock, orchestral, chiptune, trap, funk, jazz); and the whole language is in
 [docs/LANGUAGE.md](docs/LANGUAGE.md).
 
+## Listen
+
+Five of the example songs, rendered with salt's own synthesized sounds only
+(`salt-lang render song.slt --no-samples`): no sample libraries, nothing but the `.slt` file.
+Click a card for the MP3; the piano roll is the song's notes, the strip below it the audio.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/media/iron_gate.mp3"><img src="docs/media/iron_gate.png" width="400" alt="Iron Gate: a battle theme"></a><br>
+<a href="examples/songs/theme_battle_snes.slt"><code>theme_battle_snes.slt</code></a>: a string ostinato drives a trumpet tune; it loops for the whole fight, with a victory stinger
+</td>
+<td width="50%" valign="top">
+<a href="docs/media/willow_lane.mp3"><img src="docs/media/willow_lane.png" width="400" alt="Willow Lane: a village loop"></a><br>
+<a href="examples/songs/theme_village.slt"><code>theme_village.slt</code></a>: a calm loop in 3/4; a second layer comes in as the game's intensity rises
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/media/wide_horizon.mp3"><img src="docs/media/wide_horizon.png" width="400" alt="Wide Horizon: a game main theme"></a><br>
+<a href="examples/songs/theme_adventure.slt"><code>theme_adventure.slt</code></a>: a main theme that builds from solo piano to the full band, then goes up a step
+</td>
+<td width="50%" valign="top">
+<a href="docs/media/slick_shoes.mp3"><img src="docs/media/slick_shoes.png" width="400" alt="Slick Shoes: a funk vamp"></a><br>
+<a href="examples/songs/funk_slick_shoes.slt"><code>funk_slick_shoes.slt</code></a>: sixteenth-note funk where the bass and horns answer each other
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/media/megabolt_stage.mp3"><img src="docs/media/megabolt_stage.png" width="400" alt="Megabolt Stage: chiptune"></a><br>
+<a href="examples/songs/chiptune_megabolt_stage.slt"><code>chiptune_megabolt_stage.slt</code></a>: a square-wave lead over a triangle bass
+</td>
+<td width="50%" valign="top">
+With the free sample libraries installed (<code>salt-lang setup download shippable</code>), the same files play sampled guitar, harp, clarinet, strings and drum kits instead.
+</td>
+</tr>
+</table>
+
 ## Contents
 
+- [Listen](#listen)
 - [Requirements and platforms](#requirements-and-platforms)
 - [Install](#install)
 - [Use it from an AI agent](#use-it-from-an-ai-agent)
@@ -170,6 +243,24 @@ enemies are near". The agent's tools:
 | `import_midi` | Read a MIDI file into a salt song to edit |
 | `listen_audio` | Hear a recording and write a salt sketch of it: a song's tempo, key, chords, drums, parts, lead and bass, or one voice (a hum, a sung line, a solo) note by note |
 | `record_melody` | Let someone hum a melody into the microphone (along with the song, if they like) and write it down |
+
+What the "ears" tell an agent about the `hello.slt` song at the top (`salt-lang analyze hello.slt`, shortened):
+
+```text
+SECTION verse (4 bars, 96 bpm, drums: hihat kick snare)
+  sounds in A minor
+  flute      built-in flute             A5-G6 (mostly C6)  2.8 notes/bar  line  velocity 80-80  <- melody
+  piano      built-in piano             C4-E5 (mostly A4)  5.2 notes/bar  chords  velocity 49-49
+  bass       built-in bass              F2-C3 (mostly A2)  1.8 notes/bar  line  velocity 80-80
+  chords: Am Fmaj7(3) | C G(3) | Am Fmaj7(3) | Am
+  melody (flute): A5-G6 (10 semitones), 40% steps, largest leap 10 semitones, longest rest 0.0 beats; no figure repeats (hard to remember)
+
+SONG
+  ! no melodic figure returns across sections: a theme that comes back (varied) makes a song memorable
+
+BALANCE (each part measured on its own, against the section's melody)
+  the melody leads in every section; no part is buried
+```
 
 mcp-name: io.github.SaltyScientistStudios/salt
 
