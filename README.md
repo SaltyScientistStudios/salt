@@ -10,13 +10,20 @@
    a dynamic music engine
 ```
 
-**An text based music language and audio engine for games, and for anything else that needs dynamic sounds.**
+**Music you write like code, hear on the next bar, and ship inside your game.**
 
-Salt songs are plain text (`.slt` files). They compile with precise, compiler-style errors, render
-to WAV, play in a live player that swaps in every edit at the next bar, and run inside games as a
-dynamic music engine. An MCP server lets AI coding agents (Claude Code, Codex, Claude Desktop) write,
-check, analyse and render music and game audio, and an "ears" tool (`analyze_song`) tells an agent
-that cannot hear what its song sounds like.
+A salt song is a text file. Get a note wrong and salt points at it with a compiler-style error,
+line and column. Fix it, save, and the live player swaps your edit in at the next bar without
+stopping. Put the same file in your game and the music follows the player: quiet in the village,
+a second layer when enemies close in, a stinger when the boss goes down.
+
+AI agents can write it too. Claude Code, Codex and Claude Desktop get an MCP server that writes,
+checks and renders songs, plus an "ears" tool (`analyze_song`) that tells the agent what its song
+sounds like, since it can't listen.
+
+**[▶ Try it in your browser](https://saltyscientiststudios.github.io/salt/)**, nothing to install.
+
+Here is a whole song:
 
 ```salt
 @salt 1
@@ -44,11 +51,11 @@ salt-lang live hello.slt     # loop it with a web player at http://127.0.0.1:787
 salt-lang render hello.slt   # write hello.wav
 ```
 
-It sounds like this ([play and edit it in your browser](https://saltyscientiststudios.github.io/salt/?song=hello), or [the MP3](docs/media/hello.mp3)):
+Here's what you'll hear ([open it in the playground](https://saltyscientiststudios.github.io/salt/?song=hello) and change a note, or grab [the MP3](docs/media/hello.mp3)):
 
 <a href="https://saltyscientiststudios.github.io/salt/?song=hello"><img src="docs/media/hello.png" width="600" alt="hello.slt rendered: piano roll and waveform"></a>
 
-Each line of the verse is a lane; here are its notes, sixteenth by sixteenth:
+The same verse, drawn out sixteenth by sixteenth. Each line of the song is a lane:
 
 ```text
              bar 1            bar 2            bar 3            bar 4
@@ -68,32 +75,36 @@ snare       |....x.......x...|....x.......x...|....x.......x...|....x.......x...
 hihat       |x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|x.x.x.x.x.x.x.x.|
 ```
 
-Salt has its own synthesizer for electronic sounds: write a patch of oscillators, a filter with its own
-envelope, LFOs and detuned unison ([Synth patches](docs/LANGUAGE.md#synth-patches)), and it plays
-everywhere salt does, games included, with no samples. Every line has an effect chain and sends, and
-[ramps](docs/LANGUAGE.md#ramps) move them over a section, as automation does in a DAW:
-`ramp pad lowpass 300 to 9000`, `ramp hihat volume 0 to 1 bars 1-4`. In a game, [parameters](docs/LANGUAGE.md#parameters)
-let the game's own numbers move the mix and the layers: `ramp mix lowpass 20000 to 600 with underwater`.
-[Rules](docs/LANGUAGE.md#rules-music-that-answers-the-game) put the music's logic in the song rather
-than the game: `choose` picks the section from the game's state, `on hit: stinger thud` answers an
-event the game reports, and `cue drop` tells the game when the music gets there.
+**Make your own sounds.** Salt has a synthesizer built in: oscillators, a filter with its own
+envelope, LFOs, detuned unison. A [patch](docs/LANGUAGE.md#synth-patches) plays everywhere salt
+does, games included, with no sample files.
 
-Without sample libraries every instrument uses salt's own synthesized sounds; with them, the same
-song plays sampled instruments ([Samples and licensing](#samples-and-licensing)). Complete songs are in
-[`examples/songs/`](examples/songs/): three game themes made only from sounds a game may ship
-(an adventure main theme, a village loop with intensity layers, an SNES-style battle theme) and
-seven genres (lo-fi, rock, orchestral, chiptune, trap, funk, jazz); and the whole language is in
+**Move things over time.** `ramp pad lowpass 300 to 9000` opens a filter across a section, the way
+automation does in a DAW. Every line has its own effect chain and sends, and
+[ramps](docs/LANGUAGE.md#ramps) can move any of them.
+
+**Let the game steer.** `ramp mix lowpass 20000 to 600 with underwater` muffles the whole mix as the
+game's `underwater` [parameter](docs/LANGUAGE.md#parameters) goes up. Dive, and the band sounds like
+it's behind a wall of water.
+
+**Put the logic in the song.** [Rules](docs/LANGUAGE.md#rules-music-that-answers-the-game) let the
+music answer the game by itself: `on hit: stinger thud` reacts to an event, `choose` picks the next
+section from the game's state, and `cue drop` tells the game the moment the music gets there, so the
+screen shake can land on the downbeat.
+
+No sample libraries? Every instrument falls back to a synthesized version, and the song still plays.
+Install the free ones and the same file plays sampled piano, strings and drum kits
+([Samples and licensing](#samples-and-licensing)). Eleven complete songs live in
+[`examples/songs/`](examples/songs/): three game themes, lo-fi, rock, an orchestral waltz, chiptune,
+trap, funk, jazz, and the background music for `salt-lang mood`. The whole language is one page:
 [docs/LANGUAGE.md](docs/LANGUAGE.md).
 
 ## Listen
 
-**[Play them in your browser](https://saltyscientiststudios.github.io/salt/)**: the playground runs salt compiled to WebAssembly, so
-you can edit a song and hear the change, or play it as a game would, switching sections and
-raising the intensity.
-
-Five of the example songs, rendered with salt's own synthesized sounds only
-(`salt-lang render song.slt --no-samples`): no sample libraries, nothing but the `.slt` file.
-Click a card to play it in the playground; the piano roll is the song's notes, the strip below it the audio.
+Every sound below comes from salt's built-in synth: no sample libraries, only the `.slt` file
+(`salt-lang render song.slt --no-samples`). Click a card to open the song in the
+[playground](https://saltyscientiststudios.github.io/salt/). Change a note and hear it, or switch to **Game** and push the intensity up
+yourself. The piano roll shows the notes; the strip under it is the audio.
 
 <table>
 <tr>
