@@ -1,16 +1,20 @@
 # salt
 
 ```text
-               ____
-   _________ _/ / /_    ----------------------o---
-  / ___/ __ `/ / __/    ---------------o----------
- (__  ) /_/ / / /_      ---------o----------------
-/____/\__,_/_/\__/      ---o----------------------
+███████╗ █████╗ ██╗  ████████╗    │──────────────│───│─────────●────────││
+██╔════╝██╔══██╗██║  ╚══██╔══╝    │─────────│────│───│────●───│─────●──•││
+███████╗███████║██║     ██║       │────│────│───●────│───│────│────│────││
+╚════██║██╔══██║██║     ██║       │────│───●─────────│───│─────────│───•││
+███████║██║  ██║███████╗██║       │───●──────────────│──────────────────││
+╚══════╝╚═╝  ╚═╝╚══════╝╚═╝
 
-   music as plain text: write it, check it, hear it, ship it in your game
+  music as plain text
+  write it -> check it -> hear it -> ship it in your game
+
+   dynamic music engine
 ```
 
-**An AI-friendly music language and audio engine for games, and for anything else that needs music.**
+**An text based music language and audio engine for games, and for anything else that needs dynamic sounds.**
 
 Salt songs are plain text (`.slt` files). They compile with precise, compiler-style errors, render
 to WAV, play in a live player that swaps in every edit at the next bar, and run inside games as a
