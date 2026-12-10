@@ -7,11 +7,7 @@
 ╚════██║██╔══██║██║     ██║       │────│───●─────────│───│─────────│───•││
 ███████║██║  ██║███████╗██║       │───●──────────────│──────────────────││
 ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝
-
-  music as plain text
-  write it -> check it -> hear it -> ship it in your game
-
-   dynamic music engine
+   a dynamic music engine
 ```
 
 **An text based music language and audio engine for games, and for anything else that needs dynamic sounds.**
