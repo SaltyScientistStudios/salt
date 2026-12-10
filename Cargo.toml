@@ -9,7 +9,7 @@ readme = "README.md"
 keywords = ["music", "audio", "gamedev", "mcp", "synthesizer"]
 categories = ["multimedia::audio", "game-development", "command-line-utilities"]
 rust-version = "1.88"
-include = ["/src/**", "/examples/**", "/include/**", "/bindings/**", "/docs/**", "/README.md", "/LICENSE-*"]
+include = ["/src/**", "/examples/**", "/include/**", "/bindings/**", "/docs/*.md", "/README.md", "/LICENSE-*"]
 
 [lib]
 # `salt` is the engine games embed: Rust games use it directly, Unity and Godot
