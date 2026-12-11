@@ -114,6 +114,7 @@ pub mod effects;
 pub mod ffi;
 pub mod game;
 pub mod listen;
+pub mod master;
 pub mod midi;
 pub mod music;
 pub mod realtime;

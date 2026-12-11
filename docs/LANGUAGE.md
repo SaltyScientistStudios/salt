@@ -33,6 +33,7 @@ key A minor            // the key: spelling, scale degrees, the analysis (`scale
 transpose 3            // move every note up 3 semitones (also per section or per line, -48..48)
 swing 0.66             // 0.5 is straight, 0.66 triplet swing, 0.8 the most (also per section)
 reverb 0.3             // 0..1, the song's hall; each line sends this much unless it sets its own
+master compress 0.3 limit 3  // the master bus over the whole mix (see "The master bus")
 loop 2                 // outside a section: repeat the whole song
 
 section a
@@ -235,6 +236,45 @@ end
   every instrument line's chain; drum lines keep their own.
 - Game stems and the real-time player use the same chains and sends: an exported stem
   carries its lines' reverb and echo.
+
+### The master bus
+
+A `master` line (outside sections) runs a chain over the whole mix, after every line, the hall
+and the echo, as a mastering engineer would:
+
+```salt
+@salt 1
+tempo 100
+master eq low 30 -6 eq high 8000 2 compress 0.3 loudness -16
+
+section a
+  piano mf q1 q3 q5 q8 | h5 h3 |
+  bass hD2 hA1 | hG1 hA1 |
+end
+play a
+```
+
+| Setting | What it does |
+| --- | --- |
+| `eq N dB`, `eq low N dB`, `eq high N dB` | A band or a shelf over the whole mix, as on a line |
+| `lowpass N`, `highpass N` (20-20000 Hz) | `highpass 30` takes out rumble no speaker plays |
+| `compress N` (0-1) | The glue compressor: both channels together, from 2 dB under the peaks at 0 to 16 dB at 1, at 1.5:1 up to 4:1; it lets each hit's first 10 ms through and recovers over 150 ms |
+| `limit N` (0-24 dB) | N dB louder, into a limiter that holds every peak at -1 dBFS |
+| `loudness N` (-40 to -5 LUFS) | The level to reach: the integrated loudness of EBU R128, with the limiter holding the peaks |
+
+- The bands, filters and compressor run in the order written; then the mix is set to its level
+  and goes through the limiter. Several `master` lines add to one chain, in order.
+- Without `limit` or `loudness` the mix's peak is brought back to -1 dBFS after the chain, as
+  every render is. A song sets its level once: `limit` or `loudness`, not both.
+- `loudness -14` is the level of streaming services; game music sits lower so that effects and
+  voices stay clear, around -18 to -23. The render reports where the song landed and how much
+  the limiter took off: a few dB is transparent; much more flattens the music.
+- `limit` and `loudness` without `compress` change only the level and the loudest peaks.
+- The real-time player and the game player run the same master bus, at the level the render
+  measured (the limiter makes them 5 ms late). The web player builds it from Web Audio's own
+  filters and compressors: close, not the same to the sample.
+- The mix parameters (`ramp mix lowpass ... with underwater`) act after the master bus, on the
+  finished music.
 
 ### Ramps
 

@@ -170,3 +170,6 @@ focus, with `pauseOnBlur` on), the music pauses too. Phaser must use Web Audio, 
   which shifts the loop and the bar lines; test any you try.
 - In a background tab, browsers run timers once a second; the player then schedules 1.5 seconds
   ahead instead of 0.25, so the music keeps going.
+- A song with a `master` line (EQ, a glue compressor and a limiter over the whole mix) plays
+  through Web Audio's own filters and compressors, set from its song.json: close to what salt's
+  other players make, not the same to the sample.

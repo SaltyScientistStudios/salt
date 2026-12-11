@@ -1102,6 +1102,9 @@ fn cmd_render(path: &Path, rest: &[String]) -> i32 {
     match music::write_wav(&rendered, &output) {
         Ok(()) => {
             println!("{}", driver::summary(&compiled.song));
+            if let Some(master) = &rendered.master {
+                println!("{}", master.describe());
+            }
             println!("Wrote {} ({:.2}s{})", output.display(), rendered.duration_seconds(), if looping { ", seamless loop" } else { "" });
             0
         }

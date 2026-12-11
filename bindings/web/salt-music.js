@@ -29,6 +29,7 @@ const SWITCH_FADE = 0.08; // a switch at a beat or bar fades the old section thi
 const NOW_FADE = 0.5; // a switch "now" crossfades this long
 const WHENS = ["now", "beat", "bar", "end"];
 const BUTTERWORTH_Q_DB = -3.0103; // a Web Audio low- or high-pass's Q is in dB: 1/sqrt(2)
+const CEILING_DB = 20 * Math.log10(0.89); // where the master bus holds the peaks: -1 dBFS
 const PARAM_POINTS_PER_SECOND = 60; // a parameter's move, as a curve of this many points a second
 const MAX_INPUTS = 1024; // game calls waiting for their time
 const MAX_STINGERS = 8; // stingers waiting for their moment
@@ -52,8 +53,9 @@ export class SaltMusic {
     this.loading = new Map();
     this.generation = 0;
 
-    // Layers 0-9 -> each layer's parameter gain -> mix -> the parameters' low-pass, high-pass
-    // and volume -> volume -> master (stop fades) -> soft clip -> out.
+    // Layers 0-9 -> each layer's parameter gain -> mix -> the song's master bus (`master ...`)
+    // -> the parameters' low-pass, high-pass and volume -> volume -> master (stop fades) -> soft
+    // clip -> out.
     this.mix = ctx.createGain();
     this.lowpass = ctx.createBiquadFilter();
     this.lowpass.type = "lowpass";
@@ -69,7 +71,13 @@ export class SaltMusic {
     halve.gain.value = 0.5;
     this.clip = ctx.createWaveShaper();
     this.clip.curve = softClipCurve();
-    this.mix.connect(this.lowpass).connect(this.highpass).connect(this.paramVolume).connect(this.volumeNode).connect(this.masterNode).connect(halve).connect(this.clip).connect(destination || ctx.destination);
+    this.masterIn = ctx.createGain();
+    this.masterOut = ctx.createGain();
+    this.masterIn.connect(this.masterOut);
+    this.masterNodes = [];
+    this.masterBuilt = null; // the master bus the chain is built for
+    this.mix.connect(this.masterIn);
+    this.masterOut.connect(this.lowpass).connect(this.highpass).connect(this.paramVolume).connect(this.volumeNode).connect(this.masterNode).connect(halve).connect(this.clip).connect(destination || ctx.destination);
     this.paramLayers = Array.from({ length: 10 }, () => {
       const gain = ctx.createGain();
       gain.connect(this.mix);
@@ -275,11 +283,78 @@ export class SaltMusic {
     return song?.params.find((q) => q.name === name)?.default ?? 0;
   }
 
+  /**
+   * Run a song's master bus (`master eq high 8000 2 compress 0.3 limit 3`; null: none): its EQ,
+   * filters and glue compressor, its level, and a limiter at -1 dBFS. Web Audio's own filters and
+   * compressors make it, so it sounds close to salt's other players, not the same to the sample.
+   */
+  applyMaster(master) {
+    if (master === this.masterBuilt) return;
+    const ctx = this.context;
+    this.masterIn.disconnect();
+    for (const node of this.masterNodes) node.disconnect();
+    this.masterNodes = [];
+    let last = this.masterIn;
+    const add = (node) => {
+      last.connect(node);
+      this.masterNodes.push(node);
+      last = node;
+    };
+    // A compressor node adds its own make-up gain; salt's level already counts it in.
+    let makeup = 1;
+    const compressor = (thresholdDb, ratio, attack, release) => {
+      const node = ctx.createDynamicsCompressor();
+      node.threshold.value = thresholdDb;
+      node.knee.value = 0;
+      node.ratio.value = ratio;
+      node.attack.value = attack;
+      node.release.value = release;
+      // The Web Audio spec's make-up: (1 / the curve's gain at 0 dBFS) ^ 0.6.
+      makeup *= Math.pow(10, (-0.6 * Math.min(0, thresholdDb) * (1 - 1 / ratio)) / 20);
+      return node;
+    };
+    if (master) {
+      for (const step of master.steps) {
+        if (step.compress != null) {
+          const a = step.compress;
+          add(compressor(CEILING_DB - (2 + 14 * a), 1.5 + 2.5 * a, 0.01, 0.15));
+          continue;
+        }
+        const filter = ctx.createBiquadFilter();
+        if (step.eq != null) {
+          filter.type = { bell: "peaking", low: "lowshelf", high: "highshelf" }[step.eq];
+          filter.frequency.value = step.hz;
+          filter.gain.value = step.db;
+          filter.Q.value = 1;
+        } else {
+          filter.type = step.lowpass != null ? "lowpass" : "highpass";
+          filter.frequency.value = step.lowpass ?? step.highpass;
+          filter.Q.value = BUTTERWORTH_Q_DB;
+        }
+        add(filter);
+      }
+      const level = ctx.createGain();
+      level.gain.value = master.post / makeup;
+      add(level);
+      if (master.limiter) {
+        // Its own make-up comes off after it, so its peaks stay at -1 dBFS.
+        makeup = 1;
+        add(compressor(CEILING_DB, 20, 0.001, 0.08));
+        const after = ctx.createGain();
+        after.gain.value = 1 / makeup;
+        add(after);
+      }
+    }
+    last.connect(this.masterOut);
+    this.masterBuilt = master;
+  }
+
   /** Move the mix to what the playing song's parameters make, over the next `seconds`. */
   applyMix(seconds) {
     const ctx = this.context;
     this.mixSong = this.current?.song ?? this.pending?.song ?? null;
     const song = this.songs.get(this.mixSong);
+    if (song) this.applyMaster(song.master);
     const controls = song?.controls ?? [];
     const now = ctx.currentTime;
     const points = Math.max(2, Math.min(512, Math.ceil(seconds * PARAM_POINTS_PER_SECOND) + 1));
@@ -1059,7 +1134,8 @@ export class SaltMusic {
       counters: rules ? rules.counters.map((c) => c.name) : [],
       cues: rules ? [...rules.cues] : [],
     };
-    return { name, gain, sections, info, params, controls, rules };
+    const master = manifest.master == null ? null : parseMaster(manifest.master);
+    return { name, gain, sections, info, params, controls, rules, master };
   }
 
   startLoading(name) {
@@ -1181,6 +1257,26 @@ function clampRate(rate) {
  * GameMusic's soft clip: unchanged below 0.9, then a gentle knee towards 1. The shaper reads
  * -1..1, so the input is halved before it and this curve covers -2..2.
  */
+/** A song.json's master bus, checked as salt checks it: { steps, limiter, post }. */
+function parseMaster(m) {
+  const bad = () => new Error("song.json has a master bus salt does not know");
+  const num = (v, low, high) => {
+    if (typeof v !== "number" || !Number.isFinite(v) || v < low || v > high) throw bad();
+    return v;
+  };
+  if (!m || !Array.isArray(m.steps) || typeof m.limiter !== "boolean") throw bad();
+  const steps = m.steps.slice(0, 64).map((step) => {
+    if (step?.eq != null) {
+      if (!["bell", "low", "high"].includes(step.eq)) throw bad();
+      return { eq: step.eq, hz: num(step.hz, 20, 20000), db: num(step.db, -24, 24) };
+    }
+    if (step?.lowpass != null) return { lowpass: num(step.lowpass, 20, 20000) };
+    if (step?.highpass != null) return { highpass: num(step.highpass, 20, 20000) };
+    return { compress: num(step?.compress, 0, 1) };
+  });
+  return { steps, limiter: m.limiter, post: num(m.post, 0, 1e6) };
+}
+
 function softClipCurve() {
   const n = 4097;
   const curve = new Float32Array(n);

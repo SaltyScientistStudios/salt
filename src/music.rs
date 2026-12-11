@@ -586,6 +586,8 @@ pub struct MusicEngine {
     pub params: Vec<crate::automation::Param>,
     /// Ramps that follow them (`ramp mix lowpass 20000 to 600 with underwater`).
     pub controls: Vec<crate::automation::Control>,
+    /// The master bus over the whole mix (`master eq high 8000 2 compress 0.3 limit 3`).
+    pub master: crate::master::Master,
     /// What the song does as the game reports what happens (`on hit: stinger thud`).
     pub rules: Option<Arc<crate::rules::RuleSet>>,
 }
@@ -745,9 +747,12 @@ pub struct RenderedSong {
     pub timeline: Vec<TimelineEntry>,
     /// Length of the arrangement itself, without the release/reverb tail.
     pub arrangement_seconds: f64,
+    /// The mix's peak before it was brought to its level (by normalising, or by the master bus).
     pub peak_before_normalize: f32,
     /// The drum-bus compressor's threshold and make-up gain (for the real-time player).
     pub drum_bus: (f32, f32),
+    /// What the song's `master` line did, if it has one and the render is a finished mix.
+    pub master: Option<crate::master::MasterReport>,
 }
 
 impl RenderedSong {
@@ -864,6 +869,7 @@ impl MusicEngine {
             declared_keys: HashMap::new(),
             params: Vec::new(),
             controls: Vec::new(),
+            master: crate::master::Master::default(),
             rules: None,
         }
     }
@@ -1795,6 +1801,15 @@ impl MusicEngine {
             fade_out(&mut right, arrangement_len, (sr * 0.05) as usize);
             (left, right)
         };
+        // The master bus over the finished mix: it brings the mix to its level itself. (Game
+        // stems are not finished mixes: the game player runs it over them as it plays.)
+        let raw_peak = out_left.iter().chain(out_right.iter()).fold(0.0f32, |m, s| m.max(s.abs()));
+        let mastering = options.normalize && !self.master.is_empty() && raw_peak > 1e-6;
+        let master_report = mastering.then(|| {
+            let gain = crate::master::CEILING / raw_peak;
+            out_left.iter_mut().chain(out_right.iter_mut()).for_each(|s| *s *= gain);
+            crate::master::master_offline(&self.master, &mut out_left, &mut out_right, sample_rate, seamless_loop)
+        });
         // The parameters' filters and volume over the whole mix (on a loop, from where its end
         // leaves them).
         if mix.volume != 1.0 || mix.lowpass.is_some() || mix.highpass.is_some() {
@@ -1832,8 +1847,8 @@ impl MusicEngine {
         // Normalize every song to the same peak, so tracks sit at a consistent
         // level next to each other (in a game, or a playlist).
         let mut out = out;
-        let peak = out_left.iter().chain(out_right.iter()).fold(0.0f32, |m, s| m.max(s.abs()));
-        if peak > 1e-6 && options.normalize {
+        let peak = if mastering { raw_peak } else { out_left.iter().chain(out_right.iter()).fold(0.0f32, |m, s| m.max(s.abs())) };
+        if peak > 1e-6 && options.normalize && !mastering {
             let gain = 0.89 / peak;
             for channel in [&mut out, &mut out_left, &mut out_right] {
                 channel.iter_mut().for_each(|s| *s *= gain);
@@ -1853,6 +1868,7 @@ impl MusicEngine {
             arrangement_seconds: t,
             peak_before_normalize: peak,
             drum_bus,
+            master: master_report,
         }
     }
 
@@ -3617,6 +3633,31 @@ mod tests {
         };
         assert!(peak(33.0) < peak(80.0) * 0.4);
         assert!(peak(112.0) > peak(80.0) * 1.4);
+    }
+
+    #[test]
+    fn test_a_master_line_brings_the_render_to_its_level() {
+        const SONG: &str = "@salt 1\ntempo 110\nsection a\n  piano mf q1 q3 q5 q8 | ff h5 h3 | p q1 q3 q5 q3 | w1 |\n  kick \"x...x...x...x...\"\nend\nplay a\n";
+        let rms = |s: &RenderedSong| (s.left.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / s.left.len() as f64).sqrt();
+        let peak = |s: &RenderedSong| s.left.iter().chain(s.right.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
+        let plain = stereo_render(SONG);
+        assert!(plain.master.is_none());
+        // `limit 6`: 6 dB into the limiter, its peaks held at -1 dBFS.
+        let limited = stereo_render(&SONG.replace("tempo 110\n", "tempo 110\nmaster limit 6\n"));
+        let report = limited.master.expect("a master report");
+        assert!(peak(&limited) <= crate::master::CEILING + 1e-4, "peak {}", peak(&limited));
+        assert!(rms(&limited) > rms(&plain) * 1.4, "{} -> {}", rms(&plain), rms(&limited));
+        assert!(report.limited_db > 1.0, "{:?}", report);
+        assert_eq!(limited.left.len(), plain.left.len(), "the limiter's look-ahead is taken out");
+        // `loudness -16`: the render lands there.
+        let loud = stereo_render(&SONG.replace("tempo 110\n", "tempo 110\nmaster compress 0.3 loudness -16\n"));
+        let report = loud.master.unwrap();
+        assert!((report.loudness + 16.0).abs() < 0.2, "{:?}", report);
+        assert!((crate::master::loudness(&loud.left, &loud.right, loud.sample_rate) - report.loudness).abs() < 0.01);
+        // Game stems (not normalised) are left as they are: the game player masters them.
+        let compiled = crate::driver::compile_with(&SONG.replace("tempo 110\n", "tempo 110\nmaster limit 6\n"), None, false, None, false);
+        let stem = compiled.song.render_with(22_050, &RenderOptions { normalize: false, ..RenderOptions::default() });
+        assert!(stem.master.is_none());
     }
 
     fn stereo_render(source: &str) -> RenderedSong {
