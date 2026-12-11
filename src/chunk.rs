@@ -110,7 +110,7 @@ pub enum OpCode {
     /// (the parameter's name, then the target (-1 the mix, else a layer), setting, from and to).
     OpControl = 0x92,
     /// `master eq high 8000 2 compress 0.3 limit 3`: one step of the master bus (its kind,
-    /// then three values; see [`crate::master::Master::add_code`]).
+    /// then three values: 0 `eq`, 1 `lowpass`, 2 `highpass`, 3 `compress`, 4 `limit`, 5 `loudness`).
     OpMaster = 0x93,
 }
 
