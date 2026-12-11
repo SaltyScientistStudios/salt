@@ -28,7 +28,7 @@ use crate::automation::{Automation, Control, MixState, Param, ParamValues};
 use crate::effects::{ChainRun, Echo, Effects, MixFilter};
 use crate::music::{mix_into, render_played_note, HitSound, MusicEngine, NoteEvent, Played, RenderOptions, Routing, TimelineEntry};
 use crate::sampler::SamplerRef;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -1534,11 +1534,27 @@ struct Shared {
     pending: Mutex<Option<(Performance, bool)>>,
     info: Mutex<SongInfo>,
     status: Mutex<PlayerStatus>,
+    /// Where each block still in the queue starts in the song, oldest first.
+    marks: Mutex<VecDeque<Mark>>,
     queue: Queue,
     running: AtomicBool,
     paused: AtomicBool,
     finished: AtomicBool,
     underruns: AtomicUsize,
+}
+
+/// Where a block of the queue starts in the song: the position reported is worked out
+/// from what the sound card has taken, so audio from before a jump or a new version of
+/// the song, still queued, reports its own place.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    /// The queue's write count (samples) where the block starts.
+    at: usize,
+    /// Seconds into the song there, and seconds of song per frame from there.
+    position: f64,
+    step: f64,
+    /// The length of the song the block belongs to.
+    seconds: f64,
 }
 
 /// A [`Performance`] on its own thread, feeding the sound card through a short queue.
@@ -1572,6 +1588,7 @@ impl Player {
             pending: Mutex::new(None),
             info: Mutex::new(SongInfo::of(&performance)),
             status: Mutex::new(PlayerStatus { speed: 1.0, ..PlayerStatus::default() }),
+            marks: Mutex::new(VecDeque::with_capacity(QUEUE_FRAMES / BLOCK + 2)),
             queue: Queue::new(QUEUE_FRAMES),
             running: AtomicBool::new(true),
             paused: AtomicBool::new(false),
@@ -1797,6 +1814,20 @@ impl Player {
     pub fn status(&self) -> PlayerStatus {
         let mut status = self.shared.status.lock().map(|s| s.clone()).unwrap_or_default();
         status.underruns = self.shared.underruns.load(Ordering::Relaxed);
+        // Where the listener is: the block the sound card is taking from now.
+        let heard = {
+            let marks = self.shared.marks.lock().unwrap_or_else(PoisonError::into_inner);
+            let read = self.shared.queue.read.load(Ordering::Acquire);
+            let playing = marks.iter().rev().find(|m| read.wrapping_sub(m.at) as isize >= 0).or(marks.front());
+            playing.map(|m| {
+                let frames = (read.wrapping_sub(m.at) as isize).max(0) as f64 / 2.0;
+                (m.position + frames * m.step).rem_euclid(m.seconds.max(1e-9))
+            })
+        };
+        if let Some(position) = heard {
+            status.position = position;
+            status.section = self.info().timeline.iter().find(|e| position >= e.start && position < e.end).map(|e| e.section.clone());
+        }
         status
     }
 
@@ -1862,14 +1893,24 @@ fn work(mut performance: Performance, shared: Arc<Shared>) {
         } else if latest.changed != seen.changed {
             performance.apply(&latest, &mut seen);
         }
+        let mark = Mark {
+            at: shared.queue.write.load(Ordering::Relaxed),
+            position: performance.position(),
+            step: performance.speed / performance.sample_rate as f64,
+            seconds: performance.seconds,
+        };
         performance.next_block(&mut left, &mut right);
+        {
+            // Keep the marks of the blocks still queued (and of the one being played).
+            let mut marks = shared.marks.lock().unwrap_or_else(PoisonError::into_inner);
+            let read = shared.queue.read.load(Ordering::Acquire);
+            while marks.len() > 1 && read.wrapping_sub(marks[1].at) as isize >= 0 {
+                marks.pop_front();
+            }
+            marks.push_back(mark);
+        }
         shared.queue.push(&left, &right);
         if let Ok(mut status) = shared.status.try_lock() {
-            // What the listener hears now is a queue's length behind.
-            let behind = shared.queue.queued() as f64 / 2.0 / performance.sample_rate as f64 * performance.speed;
-            let position = (performance.position() - behind).rem_euclid(performance.seconds.max(1e-9));
-            status.position = position;
-            status.section = performance.timeline.iter().find(|e| position >= e.start && position < e.end).map(|e| e.section.clone());
             status.speed = performance.speed;
             status.transpose = performance.transpose;
             status.finished = performance.finished;
@@ -2502,6 +2543,51 @@ mod tests {
         listen(0.5);
         let position = player.status().position;
         assert!(position < 1.5, "the jump back to the start was heard: at {:.2} s", position);
+    }
+
+    #[test]
+    fn test_the_position_is_where_the_listener_is() {
+        let rate = 22_050;
+        let engine = compile("@salt 1\ntempo 120\nsection a\n  sine wA4 | wA4 | wA4 | wA4 |\nend\n");
+        let levels = Levels::measure(&engine, rate, true);
+        let player = Player::with_levels(&engine, rate, levels, true);
+        let deadline = std::time::Instant::now() + crate::test_limit(30.0);
+        let mut out = vec![0.0f32; BLOCK * 2];
+        // Take `frames` from the queue as the sound card would, waiting for the player.
+        let take = |frames: usize, out: &mut Vec<f32>| {
+            let mut taken = 0;
+            while taken < frames && std::time::Instant::now() < deadline {
+                if player.shared.queue.queued() >= BLOCK * 2 {
+                    player.fill(out, 2);
+                    taken += BLOCK;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            taken
+        };
+        // Wait until the player has filled its queue (as it has, playing along).
+        let full = || {
+            while player.shared.queue.queued() < (QUEUE_FRAMES - BLOCK) * 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let heard = take(rate as usize, &mut out);
+        full();
+        let at = heard as f64 / rate as f64;
+        assert!((player.status().position - at).abs() < 0.01, "{} against {}", player.status().position, at);
+        // A jump: the audio already queued is still heard first, and the position says so
+        // (it used to count back from the new place and wrap round to the end of the loop).
+        player.seek(0.0);
+        let heard = heard + take(BLOCK * 2, &mut out);
+        full();
+        let at = heard as f64 / rate as f64;
+        let position = player.status().position;
+        assert!((position - at).abs() < 0.01, "before the jump is heard: {:.3} s against {:.3} s", position, at);
+        // Once the queue has played through, the jump is heard.
+        take(QUEUE_FRAMES, &mut out);
+        let position = player.status().position;
+        assert!(position < 0.1, "after the jump: {:.3} s", position);
     }
 
     #[test]
