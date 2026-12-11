@@ -1,7 +1,7 @@
 {
   "name": "salt-music",
   "displayName": "salt music",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "description": "Background music by salt that follows what Claude is doing: calm while it reads, a groove while it edits, tension while tests run, and quieter when it waits for you.",
   "author": { "name": "Salty Scientist Studios", "url": "https://github.com/SaltyScientistStudios" },
   "homepage": "https://salty-scientist-studios.com/salt/",
