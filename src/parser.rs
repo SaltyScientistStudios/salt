@@ -26,6 +26,9 @@ const INSTRUMENT_SETTINGS: &[&str] = &[
     "delay",
 ];
 
+/// What an `eq` takes, for its error messages.
+const EQ_USAGE: &str = "Expected a frequency in Hz (20 to 20000) and a change in dB (-24 to 24) after 'eq', like: eq 300 -4 (less mud around 300 Hz), eq low 120 3 (more weight below 120 Hz) or eq high 8000 -2 (softer highs)";
+
 /// Settings an instrument line may carry after the instrument (`piano reverb 0.4 ...`).
 const LINE_SETTINGS: &[&str] = INSTRUMENT_SETTINGS;
 
@@ -169,6 +172,8 @@ pub struct Parser<'a> {
     section_ramps: Vec<(crate::automation::RampSpec, usize)>,
     /// Parameters declared (`param danger`), and those ramps follow (name, line, token).
     params: HashSet<String>,
+    /// Where the song's `master` set its level (`limit` or `loudness`): it sets it once.
+    master_level: Option<u64>,
     followed: Vec<(String, u64, usize)>,
     /// Rule statements outside sections (0-based first and last line), for [`crate::rules`].
     rule_ranges: Vec<(usize, usize)>,
@@ -222,6 +227,7 @@ impl<'a> Parser<'a> {
             section_lines: HashSet::new(),
             section_ramps: Vec::new(),
             params: HashSet::new(),
+            master_level: None,
             followed: Vec::new(),
             rule_ranges: Vec::new(),
         }
@@ -367,6 +373,11 @@ impl<'a> Parser<'a> {
                 if self.peek().lexeme == "param" && !self.instrument_names.contains("param") && !self.sample_names.contains("param") =>
             {
                 self.parse_param(chunk)
+            }
+            TokenType::Identifier
+                if self.peek().lexeme == "master" && !self.instrument_names.contains("master") && !self.sample_names.contains("master") =>
+            {
+                self.parse_master(chunk)
             }
             TokenType::Identifier
                 if crate::rules::STATEMENT_WORDS.contains(&self.peek().lexeme)
@@ -1854,6 +1865,117 @@ impl<'a> Parser<'a> {
         Some(if negative { -value } else { value })
     }
 
+    /// After `eq`: a band's shape, frequency and change (`eq 300 -4`, `eq low 120 3`, `eq high
+    /// 8000 -2`), or None if they are not there or out of range.
+    fn eq_band(&mut self) -> Option<(crate::effects::EqShape, f64, f64)> {
+        use crate::effects::EqShape;
+        let shape = match self.peek().lexeme {
+            "low" if self.check(TokenType::Identifier) => {
+                self.advance();
+                EqShape::Low
+            }
+            "high" if self.check(TokenType::Identifier) => {
+                self.advance();
+                EqShape::High
+            }
+            _ => EqShape::Bell,
+        };
+        let hz = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
+        // `eq 300 -4` scans the change as one number; `eq 300 - 4` and `eq 300 +4` as a sign and a number.
+        let negative = self.match_token(TokenType::Minus);
+        let signed = negative || self.match_token(TokenType::Plus);
+        // One sign only: `eq 300 +-4` and `eq 300 - -4` are mistakes.
+        let db = (self.check(TokenType::Number) && !(signed && self.peek().lexeme.starts_with('-')))
+            .then(|| self.advance().lexeme.parse::<f64>());
+        match (hz, db) {
+            (Some(Ok(hz)), Some(Ok(db))) if (20.0..=20_000.0).contains(&hz) && (-24.0..=24.0).contains(&db) => {
+                Some((shape, hz, if negative { -db } else { db }))
+            }
+            _ => None,
+        }
+    }
+
+    /// `master eq high 8000 2 compress 0.3 limit 3`, or `master loudness -14`: the chain over the
+    /// whole mix, in the order written, then its level (see [`crate::master`]).
+    fn parse_master(&mut self, chunk: &mut Chunk) {
+        use crate::master::{LOUDNESS_RANGE, MAX_DRIVE_DB};
+        let line = self.advance().line as u64; // consume 'master'
+        let usage = "master eq high 8000 2 compress 0.3 limit 3, or master loudness -14";
+        if let Some(section) = self.current_section.clone() {
+            self.report(
+                Error::new(line as usize, format!("'master' runs over the whole song: put it outside section '{}'", section))
+                    .with_suggestion(format!("Write it with the song's settings, like: {}", usage)),
+            );
+            self.skip_to_end_of_line();
+            return;
+        }
+        let mut steps = 0;
+        while !self.is_at_end() && !self.check(TokenType::NewLine) && !self.check(TokenType::Semicolon) {
+            let word = self.advance().lexeme.to_string();
+            let number = |parser: &mut Self, signed: bool| {
+                if signed {
+                    parser.signed_number()
+                } else {
+                    parser.check(TokenType::Number).then(|| parser.advance().lexeme.parse::<f64>().ok()).flatten()
+                }
+            };
+            let code = match word.as_str() {
+                "eq" => self.eq_band().map(|(shape, hz, db)| [0.0, shape.code(), hz, db]).ok_or_else(|| EQ_USAGE.to_string()),
+                "lowpass" | "highpass" => number(self, false)
+                    .filter(|hz| (20.0..=20_000.0).contains(hz))
+                    .map(|hz| [if word == "lowpass" { 1.0 } else { 2.0 }, hz, 0.0, 0.0])
+                    .ok_or_else(|| format!("Expected a frequency in Hz from 20 to 20000 after '{}', like: master {} 30", word, word)),
+                "compress" => number(self, false)
+                    .filter(|a| (0.0..=1.0).contains(a))
+                    .map(|a| [3.0, a, 0.0, 0.0])
+                    .ok_or_else(|| "Expected an amount from 0 to 1 after 'compress', like: master compress 0.3 (glues the mix: 0 is gentle, 1 squeezes it)".to_string()),
+                "limit" => number(self, false)
+                    .filter(|db| (0.0..=MAX_DRIVE_DB as f64).contains(db))
+                    .map(|db| [4.0, db, 0.0, 0.0])
+                    .ok_or_else(|| format!("Expected dB from 0 to {} after 'limit', like: master limit 3 (3 dB louder, its peaks held at -1 dBFS)", MAX_DRIVE_DB)),
+                "loudness" => number(self, true)
+                    .filter(|lufs| (LOUDNESS_RANGE.0 as f64..=LOUDNESS_RANGE.1 as f64).contains(lufs))
+                    .map(|lufs| [5.0, lufs, 0.0, 0.0])
+                    .ok_or_else(|| {
+                        format!(
+                            "Expected a loudness in LUFS from {} to {} after 'loudness', like: master loudness -14 (streaming level) or master loudness -18 (quieter, for a game)",
+                            LOUDNESS_RANGE.0, LOUDNESS_RANGE.1
+                        )
+                    }),
+                _ => Err(format!(
+                    "'{}' is not a master setting: a master line takes eq, lowpass, highpass, compress, limit and loudness, like: {}",
+                    word, usage
+                )),
+            };
+            let code = match code {
+                Ok(code) => code,
+                Err(message) => {
+                    self.error_at(line, message);
+                    self.skip_to_end_of_line();
+                    return;
+                }
+            };
+            if code[0] >= 4.0 {
+                if let Some(first) = self.master_level.replace(line) {
+                    self.error_at(
+                        line,
+                        format!(
+                            "The master's level is set once, and line {} sets it: use 'limit' (dB into the limiter) or 'loudness' (a level to reach), not both",
+                            first
+                        ),
+                    );
+                    self.skip_to_end_of_line();
+                    return;
+                }
+            }
+            chunk.add_master(code, line);
+            steps += 1;
+        }
+        if steps == 0 {
+            self.error_at(line, format!("Expected settings after 'master', like: {}", usage));
+        }
+    }
+
     /// `ramp pad lowpass 400 to 8000 [bars 5-8 | bar 5]`: a line's setting moving over
     /// bars of the section (see [`crate::automation`]).
     fn parse_ramp(&mut self, chunk: &mut Chunk) {
@@ -2426,37 +2548,12 @@ impl<'a> Parser<'a> {
                     ),
                 }
             }
-            "eq" => {
-                use crate::effects::EqShape;
-                let shape = match self.peek().lexeme {
-                    "low" if self.check(TokenType::Identifier) => {
-                        self.advance();
-                        EqShape::Low
-                    }
-                    "high" if self.check(TokenType::Identifier) => {
-                        self.advance();
-                        EqShape::High
-                    }
-                    _ => EqShape::Bell,
-                };
-                let hz = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
-                // `eq 300 -4` scans the change as one number; `eq 300 - 4` and `eq 300 +4` as a sign and a number.
-                let negative = self.match_token(TokenType::Minus);
-                let signed = negative || self.match_token(TokenType::Plus);
-                // One sign only: `eq 300 +-4` and `eq 300 - -4` are mistakes.
-                let db = (self.check(TokenType::Number) && !(signed && self.peek().lexeme.starts_with('-')))
-                    .then(|| self.advance().lexeme.parse::<f64>());
-                match (hz, db) {
-                    (Some(Ok(hz)), Some(Ok(db))) if (20.0..=20_000.0).contains(&hz) && (-24.0..=24.0).contains(&db) => {
-                        chunk.add_eq(shape, hz, if negative { -db } else { db }, line);
-                    }
-                    _ => self.error_at(
-                        line,
-                        "Expected a frequency in Hz (20 to 20000) and a change in dB (-24 to 24) after 'eq', like: eq 300 -4 (less mud around 300 Hz), eq low 120 3 (more weight below 120 Hz) or eq high 8000 -2 (softer highs)"
-                            .to_string(),
-                    ),
+            "eq" => match self.eq_band() {
+                Some((shape, hz, db)) => {
+                    chunk.add_eq(shape, hz, db, line);
                 }
-            }
+                None => self.error_at(line, EQ_USAGE.to_string()),
+            },
             "lowpass" | "highpass" => {
                 let value = self.check(TokenType::Number).then(|| self.advance().lexeme.parse::<f64>());
                 match value {

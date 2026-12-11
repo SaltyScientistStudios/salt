@@ -724,12 +724,12 @@ pub fn biquad(buffer: &mut [f32], hz: f32, sample_rate: u32, high: bool) {
 }
 
 #[derive(Debug)]
-struct BiquadState {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
+pub(crate) struct BiquadState {
+    pub(crate) b0: f64,
+    pub(crate) b1: f64,
+    pub(crate) b2: f64,
+    pub(crate) a1: f64,
+    pub(crate) a2: f64,
     x1: f64,
     x2: f64,
     y1: f64,
@@ -746,7 +746,7 @@ impl BiquadState {
         (2.0 * PI * f / sr).sin_cos()
     }
 
-    fn new(hz: f32, sample_rate: u32, high: bool) -> BiquadState {
+    pub(crate) fn new(hz: f32, sample_rate: u32, high: bool) -> BiquadState {
         let (sin, cos) = BiquadState::angle(hz, sample_rate);
         let alpha = sin / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
         let (b0, b1) = if high { ((1.0 + cos) / 2.0, -(1.0 + cos)) } else { ((1.0 - cos) / 2.0, 1.0 - cos) };
@@ -755,7 +755,7 @@ impl BiquadState {
 
     /// An EQ band (the RBJ cookbook's peaking filter with Q 1, and its shelves with
     /// slope 1): `db` louder or softer around, below or above `hz`.
-    fn band(shape: EqShape, hz: f32, db: f32, sample_rate: u32) -> BiquadState {
+    pub(crate) fn band(shape: EqShape, hz: f32, db: f32, sample_rate: u32) -> BiquadState {
         let (sin, cos) = BiquadState::angle(hz, sample_rate);
         let a = 10f64.powf(db.clamp(-24.0, 24.0) as f64 / 40.0);
         match shape {
@@ -797,7 +797,7 @@ impl BiquadState {
     }
 
     /// From the cookbook's b0, b1, b2, a0, a1, a2.
-    fn cookbook([b0, b1, b2, a0, a1, a2]: [f64; 6]) -> BiquadState {
+    pub(crate) fn cookbook([b0, b1, b2, a0, a1, a2]: [f64; 6]) -> BiquadState {
         BiquadState { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
     }
 
@@ -807,7 +807,7 @@ impl BiquadState {
         }
     }
 
-    fn tick(&mut self, x: f64) -> f64 {
+    pub(crate) fn tick(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
         self.x2 = self.x1;
         self.x1 = x;

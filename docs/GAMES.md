@@ -325,7 +325,11 @@ There are two ways to ship music:
 Each stem is named `<section>-layer<N>.wav`. `song.json` (`"format": "salt-rendered-song"`,
 `"version": 1`) holds the `sample_rate`, the song's `gain`, the `order` its sections play in,
 and for each section its `name`, `bpm`, `bars`, `level`, its `body`, `bar` and `beat` lengths
-in samples, and its `stems` (`layer` and `file`).
+in samples, and its `stems` (`layer` and `file`). A song with a `master` line also carries
+`master`: its chain (`steps`), whether the limiter runs (`limiter`) and the gain after the
+chain (`post`). The stems are not mastered: the player runs the master bus over the sections
+as it mixes them, so the intensity layers come and go under one master. An engine that plays
+the stems itself mixes them and then runs the chain.
 
 An orchestral song of about 100 s exports to about 10 MB of WAV. `GameMusic` (and so the C and
 C# libraries) reads the stems only as mono WAV files (`load_streamed` only as 16-bit ones). An

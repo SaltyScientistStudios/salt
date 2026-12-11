@@ -843,6 +843,10 @@ impl VM {
                         line,
                     });
                 }
+                x if x == OpCode::OpMaster as u8 => {
+                    let code = Self::operands::<4>(chunk, chunk.read_index(arg));
+                    self.music_engine.master.add_code(code);
+                }
                 x if x == OpCode::OpHitLine as u8 => {
                     self.hit_line = (Self::number(chunk, arg) > 0.0).then(HitLine::default);
                 }
@@ -1283,6 +1287,63 @@ mod tests {
         let song = "@salt 1\ntranspose 3\nsection a\n  transpose 0\n  piano wD4 |\n  bass transpose 12 wD2 |\nend\nsection b\n  piano wD4 |\nend\nplay a, b\n";
         assert_eq!(midis(song, "a"), vec![62, 50]);
         assert_eq!(midis(song, "b"), vec![65]);
+    }
+
+    #[test]
+    fn test_master_line_builds_the_master_bus() {
+        use crate::effects::EqShape;
+        use crate::master::MasterStep;
+        let compiled = crate::driver::compile_with(
+            "@salt 1\nmaster eq low 40 -6 highpass 25 compress 0.3\nmaster eq high 8000 +2 loudness -14\nsection a\n  piano wD4 |\nend\nplay a\n",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(compiled.ok(), "{:?}", compiled.errors);
+        let master = &compiled.song.master;
+        assert_eq!(
+            master.steps,
+            vec![
+                MasterStep::Eq { shape: EqShape::Low, hz: 40.0, db: -6.0 },
+                MasterStep::HighPass(25.0),
+                MasterStep::Compress(0.3),
+                MasterStep::Eq { shape: EqShape::High, hz: 8000.0, db: 2.0 },
+            ]
+        );
+        assert_eq!((master.limit, master.loudness), (None, Some(-14.0)));
+        // Without a master line there is none.
+        let plain = crate::driver::compile_with("@salt 1\nsection a\n  piano wD4 |\nend\nplay a\n", None, false, None, false);
+        assert!(plain.song.master.is_empty());
+    }
+
+    #[test]
+    fn test_master_line_mistakes_explain_themselves() {
+        let errors = |line: &str| {
+            let source = format!("@salt 1\n{}\nsection a\n  piano wD4 |\nend\nplay a\n", line);
+            crate::driver::compile_with(&source, None, false, None, false).errors.join("\n")
+        };
+        assert!(errors("master").contains("Expected settings after 'master'"));
+        assert!(errors("master reverb 0.3").contains("'reverb' is not a master setting"));
+        assert!(errors("master limit 30").contains("Expected dB from 0 to 24"));
+        assert!(errors("master loudness -50").contains("LUFS from -40 to -5"));
+        assert!(errors("master eq 300").contains("Expected a frequency in Hz (20 to 20000) and a change in dB"));
+        assert!(errors("master compress 2").contains("from 0 to 1"));
+        assert!(errors("master limit 3 loudness -14").contains("set once"));
+        assert!(errors("master limit 3\nmaster limit 4").contains("line 2 sets it"));
+        let inside =
+            crate::driver::compile_with("@salt 1\nsection a\n  master limit 3\n  piano wD4 |\nend\nplay a\n", None, false, None, false);
+        assert!(inside.errors.join("\n").contains("outside section 'a'"), "{:?}", inside.errors);
+        // An instrument named `master` still plays.
+        let named = crate::driver::compile_with(
+            "@salt 1\ninstrument master = \"nowhere.sfz\" or piano\nsection a\n  master wD4 |\nend\nplay a\n",
+            None,
+            false,
+            None,
+            false,
+        );
+        assert!(named.ok(), "{:?}", named.errors);
+        assert!(named.song.master.is_empty());
     }
 
     #[test]

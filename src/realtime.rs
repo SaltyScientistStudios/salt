@@ -54,15 +54,19 @@ const LINE_CHAIN_FRAMES: usize = 256 * BLOCK;
 const HUMANIZE_EARLY: f64 = 0.015;
 
 /// What the offline render measured about a song's mix, so real-time playback sits at
-/// the same level. Measuring renders the whole song once; a game can keep these three
+/// the same level. Measuring renders the whole song once; a game can keep these
 /// numbers and pass them in next time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Levels {
     /// The drum-bus compressor's threshold and make-up gain.
     pub drum_threshold: f32,
     pub drum_makeup: f32,
-    /// The gain the offline render normalises by.
+    /// The gain the offline render normalises by (with a `master` line: the gain that
+    /// brings the mix's peak to -1 dBFS going into the master bus).
     pub master_gain: f32,
+    /// The master bus's gain after its chain, as the render measured it (1 without a
+    /// `master` line; see [`crate::master::MasterReport::post`]).
+    pub master_post: f32,
 }
 
 impl Levels {
@@ -73,6 +77,7 @@ impl Levels {
             drum_threshold: render.drum_bus.0,
             drum_makeup: render.drum_bus.1,
             master_gain: if peak > 1e-6 { 0.89 / peak } else { 1.0 },
+            master_post: render.master.map_or(1.0, |m| m.post),
         }
     }
 
@@ -415,6 +420,8 @@ pub struct Performance {
     layer_gain: Vec<[f32; 10]>,
     mix_volume: Vec<f32>,
     mix_filter: [MixFilter; 2],
+    /// The song's master bus (`master ...`), if it has one.
+    master: Option<crate::master::MasterBus>,
     bus: [Vec<f32>; 4],
     /// What the drums and the music send to the hall and the echo, this block.
     send_bus: [Vec<f32>; 4],
@@ -539,6 +546,7 @@ impl Performance {
             layer_gain: vec![[1.0; 10]; BLOCK],
             mix_volume: vec![1.0; BLOCK],
             mix_filter: Default::default(),
+            master: (!engine.master.is_empty()).then(|| crate::master::MasterBus::new(&engine.master, levels.master_post, sample_rate)),
             bus: [vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]],
             send_bus: [vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK], vec![0.0; BLOCK]],
         };
@@ -549,7 +557,12 @@ impl Performance {
 
     /// A performance of nothing (a placeholder).
     fn empty(sample_rate: u32) -> Performance {
-        Performance::new(&MusicEngine::new(), sample_rate, Levels { drum_threshold: 0.0, drum_makeup: 1.0, master_gain: 1.0 }, false)
+        Performance::new(
+            &MusicEngine::new(),
+            sample_rate,
+            Levels { drum_threshold: 0.0, drum_makeup: 1.0, master_gain: 1.0, master_post: 1.0 },
+            false,
+        )
     }
 
     /// The song's tracks: its instrument lines (by name) and drums.
@@ -1092,6 +1105,13 @@ impl Performance {
             let send: Vec<f32> = music_echo.iter().zip(drums_echo.iter()).map(|(m, d)| m + d).collect();
             echo.process(&send, left, right);
         }
+        if let Some(bus) = &mut self.master {
+            // At the render's level going in; the bus brings it to its own.
+            let gain = self.levels.master_gain;
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                (*l, *r) = bus.frame(*l * gain, *r * gain);
+            }
+        }
         if mixing {
             // The parameters' filters and volume over the whole mix, retuned every MIX_STEP frames.
             for (k, step) in (0..BLOCK).step_by(MIX_STEP).enumerate() {
@@ -1105,7 +1125,7 @@ impl Performance {
                 }
             }
         }
-        let master = self.levels.master_gain;
+        let master = if self.master.is_some() { 1.0 } else { self.levels.master_gain };
         for i in 0..BLOCK {
             let g = master * self.volume.next();
             left[i] = limit(left[i] * g);
@@ -1355,6 +1375,12 @@ impl Performance {
         if !self.controls.is_empty() {
             self.mix = self.param_values.mix(&self.controls, &self.params);
             self.mix_filter = std::mem::take(&mut old.mix_filter);
+        }
+        if self.master.is_none() && old.master.as_ref().is_some_and(|b| b.latency() > 0) {
+            self.master = Some(crate::master::MasterBus::passthrough(self.sample_rate));
+        }
+        if let (Some(bus), Some(old_bus)) = (self.master.as_mut(), old.master.as_mut()) {
+            bus.take_state(old_bus);
         }
         self.envelope = old.envelope;
         self.last_kick = old.last_kick;
@@ -1909,6 +1935,28 @@ mod tests {
         let until = (offline.arrangement_seconds * rate as f64) as usize - fade;
         let worst_body = offline.left[..until].iter().zip(&left[..until]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(worst_body < 1e-4, "largest difference {} (whole song {})", worst_body, worst);
+    }
+
+    #[test]
+    fn test_the_master_bus_matches_the_offline_render() {
+        let song = SONG.replace("reverb 0.3\n", "reverb 0.3\nmaster eq low 60 -3 eq high 6000 2 compress 0.4 limit 4\n");
+        let engine = compile(&song);
+        let rate = 22_050;
+        let offline = engine.render_with(rate, &RenderOptions { seamless_loop: false, ..RenderOptions::default() });
+        assert!(offline.master.is_some());
+        let mut performance = Performance::new(&engine, rate, Levels::of_render(&offline), false);
+        // The real-time limiter is 5 ms late; the offline one is not.
+        let late = (rate as f64 * 0.005).round() as usize;
+        let fade = (rate as f64 * 0.05) as usize;
+        let until = (offline.arrangement_seconds * rate as f64) as usize - fade;
+        let (left, right) = perform(&mut performance, until + late);
+        let worst = offline.left[..until]
+            .iter()
+            .zip(&left[late..])
+            .chain(offline.right[..until].iter().zip(&right[late..]))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "largest difference {}", worst);
     }
 
     #[test]

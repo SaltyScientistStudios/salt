@@ -15,10 +15,14 @@ class Param {
   }
 }
 class Node {
+  outputs = [];
   connect(node) {
+    this.outputs.push(node);
     return node;
   }
-  disconnect() {}
+  disconnect() {
+    this.outputs = [];
+  }
 }
 class Gain extends Node {
   gain = new Param(1);
@@ -39,7 +43,11 @@ class Context {
     return new Node();
   }
   createBiquadFilter() {
-    return Object.assign(new Node(), { frequency: new Param(350), Q: new Param(1) });
+    return Object.assign(new Node(), { type: "lowpass", frequency: new Param(350), Q: new Param(1), gain: new Param(0) });
+  }
+  createDynamicsCompressor() {
+    const params = { threshold: -24, knee: 30, ratio: 12, attack: 0.003, release: 0.25 };
+    return Object.assign(new Node(), Object.fromEntries(Object.entries(params).map(([k, v]) => [k, new Param(v)])));
   }
   createBufferSource() {
     return new Source();
@@ -169,6 +177,30 @@ function run(music, context, from, to) {
   assert.throws(() => music.setParam("dangr", 1), /danger, underwater/);
   music.reply = { ...good(), report: { manifest: { ...manifest, params, controls: [{ ...controls[0], param: "nobody" }] }, warnings: [] } };
   await assert.rejects(music.loadSong("t", "..."), /nobody/);
+}
+
+// The master bus: the playing song's chain runs between the mix and the parameters' filters.
+{
+  const context = new Context();
+  const music = player(context);
+  const master = { steps: [{ eq: "high", hz: 8000, db: 2 }, { compress: 0.3 }], limiter: true, post: 1.5 };
+  music.reply = { ...good(), report: { manifest: { ...manifest, master }, warnings: [] } };
+  await music.loadSong("s", "...");
+  music.play("s");
+  run(music, context, 0, 0.1);
+  const chain = [];
+  for (let node = music.masterIn; node !== music.masterOut; node = node.outputs[0]) chain.push(node);
+  const [, shelf, glue, level, limiter, after] = chain;
+  assert.equal(chain.length, 6);
+  assert.equal(shelf.type, "highshelf");
+  assert.equal(shelf.gain.value, 2);
+  assert.ok(Math.abs(glue.threshold.value - (20 * Math.log10(0.89) - 6.2)) < 1e-9);
+  assert.ok(level.gain.value < 1.5, "the glue compressor's own make-up comes off");
+  assert.equal(limiter.ratio.value, 20);
+  assert.ok(after.gain.value < 1, "and the limiter's after it");
+  assert.deepEqual(music.masterOut.outputs, [music.lowpass]);
+  music.reply = { ...good(), report: { manifest: { ...manifest, master: { ...master, post: "loud" } }, warnings: [] } };
+  await assert.rejects(music.loadSong("t", "..."), /master bus/);
 }
 
 console.log("web player smoke test passed");

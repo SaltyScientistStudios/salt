@@ -109,6 +109,9 @@ pub enum OpCode {
     /// `ramp layer 2 volume 0 to 1 with danger`: the mix or a layer following a parameter
     /// (the parameter's name, then the target (-1 the mix, else a layer), setting, from and to).
     OpControl = 0x92,
+    /// `master eq high 8000 2 compress 0.3 limit 3`: one step of the master bus (its kind,
+    /// then three values: 0 `eq`, 1 `lowpass`, 2 `highpass`, 3 `compress`, 4 `limit`, 5 `loudness`).
+    OpMaster = 0x93,
 }
 
 impl OpCode {
@@ -649,6 +652,10 @@ impl Chunk {
 
     pub fn add_eq(&mut self, shape: crate::effects::EqShape, hz: f64, db: f64, line: u64) -> usize {
         self.op_with_numbers(OpCode::OpEq, &[shape.code(), hz, db], line)
+    }
+
+    pub fn add_master(&mut self, code: [f64; 4], line: u64) -> usize {
+        self.op_with_numbers(OpCode::OpMaster, &code, line)
     }
 
     pub fn add_compress(&mut self, amount: f64, line: u64) -> usize {

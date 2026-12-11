@@ -222,6 +222,7 @@ pub fn check_for_typo(word: &str) -> Option<String> {
         "swing",
         "then",
         "sidechain",
+        "master",
         "instrument",
         "drumkit",
         "phrase",

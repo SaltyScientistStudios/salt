@@ -275,6 +275,8 @@ struct SongData {
     controls: Vec<Control>,
     /// What the song does as the game reports what happens.
     rules: Option<Arc<RuleSet>>,
+    /// The song's master bus (`master ...`) and its gain after the chain.
+    master: Option<(crate::master::Master, f32)>,
 }
 
 /// What a loaded song contains.
@@ -571,6 +573,8 @@ struct State {
     /// The parameters the game set, and the mix they make (see [`MixRun`]).
     params: ParamValues,
     mix: MixRun,
+    /// The master bus of the song playing (which song: its data's address), if it has one.
+    master_bus: Option<(usize, crate::master::MasterBus)>,
     volume: f32,
     master: f64,
     master_step: f64,
@@ -662,6 +666,7 @@ impl GameMusic {
                 layer_rate: 1.0,
                 params: ParamValues::default(),
                 mix: MixRun::default(),
+                master_bus: None,
                 volume: 1.0,
                 master: 1.0,
                 master_step: 0.0,
@@ -970,6 +975,10 @@ impl GameMusic {
         if let Some(c) = controls.iter().find(|c| !params.iter().any(|p| p.name == c.param)) {
             return Err(format!("song.json has a control following parameter '{}', which it does not declare", c.param));
         }
+        let master = match &manifest["master"] {
+            serde_json::Value::Null => None,
+            m => Some(crate::master::Master::from_json(m).ok_or_else(|| format!("song.json has a master bus salt does not know: {}", m))?),
+        };
         // The rules, checked against this song as the compiler checks them.
         let rules = match &manifest["rules"] {
             serde_json::Value::Null => None,
@@ -1006,7 +1015,7 @@ impl GameMusic {
         state.infos.insert(name.to_string(), info.clone());
         let old = state
             .songs
-            .insert(name.to_string(), Arc::new(SongData { sections, order, gain, params, controls, rules }))
+            .insert(name.to_string(), Arc::new(SongData { sections, order, gain, params, controls, rules, master }))
             .and_then(|old| state.retire(old));
         state.forget_missing(name);
         let swept = state.sweep();
@@ -2134,6 +2143,23 @@ impl State {
             self.mix.from = self.mix.to;
             self.mix.to = target;
             self.mix.filter.set(target.lowpass, target.highpass, self.sample_rate);
+            // The playing song's master bus (a new song's takes over what the old one holds).
+            if let Some(data) = self.current.as_ref().and_then(|c| self.songs.get(&c.song)) {
+                let id = Arc::as_ptr(data) as usize;
+                if self.master_bus.as_ref().map(|(i, _)| *i) != Some(id) {
+                    let mut next = match &data.master {
+                        Some((m, post)) => Some((id, crate::master::MasterBus::new(m, *post, self.sample_rate))),
+                        None if self.master_bus.as_ref().is_some_and(|(_, b)| b.latency() > 0) => {
+                            Some((id, crate::master::MasterBus::passthrough(self.sample_rate)))
+                        }
+                        None => None,
+                    };
+                    if let (Some((_, bus)), Some((_, old))) = (next.as_mut(), self.master_bus.as_mut()) {
+                        bus.take_state(old);
+                    }
+                    self.master_bus = next;
+                }
+            }
         }
         self.mix.count = (self.mix.count + 1) % MIX_BLOCK;
         let t = if self.mix.count == 0 { 1.0 } else { self.mix.count as f32 / MIX_BLOCK as f32 };
@@ -2181,9 +2207,13 @@ impl State {
                 self.master = 1.0;
             }
         }
+        let mut sum = sum / 32768.0;
+        if let Some((_, bus)) = self.master_bus.as_mut() {
+            sum = bus.frame(sum, sum).0;
+        }
         let sum = self.mix.filter.step(sum);
         self.clock += 1;
-        soft_clip(sum / 32768.0 * mix_volume * self.volume * self.master as f32)
+        soft_clip(sum * mix_volume * self.volume * self.master as f32)
     }
 }
 
@@ -2588,6 +2618,9 @@ pub(crate) fn export_data(engine: &MusicEngine, sample_rate: u32) -> (serde_json
     if let Some(r) = &data.rules {
         manifest["rules"] = rules::to_json(r);
     }
+    if let Some((master, post)) = &data.master {
+        manifest["master"] = master.to_json(*post);
+    }
     (manifest, audio)
 }
 
@@ -2613,6 +2646,9 @@ fn render_song(engine: &MusicEngine, sample_rate: u32) -> SongData {
     let mut sections = HashMap::new();
     let mut rendered_sections: Vec<(RenderedSection, f32)> = Vec::new();
     let mut peak = 0.0f32;
+    // With a master bus: each section's mix, to measure it by.
+    let mastering = !engine.master.is_empty();
+    let mut mixes: Vec<Vec<f32>> = Vec::new();
     for (index, name) in top_sections(engine).into_iter().enumerate() {
         let Some(timing) = engine.section_timing(&name) else { continue };
         // A section's layers render side by side (each is independent).
@@ -2630,10 +2666,15 @@ fn render_song(engine: &MusicEngine, sample_rate: u32) -> SongData {
         // full scale straight away (only one section is ever held as floats).
         let length = stems.iter().map(|(_, s): &(u8, Vec<f32>)| s.len()).max().unwrap_or(0);
         let mut section_peak = 0.0f32;
+        let mut mix = Vec::with_capacity(if mastering { length } else { 0 });
         for i in 0..length {
             let v: f32 = stems.iter().map(|(_, s)| s.get(i).copied().unwrap_or(0.0)).sum();
             section_peak = section_peak.max(v.abs());
+            if mastering {
+                mix.push(v);
+            }
         }
+        mixes.push(mix);
         peak = peak.max(section_peak);
         let scale = if section_peak > 1e-6 { 0.99 / section_peak } else { 1.0 };
         let stems = stems.into_iter().map(|(layer, audio)| (layer, Stem::Memory(Arc::new(to_i16(&audio, scale))))).collect();
@@ -2655,7 +2696,24 @@ fn render_song(engine: &MusicEngine, sample_rate: u32) -> SongData {
     if order.is_empty() {
         order = top_sections(engine);
     }
-    SongData { sections, order, gain, params: engine.params.clone(), controls: engine.controls.clone(), rules: engine.rules.clone() }
+    // The master bus runs as the game plays: its gain after the chain is measured here, over
+    // the sections one after another at the level they play at.
+    let master = mastering.then(|| {
+        let gain = if peak > 1e-6 { crate::master::CEILING / peak } else { 1.0 };
+        let mut left: Vec<f32> = mixes.into_iter().flatten().map(|v| v * gain).collect();
+        let mut right = left.clone();
+        let report = crate::master::master_offline(&engine.master, &mut left, &mut right, sample_rate, false);
+        (engine.master.clone(), report.post)
+    });
+    SongData {
+        sections,
+        order,
+        gain,
+        params: engine.params.clone(),
+        controls: engine.controls.clone(),
+        rules: engine.rules.clone(),
+        master,
+    }
 }
 
 #[cfg(test)]
@@ -2988,6 +3046,39 @@ end_section
         assert!(broken(&|m| m["rules"]["counters"][0]["start"] = 5.5.into()).contains("whole number"));
         assert!(broken(&|m| m["rules"]["rules"][2]["do"][0]["go"] = "nowhere".into()).contains("No section 'nowhere'"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_the_master_bus_survives_export_and_plays() {
+        let base = std::env::temp_dir().join(format!("salt_export_master_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let export = |source: &str, name: &str| {
+            let compiled = driver::compile_with(source, None, false, None, false);
+            assert!(compiled.ok(), "{:?}", compiled.errors);
+            export_song(&compiled.song, 8_000, &base.join(name)).unwrap();
+        };
+        export(SONG, "plain");
+        export(&format!("master compress 0.5 limit 9\n{}", SONG), "loud");
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(base.join("loud/song.json")).unwrap()).unwrap();
+        assert_eq!(manifest["master"]["limiter"], true);
+        assert!(manifest["master"]["post"].as_f64().unwrap() > 1.0, "{}", manifest["master"]);
+        let heard = |name: &str| {
+            let music = GameMusic::new(8_000);
+            music.load_rendered(name, base.join(name)).unwrap();
+            music.set_intensity(2.0, 0.01);
+            music.play(name).unwrap();
+            run(&music, 3.0)
+        };
+        let (plain, loud) = (heard("plain"), heard("loud"));
+        assert!(energy(&loud) > energy(&plain) * 3.0, "9 dB into the limiter is much louder");
+        let peak = loud.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak <= crate::master::CEILING + 1e-3, "peak {}", peak);
+        // A master bus salt does not know is refused.
+        let mut bad = manifest.clone();
+        bad["master"]["steps"] = serde_json::json!([{ "eq": "loud", "hz": 100, "db": 0 }]);
+        std::fs::write(base.join("loud/song.json"), bad.to_string()).unwrap();
+        assert!(GameMusic::new(8_000).load_rendered("bad", base.join("loud")).unwrap_err().contains("master bus"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

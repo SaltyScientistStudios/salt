@@ -1141,7 +1141,9 @@ fn describe(compiled: &driver::Compiled, rendered: Option<&music::RenderedSong>)
     }
     text.push_str(&driver::summary(&compiled.song));
     if let Some(r) = rendered {
-        if r.peak_before_normalize > 0.89 {
+        if let Some(master) = &r.master {
+            text.push_str(&format!("\n{}.", master.describe()));
+        } else if r.peak_before_normalize > 0.89 {
             text.push_str(&format!("\nMix peaked at {:.2}; turned down to avoid clipping.", r.peak_before_normalize));
         }
     }
@@ -1697,6 +1699,13 @@ end_brief
 - Mix with EQ before volume: `pad eq 300 -4` clears mud under the tune, `eq 2500 3` brings a melody
   forward without making it louder, `bass eq low 80 3` adds weight, `eq high 8000 -3` softens a harsh
   sample. `compress 0.4-0.6` holds a bass or a lead steady; on a drum line it fattens each hit.
+- Master the whole mix with one `master` line outside the sections, after mixing the lines:
+  `master eq low 30 -6 eq high 8000 2 compress 0.3 loudness -16`. It takes `eq`, `lowpass`,
+  `highpass`, `compress N` (0-1, a glue compressor over both channels), then the level: `limit N`
+  (N dB louder into a limiter holding the peaks at -1 dBFS) or `loudness N` (LUFS, -40 to -5:
+  -14 for streaming, -18 to -23 for game music under effects and voices). The render reports the
+  loudness reached and how much the limiter took off; keep that to a few dB. Without a master line
+  a render is only normalised to a -1 dBFS peak.
 - `drive N` (0-1) after an instrument runs the line through a guitar amp: use it on a sampled clean
   guitar (Logic's Vintage Strat) for rock: `strat octave 3 drive 0.65 e1 & 5 e1 & 5 ...` (power chords),
   `drive 0.4` for a lead. Prefer it to the built-in `overdrive`, which sounds harsher.
