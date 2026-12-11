@@ -3155,9 +3155,10 @@ end_section
             })
             .fold(f64::INFINITY, f64::min);
         eprintln!("fill: a minute of audio in {:.1} ms", seconds * 1000.0);
-        // About 0.13 s optimized. An unoptimized build on a shared CI runner can take 15 times
-        // that, which is still far faster than the minute it plays.
-        let limit = if cfg!(debug_assertions) { 10.0 } else { 2.0 };
+        // About 0.13 s optimized and 0.2 s unoptimized here. An unoptimized build on a busy CI
+        // runner, with every core rendering other tests, has taken 16 s: what matters there is
+        // that it stays well ahead of the minute it plays.
+        let limit = if cfg!(debug_assertions) { 30.0 } else { 2.0 };
         assert!(seconds < limit, "{:.3}s", seconds);
     }
 
